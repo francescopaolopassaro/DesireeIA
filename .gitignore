@@ -30,3 +30,8 @@ build/
 # Benchmark inputs/outputs: prompts carry the local environment of whoever ran them.
 bench/prompts/
 bench/results/
+
+# Rust
+rust/target/
+rust/native/*/lib/
+rust/native/*/target/
