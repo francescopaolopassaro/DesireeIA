@@ -1,0 +1,14 @@
+[package]
+name = "desireeia-native-linux-x64"
+version = "0.4.9"
+edition = "2021"
+authors = ["DesireeIA"]
+description = "Native DesireeIA engine for Linux x64 (glibc 2.35 or newer), CPU and CUDA. Used by the desireeia crate."
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/francescopaolopassaro/DesireeIA"
+include = ["/src", "/lib", "/Cargo.toml", "/README.md", "/LICENSE"]
+
+[dependencies]
+
+[workspace]

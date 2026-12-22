@@ -1,9 +1,6 @@
 # DesireeIA
-# Copyright (c) Passaro Francesco Paolo. All rights reserved.
-# Licensed under the DesireeIA License - see LICENSE and the "License"
-# section of README.md for full terms: no modification, no unauthorized
-# integration, no AI training/ingestion without explicit written consent
-# from the author.
+# Copyright (c) 2026 Passaro Francesco Paolo
+# Licensed under the MIT License - see LICENSE.
 
 """Server wiring of the engine context memory: the /tools/open_file and
 /tools/memory_* endpoints and the automatic spill of oversized tool

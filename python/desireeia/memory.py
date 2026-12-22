@@ -1,9 +1,6 @@
 # DesireeIA
-# Copyright (c) Passaro Francesco Paolo. All rights reserved.
-# Licensed under the DesireeIA License - see LICENSE and the "License"
-# section of README.md for full terms: no modification, no unauthorized
-# integration, no AI training/ingestion without explicit written consent
-# from the author.
+# Copyright (c) 2026 Passaro Francesco Paolo
+# Licensed under the MIT License - see LICENSE.
 
 """Thin wrapper over the engine's context memory (desireeia_memory_* in
 abi.h). All storage, compression, indexing, search and session expiry run

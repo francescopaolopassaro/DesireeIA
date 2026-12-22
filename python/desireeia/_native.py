@@ -83,6 +83,9 @@ def _find_lib() -> ctypes.CDLL:
         raise OSError(f"Unsupported platform: {sys.platform}")
 
     pkg_dir = os.path.dirname(os.path.abspath(__file__))
+    # The Linux library ships without the "lib" prefix (the name .NET looks for);
+    # a local build may carry either.
+    names = [name, "DesireeIALocaleEngine.so"] if sys.platform == "linux" else [name]
     search_dirs: list[str] = []
 
     # 1. Bundled per-platform library: desireeia/lib/<RID>/<fname>
@@ -96,15 +99,17 @@ def _find_lib() -> ctypes.CDLL:
     search_dirs.append(os.path.dirname(pkg_dir))
 
     # 4. Plain ctypes search (system paths, LD_LIBRARY_PATH, PATH, ...)
-    try:
-        return _load_with_deps(name)
-    except OSError:
-        pass
+    for n in names:
+        try:
+            return _load_with_deps(n)
+        except OSError:
+            pass
 
     for d in search_dirs:
-        candidate = os.path.join(d, name)
-        if os.path.isfile(candidate):
-            return _load_with_deps(candidate)
+        for n in names:
+            candidate = os.path.join(d, n)
+            if os.path.isfile(candidate):
+                return _load_with_deps(candidate)
 
     raise OSError(
         f"Cannot find {name}. Ship it next to the desireeia package, bundle it "

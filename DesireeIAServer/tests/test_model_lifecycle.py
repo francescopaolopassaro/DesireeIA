@@ -1,9 +1,6 @@
 # DesireeIA
-# Copyright (c) Passaro Francesco Paolo. All rights reserved.
-# Licensed under the DesireeIA License - see LICENSE and the "License"
-# section of README.md for full terms: no modification, no unauthorized
-# integration, no AI training/ingestion without explicit written consent
-# from the author.
+# Copyright (c) 2026 Passaro Francesco Paolo
+# Licensed under the MIT License - see LICENSE.
 
 """Tests for POST /v1/models/{name}/unload and /load - manual model
 lifecycle control (freeing VRAM/RAM without restarting the server, and

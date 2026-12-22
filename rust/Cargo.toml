@@ -1,0 +1,34 @@
+[package]
+name = "desireeia"
+version = "0.4.9"
+edition = "2021"
+authors = ["DesireeIA"]
+description = "Rust wrapper for DesireeIA, a local LLM inference engine (GGUF models, CPU/CUDA). Loads the native engine at run time."
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/francescopaolopassaro/DesireeIA"
+keywords = ["llm", "inference", "gguf", "ai", "desireeia"]
+categories = ["api-bindings", "science"]
+include = ["/src", "/examples", "/tests", "/Cargo.toml", "/README.md", "/LICENSE", "/rustfmt.toml"]
+
+[dependencies]
+libloading = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+# Carries the native engine inside the program, for the platforms that have a native crate.
+default = ["bundled"]
+bundled = ["dep:desireeia-native-win-x64", "dep:desireeia-native-linux-x64", "dep:desireeia-native-linux-arm64"]
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+desireeia-native-win-x64 = { version = "0.4.9", path = "native/win-x64", optional = true }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))'.dependencies]
+desireeia-native-linux-x64 = { version = "0.4.9", path = "native/linux-x64", optional = true }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))'.dependencies]
+desireeia-native-linux-arm64 = { version = "0.4.9", path = "native/linux-arm64", optional = true }
+
+[workspace]
+exclude = ["native"]

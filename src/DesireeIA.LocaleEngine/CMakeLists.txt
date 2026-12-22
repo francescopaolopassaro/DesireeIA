@@ -96,7 +96,14 @@ target_link_libraries(DesireeIALocaleEngine PRIVATE brotlienc brotlidec brotlico
 if(DESIREEIA_ENABLE_CUDA)
     target_sources(DesireeIALocaleEngine PRIVATE src/cuda/backend_cuda.cu src/cuda/encoder_cuda.cu)
     set_target_properties(DesireeIALocaleEngine PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
-    target_link_libraries(DesireeIALocaleEngine PRIVATE CUDA::cudart)
+    # Linux carries the CUDA runtime inside the library: nothing to install or to
+    # ship beside it, and it still loads on a machine without an NVIDIA driver.
+    if(WIN32)
+        target_link_libraries(DesireeIALocaleEngine PRIVATE CUDA::cudart)
+    else()
+        set_target_properties(DesireeIALocaleEngine PROPERTIES CUDA_RUNTIME_LIBRARY Static)
+        target_link_libraries(DesireeIALocaleEngine PRIVATE CUDA::cudart_static)
+    endif()
     target_compile_definitions(DesireeIALocaleEngine PRIVATE DESIREEIA_CUDA_ENABLED)
 endif()
 

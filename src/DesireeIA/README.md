@@ -628,7 +628,7 @@ Build\pack.ps1      # zips the results into Build\dist\
 `Build\build.ps1` auto-detects the CUDA Toolkit and MSVC on Windows and
 builds with CUDA support when both are present (falling back to a
 CPU-only build otherwise); it cross-builds linux-x64 through Docker
-(CPU-only — no CUDA toolkit in that build image); macOS needs an actual
+(with CUDA, in a container that carries the CUDA Toolkit); macOS needs an actual
 macOS host with Xcode command line tools, which this environment does not
 have. Full details, including what a from-scratch build needs on each OS,
 are in `Build/README.md`.
@@ -650,7 +650,7 @@ The managed GGUF reader and inspector are pure .NET and run without a native bui
 | --- | --- | --- |
 | **Windows** | MSVC (Visual Studio Build Tools, C++ workload) | CUDA build needs `nvcc` + MSVC's `cl.exe` together — nvcc cannot use MinGW as its host compiler. `Build\build.ps1` auto-detects both and picks the right generator. |
 | **macOS** | clang (Xcode command line tools) | CPU-only — no CUDA on Apple hardware; the engine still auto-detects Metal at the probe level but has no Metal compute kernel yet (see `Build/README.md`). |
-| **Linux** | gcc or clang | CUDA build needs the CUDA Toolkit installed in that same environment (a plain `gcc:12` container, as used for this project's own cross-build, has no toolkit — see `.docker-linux-x64/`); without it, CMake produces a CPU-only `.so`. |
+| **Linux** | gcc or clang | CUDA build needs the CUDA Toolkit installed in that same environment (the released linux-x64 library is built with it — see `.docker-linux-x64/`); without it, CMake produces a CPU-only `.so`. |
 
 ## Building
 
@@ -918,37 +918,6 @@ public-domain declaration and are not covered by this project's license below:
 - **stb_image_write.h** v1.16 — PNG/BMP/TGA/JPEG/HDR writer — Sean Barrett, 2010–2015
 
 ## License
-PREAMBLE & VISION
-Technology should empower people and drive progress. The creator of this project, 
-Passaro Francesco Paolo, is strongly open to collaborations and ideas from developers, 
-researchers, and innovators worldwide. Together, through open dialogue, quality code, 
-and shared vision, we can make the world a better place.
 
-1. PERMITTED USES
-Subject to the terms of this License, the Author (Passaro Francesco Paolo) grants you 
-a non-exclusive, worldwide, royalty-free license to:
-   a) Download, install, execute, and run this software for both personal and commercial purposes.
-   b) Copy, duplicate, and share the original, unmodified source code or binaries with others, 
-      provided that this copyright notice and license remain intact.
-
-2. RESTRICTIONS
-To protect the integrity and vision of the core engine, the following restrictions apply:
-   a) NO MODIFICATION: You may not alter, modify, patch, adapt, or create derivative works 
-      from this source code or binaries without explicit written permission from Passaro Francesco Paolo.
-   b) NO UNAUTHORIZED INTEGRATION: You may not extract or incorporate parts of this source code 
-      into other projects without prior written approval.
-   c) NO AI AGENT INGESTION, TRAINING OR REPLICATION: Artificial Intelligence systems, AI agents, 
-      automated crawlers, machine learning models, or LLMs are strictly prohibited from reading, 
-      ingesting, scraping, parsing, or analyzing this source code or binaries for the purpose of 
-      machine learning training, fine-tuning, code duplication, or generating derivative code 
-      without explicit, prior written consent from Passaro Francesco Paolo.
-
-3. COLLABORATIONS & CONTRIBUTIONS
-If you wish to propose improvements, modify the engine, integrate it into a new architecture, 
-or collaborate on future developments, you are warmly invited to contact the Author. 
-Pull requests, ideas, and partnerships are welcome upon review and approval by Passaro Francesco Paolo.
-
-4. DISCLAIMER OF WARRANTY
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED. 
-IN NO EVENT SHALL THE AUTHOR (PASSARO FRANCESCO PAOLO) BE LIABLE FOR ANY CLAIM, DAMAGES, 
-OR OTHER LIABILITY ARISING FROM THE USE OF THE SOFTWARE.
+DesireeIA is released under the [MIT License](https://github.com/francescopaolopassaro/DesireeIA/blob/master/LICENSE).
+Copyright (c) 2026 Passaro Francesco Paolo.

@@ -1,0 +1,30 @@
+name: Bug report
+description: Something does not work
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what you got instead.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Version and wrapper
+      placeholder: "0.4.8, .NET / Python / Rust / server"
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Platform and hardware
+      placeholder: "Windows x64, RTX 1000 6 GB / Linux x64, CPU only"
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Model
+      description: File name, architecture and quantization.
+  - type: textarea
+    attributes:
+      label: Log
+      render: text

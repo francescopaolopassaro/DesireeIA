@@ -6,7 +6,7 @@ set -euo pipefail
 SRC=/src/src/DesireeIA.LocaleEngine
 BUILD=/tmp/build-linux-x64
 rm -rf "$BUILD"
-cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DDESIREEIA_BUILD_TESTS=ON
+cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DDESIREEIA_BUILD_TESTS=ON -DDESIREEIA_ENABLE_CUDA=ON
 cmake --build "$BUILD" -j"$(nproc)" --target DesireeIALocaleEngine desireeia_selftest
 # The self-test runs here, on the GCC build: the int8 kernels are picked at
 # run time (AVX2 / AVX-VNNI / AVX512-VNNI), so this checks the copies GCC

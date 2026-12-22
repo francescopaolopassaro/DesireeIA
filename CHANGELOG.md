@@ -1,5 +1,42 @@
 # Changelog
 
+## `DesireeIA` 0.4.9 · engine 0.4.7 (ABI 6)
+
+### Important fix: the Python package did not load on Linux
+
+`pip install desireeia` on Linux ended with `OSError: Cannot find libDesireeIALocaleEngine.so` at the first use: the
+package ships the library as `DesireeIALocaleEngine.so` (without `lib`) and the wrapper only looked for the other name.
+Reproduced with the published 0.4.7 in a clean container; `desireeia-server` on Linux was affected through it.
+
+**Upgrade:** `pip install -U "desireeia>=0.4.9"`. If you cannot upgrade, set `DESIREEIA_NATIVE_LIB` to the full path of
+`desireeia/lib/linux-x64/DesireeIALocaleEngine.so` (or `linux-arm64`) inside `site-packages`. Windows was not affected.
+
+### Added
+
+- **The Linux x64 library includes CUDA** (compute 7.5, 8.0, 8.6, 8.9, 9.0 and newer through PTX). The CUDA runtime is
+  linked inside it: it needs only an NVIDIA driver supporting CUDA 13, and still runs on the CPU without one. It is
+  built on Ubuntu 22.04, so it needs glibc 2.35 or newer.
+- Rust: the engine travels inside the program (feature `bundled`, on by default) through the crates
+  `desireeia-native-win-x64`, `desireeia-native-linux-x64` and `desireeia-native-linux-arm64`.
+
+`desireeia-server` 0.4.2: MIT license, requires `desireeia` 0.4.9.
+
+## `DesireeIA` 0.4.8 · engine 0.4.7 (ABI 6)
+
+### Added
+
+- Rust wrapper, crate `desireeia` (folder `rust/`): the whole C interface, streaming, automatic configuration with the
+  same rules as the C# and Python wrappers, context memory, vision and decision models. The native engine is loaded at
+  run time and is not part of the crate. Tested on Windows x64 with CUDA and on Linux x64 (CPU).
+- `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `SUPPORT.md` and GitHub issue and pull request templates.
+
+### Changed
+
+- The README and the source headers now state the MIT License of the `LICENSE` file.
+- DesireeIA is looking for collaborators (see "Contributors wanted" in the README).
+
+No change in the native engine, which stays at 0.4.7.
+
 ## NuGet `DesireeIA` 0.4.7 · PyPI `desireeia` 0.4.7 · engine 0.4.7 (ABI 6)
 
 0.4.6 shipped the windowed KV cache with the Windows engine only: the Linux and ARM libraries inside the package were the old ones. 0.4.7 is the
