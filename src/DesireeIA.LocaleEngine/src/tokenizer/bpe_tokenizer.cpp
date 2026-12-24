@@ -181,6 +181,68 @@ std::vector<std::string> pre_tokenize(const std::string& text) {
     return chunks;
 }
 
+// The split used by GLM-4:
+//   'contraction | [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N}{1,3}
+//   | ␠?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+// Unlike the split above, a space never joins a number and digits go three at
+// a time. As above, every byte >= 0x80 counts as a letter.
+std::vector<std::string> pre_tokenize_split3(const std::string& text) {
+    std::vector<std::string> chunks;
+    const size_t n = text.size();
+    auto letter = [&](size_t i) { return i < n && (is_ascii_alpha((unsigned char) text[i]) || (unsigned char) text[i] >= 0x80); };
+    auto digit = [&](size_t i) { return i < n && is_ascii_digit((unsigned char) text[i]); };
+    auto space = [&](size_t i) { return i < n && is_space((unsigned char) text[i]); };
+    auto newline = [&](size_t i) { return i < n && (text[i] == '\n' || text[i] == '\r'); };
+    auto other = [&](size_t i) { return i < n && !letter(i) && !digit(i) && !space(i); };
+    size_t i = 0;
+    while (i < n) {
+        size_t j = i;
+        if (text[i] == '\'' && i + 1 < n) {
+            const char a = (char) (text[i + 1] | 0x20);
+            const char b = i + 2 < n ? (char) (text[i + 2] | 0x20) : 0;
+            if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) j = i + 3;
+            else if (a == 's' || a == 't' || a == 'm' || a == 'd') j = i + 2;
+        }
+        if (j == i) {
+            if (letter(i) || (!digit(i) && !newline(i) && letter(i + 1))) {
+                j = i + 1;
+                while (letter(j)) ++j;
+            } else if (digit(i)) {
+                while (j < i + 3 && digit(j)) ++j;
+            } else if (other(i) || (text[i] == ' ' && other(i + 1))) {
+                j = i + 1;
+                while (other(j)) ++j;
+                while (newline(j)) ++j;
+            } else {
+                size_t end = i, after_newline = i;
+                while (space(end)) { if (newline(end)) after_newline = end + 1; ++end; }
+                if (after_newline > i) j = after_newline;
+                else j = (end < n && end - i > 1) ? end - 1 : end;
+            }
+        }
+        chunks.push_back(text.substr(i, j - i));
+        i = j;
+    }
+    return chunks;
+}
+
+// Every digit on its own, the text between digits split as usual.
+std::vector<std::string> pre_tokenize_digits(const std::string& text) {
+    std::vector<std::string> chunks;
+    size_t from = 0;
+    auto flush = [&](size_t to) {
+        if (to > from) for (std::string& c : pre_tokenize(text.substr(from, to - from))) chunks.push_back(std::move(c));
+    };
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (!is_ascii_digit((unsigned char) text[i])) continue;
+        flush(i);
+        chunks.push_back(text.substr(i, 1));
+        from = i + 1;
+    }
+    flush(text.size());
+    return chunks;
+}
+
 }
 
 bool BpeTokenizer::load(const VocabData& vocab) {
@@ -199,6 +261,9 @@ bool BpeTokenizer::load(const VocabData& vocab) {
     unk_id_ = vocab.unk_id;
     add_bos_default_ = vocab.add_bos;
     raw_ = vocab.tokenizer_tag == "gemma4";
+    split3_ = vocab.pre_tag == "glm4" || vocab.pre_tag == "glm5";
+    split_digits_ = vocab.pre_tag == "starcoder" || vocab.pre_tag == "refact" || vocab.pre_tag == "smollm" ||
+                    vocab.pre_tag == "codeshell" || vocab.pre_tag == "exaone" || vocab.pre_tag == "command-r";
     if (raw_) add_bos_default_ = true; // the model is trained with it whatever the file declares
 
     // GGUF token types: 2=UNKNOWN, 3=CONTROL, 4=USER_DEFINED. These three
@@ -288,7 +353,7 @@ void encode_plain(const std::string& text,
                   const std::unordered_map<std::string, int32_t>& piece_to_id,
                   int32_t unk_id,
                   const std::function<std::vector<std::string>(const std::string&)>& bpe_merge_fn,
-                  std::vector<int32_t>& out, bool raw) {
+                  std::vector<int32_t>& out, bool raw, bool split3, bool split_digits) {
     if (raw) {
         std::string norm;
         for (char ch : text) { if (ch == ' ') norm += "\xE2\x96\x81"; else norm += ch; }
@@ -318,8 +383,12 @@ void encode_plain(const std::string& text,
         }
         return;
     }
-    for (const std::string& chunk : pre_tokenize(text)) {
+    for (const std::string& chunk : split3 ? pre_tokenize_split3(text) : split_digits ? pre_tokenize_digits(text) : pre_tokenize(text)) {
         const std::string mapped = map_bytes(chunk);
+        if (split3) {
+            auto whole = piece_to_id.find(mapped);
+            if (whole != piece_to_id.end()) { out.push_back(whole->second); continue; }
+        }
         for (const std::string& sym : bpe_merge_fn(mapped)) {
             auto it = piece_to_id.find(sym);
             if (it != piece_to_id.end()) {
@@ -348,7 +417,7 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool add_bos)
     auto merge_fn = [this](const std::string& s) { return bpe_merge(s); };
 
     if (special_tokens_.empty()) {
-        encode_plain(text, piece_to_id_, unk_id_, merge_fn, out, raw_);
+        encode_plain(text, piece_to_id_, unk_id_, merge_fn, out, raw_, split3_, split_digits_);
         return out;
     }
 
@@ -376,14 +445,14 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool add_bos)
             continue;
         }
         if (pos > plain_start) {
-            encode_plain(text.substr(plain_start, pos - plain_start), piece_to_id_, unk_id_, merge_fn, out, raw_);
+            encode_plain(text.substr(plain_start, pos - plain_start), piece_to_id_, unk_id_, merge_fn, out, raw_, split3_, split_digits_);
         }
         out.push_back(matched_id);
         pos += matched_len;
         plain_start = pos;
     }
     if (plain_start < text.size()) {
-        encode_plain(text.substr(plain_start), piece_to_id_, unk_id_, merge_fn, out, raw_);
+        encode_plain(text.substr(plain_start), piece_to_id_, unk_id_, merge_fn, out, raw_, split3_, split_digits_);
     }
     return out;
 }

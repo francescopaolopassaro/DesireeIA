@@ -36,6 +36,7 @@ add_library(DesireeIALocaleEngine SHARED
     src/core/probe.cpp
     src/core/plan.cpp
     src/core/mem_lock.cpp
+    src/core/file_map.cpp
     src/core/matmul.cpp
     src/core/i8gemm_base.cpp
     src/core/i8gemm_vnni.cpp
@@ -54,6 +55,8 @@ add_library(DesireeIALocaleEngine SHARED
     src/models/moe_route.cpp
     src/models/prerouter.cpp
     src/models/ssm_forward.cpp
+    src/models/hybrid_forward.cpp
+    src/models/expert_tier.cpp
     src/models/gemma4_forward.cpp
     src/models/bert_forward.cpp
     src/models/decision_ops.cpp

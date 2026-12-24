@@ -138,6 +138,7 @@ public:
                 if (!read_string(f, val)) return false;
                 if (key == "general.architecture") arch = val;
                 if (key == "tokenizer.ggml.model") vocab_.tokenizer_tag = val;
+                if (key == "tokenizer.ggml.pre") vocab_.pre_tag = val;
                 kv_string_[key] = std::move(val);
                 continue;
             }
@@ -310,6 +311,22 @@ public:
 
         raw.resize(row_bytes * rows);
         return (bool) f.read(reinterpret_cast<char*>(raw.data()), (std::streamsize) raw.size());
+    }
+
+    bool locate_tensor(const std::string& name, TensorLocation& out) override {
+        auto it = name_to_idx_.find(name);
+        if (it == name_to_idx_.end()) return false;
+        const TensorInfo& t = tensors_[it->second];
+        if (t.dims.empty()) return false;
+        const size_t row_bytes = desireeia_row_size((int) t.type, (int64_t) t.dims[0]);
+        if (row_bytes == 0) return false;
+        out.path = path_;
+        out.offset = data_start_ + t.offset;
+        out.rows = t.dims.size() > 1 ? tensor_count(std::vector<uint64_t>(t.dims.begin() + 1, t.dims.end())) : 1;
+        out.bytes = row_bytes * out.rows;
+        out.ne0 = t.dims[0];
+        out.quant_type = (int) t.type;
+        return true;
     }
 
     bool read_tensor(const std::string& name, std::vector<float>& out) override {

@@ -87,6 +87,7 @@ struct VocabData {
     std::vector<int32_t> token_type;
     std::vector<std::string> merges;
     std::string tokenizer_tag;
+    std::string pre_tag; // tokenizer.ggml.pre: how text is split before the merges
     int32_t bos_id = -1;
     int32_t eos_id = -1;
     int32_t unk_id = -1;
@@ -102,11 +103,23 @@ struct VocabData {
 // selects which of the 3 to read/cache.
 enum class ExpertPart : uint32_t { Gate = 0, Up = 1, Down = 2 };
 
+// Where a tensor's bytes are, for readers whose model is one plain file.
+struct TensorLocation {
+    std::string path;
+    uint64_t offset = 0, bytes = 0;
+    int quant_type = 0;
+    uint64_t ne0 = 0, rows = 0;
+};
+
 class ModelReader {
 public:
     virtual ~ModelReader() = default;
     virtual bool open(const std::string& path, ModelMeta& meta) = 0;
     virtual bool read_tensor(const std::string& name, std::vector<float>& out) = 0;
+    virtual bool locate_tensor(const std::string& name, TensorLocation& out) {
+        (void) name; (void) out;
+        return false;
+    }
     virtual bool read_expert(uint32_t layer, uint32_t idx, ExpertPart part, std::vector<float>& out) = 0;
     virtual bool meta_u32(const std::string& key, uint32_t& out) {
         (void)key; (void)out;
@@ -290,6 +303,9 @@ public:
         return inner_->read_expert(layer, idx, part, out);
     }
 
+    bool locate_tensor(const std::string& name, TensorLocation& out) override {
+        return inner_->locate_tensor(name, out);
+    }
     bool meta_u32(const std::string& key, uint32_t& out) override {
         return inner_->meta_u32(key, out);
     }

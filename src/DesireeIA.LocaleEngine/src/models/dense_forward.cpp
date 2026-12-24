@@ -5,6 +5,7 @@
 #include <atomic>
 #include "dense_forward.h"
 #include "moe_route.h"
+#include "expert_tier.h"
 #include "../core/profile.h"
 #include "../core/i8gemm.h"
 #include "../quant/quant.h"
@@ -917,6 +918,29 @@ bool DenseForward::open(ModelReader& rd, const ModelMeta& meta, ArchKind arch, u
     if (quirks_.alibi && cfg_.max_alibi_bias == 0.0f) cfg_.max_alibi_bias = 8.0f; // bloom's fixed default
     rd.meta_f32(kp + "attention.clamp_kqv", cfg_.clamp_kqv);
 
+    cfg_.embd_mul = quirks_.embd_scale_sqrt ? sqrtf((float) cfg_.n_embd) : 0.0f;
+    cfg_.q_scale = 1.0f;
+    cfg_.residual_scale = 1.0f;
+    cfg_.n_ff_shexp = 0;
+    if (arch == ArchKind::Granite) {
+        float s = 0.0f;
+        if (rd.meta_f32(kp + "embedding_scale", s) && s != 0.0f) cfg_.embd_mul = s;
+        if (rd.meta_f32(kp + "residual_scale", s) && s != 0.0f) cfg_.residual_scale = s;
+        s = 0.0f;
+        if (rd.meta_f32(kp + "attention.scale", s) && s != 0.0f) cfg_.q_scale = s * sqrtf((float) cfg_.head_dim);
+        // Declared as a divisor here; cfg_.logit_scale multiplies.
+        if (cfg_.logit_scale != 0.0f) cfg_.logit_scale = 1.0f / cfg_.logit_scale;
+    }
+    if (arch == ArchKind::GptNeoX) {
+        uint32_t par = 1;
+        rd.meta_u32(kp + "use_parallel_residual", par);
+        quirks_.parallel_residual = par != 0;
+        // The largest model of the family uses the tanh form; the file may say so.
+        std::string act;
+        if (rd.meta_str(kp + "hidden_act", act) && act == "gelu") quirks_.ffn_act = DenseQuirks::PlainFfnAct::Gelu;
+    }
+    if (!quirks_.mla && meta.n_experts > 0) rd.meta_u32(kp + "expert_shared_feed_forward_length", cfg_.n_ff_shexp);
+
     // MoE: n_expert>0 moves the layer from the dense FFN (wff_*) to the
     // router + ExpertStore (see load_layer_data/step). expert_feed_forward_length
     // can differ from feed_forward_length (per-expert FFN width vs. the
@@ -940,7 +964,7 @@ bool DenseForward::open(ModelReader& rd, const ModelMeta& meta, ArchKind arch, u
         // first generation does NOT renormalize (and neither does one other
         // family here); the later generation does, and those files are
         // exactly the ones that ship the key.
-        cfg_.moe_norm_w = (arch_tag != "qwen2moe") && !quirks_.mla;
+        cfg_.moe_norm_w = (arch_tag != "qwen2moe") && (arch_tag != "olmoe") && !quirks_.mla;
         uint32_t norm_w_meta = 0;
         if (rd.meta_u32(kp + "expert_weights_norm", norm_w_meta)) {
             cfg_.moe_norm_w = (norm_w_meta != 0);
@@ -1095,9 +1119,15 @@ bool DenseForward::open(ModelReader& rd, const ModelMeta& meta, ArchKind arch, u
     // why the old term ignored them. Leaving that term in place after moving
     // them here would have the cache believe a layer costs a rounding error
     // and happily hold every one of them.
+    //
+    // Unless an ExpertTier can read them from the file: then they are not
+    // memory of ours, and only the rest has to fit for the layers to stay.
+    const bool gated_silu_moe = cfg_.n_expert > 0 && !quirks_.mla && !quirks_.gelu_tanh && cfg_.n_ff_expert > 0 &&
+                                !std::getenv("DESIREEIA_NO_STACK_EXPERTS");
+    const bool from_file = gated_silu_moe && ExpertTier::mappable(rd, cfg_.n_layer_dense_lead);
+    const uint64_t expert_weights = (uint64_t) cfg_.n_expert * (uint64_t) cfg_.n_ff_expert * cfg_.n_embd * 3;
     const uint64_t ffn_term = cfg_.n_expert > 0
-        ? (uint64_t) cfg_.n_expert * cfg_.n_embd
-          + (uint64_t) cfg_.n_expert * (uint64_t) cfg_.n_ff_expert * cfg_.n_embd * 3
+        ? (uint64_t) cfg_.n_expert * cfg_.n_embd + (from_file ? 0 : expert_weights)
         : (uint64_t) cfg_.n_ff * cfg_.n_embd * 3;
     const uint64_t per_layer_weights =
         (uint64_t) q_dim * cfg_.n_embd                 // wq
@@ -1109,6 +1139,9 @@ bool DenseForward::open(ModelReader& rd, const ModelMeta& meta, ArchKind arch, u
         ((uint64_t) (per_layer_weights * bytes_per_weight) + norm_floats * sizeof(float));
     const uint64_t budget_bytes = ram_budget_mb * 1024ULL * 1024ULL;
     cache_enabled_ = budget_bytes > 0 && total_bytes <= (budget_bytes * 6 / 10);
+    const uint64_t with_experts = total_bytes +
+        (from_file ? (uint64_t) ((double) cfg_.n_layers * expert_weights * bytes_per_weight) : 0);
+    experts_fit_ = budget_bytes > 0 && with_experts <= (budget_bytes * 6 / 10);
 
     // Stacking the experts into the layer is the fast arrangement, but only
     // while the layer stays resident. Without the layer cache, a MoE layer is
@@ -1116,9 +1149,30 @@ bool DenseForward::open(ModelReader& rd, const ModelMeta& meta, ArchKind arch, u
     // experts — hundreds of MiB — to use six of them. The per-expert path is
     // slower per expert but only ever touches the experts actually routed to,
     // so it is the right one when the layers cannot stay in memory.
-    stack_experts_ = cfg_.n_expert > 0 && cache_enabled_;
+    stack_experts_ = cfg_.n_expert > 0 && cache_enabled_ && experts_fit_;
     // Diagnostic escape hatch, see the note on this member in the header.
     if (std::getenv("DESIREEIA_NO_STACK_EXPERTS")) stack_experts_ = false;
+    // Gated SiLU experts go to an ExpertTier when they can be read from the
+    // file or fit in memory: it multiplies the tokens of one expert together
+    // and uses the GPU where that is faster.
+    tier_.reset();
+    if (gated_silu_moe && (from_file || experts_fit_)) {
+        std::vector<uint32_t> moe_layers;
+        for (uint32_t l = cfg_.n_layer_dense_lead; l < cfg_.n_layers; ++l) moe_layers.push_back(l);
+        auto tier = std::make_shared<ExpertTier>();
+        std::string fail;
+        if (tier->open(rd, moe_layers, cfg_.n_embd, cfg_.n_ff_expert, cfg_.n_expert, ExpertTier::vram_budget(), fail) &&
+            (tier->mapped() || experts_fit_)) {
+            tier_ = std::move(tier);
+            stack_experts_ = false;
+        }
+    }
+    if (cfg_.n_expert > 0 && std::getenv("DESIREEIA_EXPERT_LOG"))
+        std::fprintf(stderr, "experts: %s; %s in the RAM budget of %llu MB; other weights %s\n",
+                     !tier_ ? (stack_experts_ ? "held in the layers" : "read one at a time")
+                            : tier_->mapped() ? "read from the file" : "copied into memory",
+                     experts_fit_ ? "they would fit" : "they do not fit", (unsigned long long) ram_budget_mb,
+                     cache_enabled_ ? "resident" : "re-read each step");
 
     layer_cache_.clear();
     if (cache_enabled_) layer_cache_.resize(cfg_.n_layers);
@@ -1420,7 +1474,11 @@ bool DenseForward::embed_row(uint32_t idx, float* out) const {
 bool DenseForward::load_norms(ModelReader& rd) {
     out_norm_.clear();
     out_norm_b_.clear();
-    if (!rd.read_tensor("output_norm.weight", out_norm_)) return false;
+    out_b_.clear();
+    if (quirks_.norm_no_weights) out_norm_.assign(cfg_.n_embd, 1.0f);
+    else if (!rd.read_tensor("output_norm.weight", out_norm_)) return false;
+    rd.read_tensor("output.bias", out_b_);
+    if (out_b_.size() != cfg_.n_vocab) out_b_.clear();
     if (quirks_.layer_norm) {
         rd.read_tensor("output_norm.bias", out_norm_b_);
         if (out_norm_b_.size() != cfg_.n_embd) out_norm_b_.clear();
@@ -1507,6 +1565,38 @@ static bool requantize_q6k_to_q4k(std::vector<uint8_t>& raw, uint32_t rows, uint
     if (!ok.load(std::memory_order_relaxed)) return false;
     raw.swap(out);
     return true;
+}
+
+void DenseForward::shared_add(const LayerWeights& lw, const float* x, size_t n, float* y) {
+    const uint32_t n_embd = cfg_.n_embd, width = cfg_.n_ff_shexp;
+    if (!width || lw.ffn_up_shexp.empty()) return;
+    std::vector<float> gate((size_t) width * n), up((size_t) width * n), out((size_t) n_embd * n);
+    matvec_batch(lw.ffn_gate_shexp, width, n_embd, x, n, gate.data());
+    matvec_batch(lw.ffn_up_shexp, width, n_embd, x, n, up.data());
+    for (size_t i = 0; i < up.size(); ++i) up[i] *= silu(gate[i]);
+    matvec_batch(lw.ffn_down_shexp, n_embd, width, up.data(), n, out.data());
+    for (size_t i = 0; i < out.size(); ++i) y[i] += out[i];
+}
+
+void DenseForward::finish_logits(std::vector<float>& logits) const {
+    if (out_b_.size() == cfg_.n_vocab)
+        for (size_t i = 0; i < logits.size(); ++i) logits[i] += out_b_[i % cfg_.n_vocab];
+    if (cfg_.logit_scale != 0.0f) for (float& v : logits) v *= cfg_.logit_scale;
+}
+
+void DenseForward::tier_mix(const LayerWeights& lw, uint32_t layer, const float* x, size_t n, float* y) {
+    const uint32_t n_embd = cfg_.n_embd;
+    std::vector<float> logits(cfg_.n_expert), weights;
+    std::vector<uint32_t> chosen;
+    size_t k = 0;
+    for (size_t t = 0; t < n; ++t) {
+        matvec(lw.router, cfg_.n_expert, n_embd, x + t * n_embd, logits.data());
+        const auto selected = moe_route(logits, cfg_.n_expert_used, cfg_.moe_norm_w, cfg_.moe_w_scale);
+        k = selected.size();
+        for (const auto& sel : selected) { chosen.push_back(sel.first); weights.push_back(sel.second); }
+    }
+    std::fill(y, y + n * n_embd, 0.0f);
+    tier_->run(layer, x, n, k, chosen.data(), weights.data(), y);
 }
 
 void DenseForward::maybe_prefetch_experts(const LayerWeights& lw, uint32_t layer,
@@ -1854,6 +1944,8 @@ bool DenseForward::load_lora(const std::string& lora_gguf_path, float scale, std
     ad.reader->meta_f32("adapter.lora.alpha", ad.alpha);
     ad.user_scale = scale;
     lora_adapters_.push_back(std::move(ad));
+    // The expert store holds base weights only; the stacked layers take deltas.
+    if (tier_) { tier_.reset(); stack_experts_ = experts_fit_; }
 
     // layer_cache_ is populated LAZILY (see get_layer()'s sentinel check on
     // w.wq/w.wkv_a_mqa): the common case (adapter loaded right after the
@@ -1984,6 +2076,47 @@ void DenseForward::clear_lora() {
 // exactly raw.size()/total_rows bytes (no quantization block ever spans a
 // row boundary), so splitting by row is a plain byte slice — using the
 // same format logic as load_matrix/quant_format_for.
+// phi3 (DenseQuirks::fused_gate_up): one tensor of 2*n_ff rows, gate first,
+// then up. Rows never share a quantization block, so halving the raw bytes is
+// exact for the quantized formats as well as for the float fallback.
+bool DenseForward::load_gate_up_fused(ModelReader& rd, const std::string& name,
+                                      uint32_t n_ff, uint32_t cols,
+                                      MatVec& wgate, MatVec& wup) {
+    wgate = MatVec{}; wup = MatVec{};
+    const uint32_t total_rows = 2 * n_ff;
+
+    std::vector<uint8_t> raw;
+    int quant_type = 0;
+    uint64_t ne0 = 0, tensor_rows = 0;
+    if (rd.read_tensor_raw(name, raw, quant_type, ne0, tensor_rows) &&
+        ne0 == cols && tensor_rows == total_rows) {
+        MatVecFormat fmt;
+        if (quant_format_for(quant_type, cols, fmt) && total_rows > 0 && raw.size() % total_rows == 0) {
+            if (fmt == MatVecFormat::Q6_K && requantize_q6k_enabled() &&
+                requantize_q6k_to_q4k(raw, total_rows, cols)) {
+                fmt = MatVecFormat::Q4_K;
+            }
+            const size_t half = raw.size() / 2;
+            wgate.raw.assign(raw.begin(), raw.begin() + half);
+            wup.raw.assign(raw.begin() + half, raw.end());
+            wgate.format = wup.format = fmt;
+#ifdef DESIREEIA_CUDA_ENABLED
+            cuda_make_resident(wgate, n_ff, cols, loading_persistent_);
+            cuda_make_resident(wup, n_ff, cols, loading_persistent_);
+#endif
+            return true;
+        }
+    }
+
+    std::vector<float> flat;
+    if (!rd.read_tensor(name, flat) || flat.size() != (size_t) total_rows * cols) return false;
+    const size_t half = (size_t) n_ff * cols;
+    wgate.f.assign(flat.begin(), flat.begin() + half);
+    wup.f.assign(flat.begin() + half, flat.end());
+    wgate.format = wup.format = MatVecFormat::Float;
+    return true;
+}
+
 bool DenseForward::load_qkv_fused(ModelReader& rd, const std::string& name,
                                    uint32_t q_dim, uint32_t kv_dim, uint32_t cols,
                                    MatVec& wq, MatVec& wk, MatVec& wv) {
@@ -2048,17 +2181,26 @@ bool DenseForward::load_layer_data(ModelReader& rd, uint32_t il, LayerWeights& w
     // no_pre_norm (olmo2, exaone4): these tensors don't exist at all in the
     // GGUF (only the sandwich post-norms replace them, read below), so
     // they must not be requested as mandatory.
-    if (quirks_.no_pre_norm) {
-        w.attn_norm.clear();
-        w.ffn_norm.clear();
-    } else if (quirks_.parallel_residual) {
-        // cohere2: a single norm (attn_norm) feeds BOTH the attention AND
-        // the FFN — ffn_norm.weight doesn't exist at all in the GGUF.
-        if (!rd.read_tensor(p + "attn_norm.weight", w.attn_norm) || w.attn_norm.size() != cfg_.n_embd) return false;
-        w.ffn_norm.clear();
-    } else {
+    if (quirks_.norm_no_weights) {
+        w.attn_norm.assign(cfg_.n_embd, 1.0f);
+        w.ffn_norm.assign(cfg_.n_embd, 1.0f);
+    } else if (quirks_.parallel_residual && quirks_.fused_qkv) {
+        // One norm may feed both halves; ffn_norm, when present, is the FFN's
+        // own and attn_norm then belongs to the attention (attn_norm2 below).
         if (!rd.read_tensor(p + "attn_norm.weight", w.attn_norm) || w.attn_norm.size() != cfg_.n_embd) { last_fail_ = "attn_norm.weight il=" + std::to_string(il); return false; }
-        if (!rd.read_tensor(p + "ffn_norm.weight", w.ffn_norm) || w.ffn_norm.size() != cfg_.n_embd) { last_fail_ = "ffn_norm.weight il=" + std::to_string(il); return false; }
+    } else {
+        if (quirks_.no_pre_norm) {
+            w.attn_norm.clear();
+            w.ffn_norm.clear();
+        } else if (quirks_.parallel_residual) {
+            // cohere2: a single norm (attn_norm) feeds BOTH the attention AND
+            // the FFN — ffn_norm.weight doesn't exist at all in the GGUF.
+            if (!rd.read_tensor(p + "attn_norm.weight", w.attn_norm) || w.attn_norm.size() != cfg_.n_embd) return false;
+            w.ffn_norm.clear();
+        } else {
+            if (!rd.read_tensor(p + "attn_norm.weight", w.attn_norm) || w.attn_norm.size() != cfg_.n_embd) { last_fail_ = "attn_norm.weight il=" + std::to_string(il); return false; }
+            if (!rd.read_tensor(p + "ffn_norm.weight", w.ffn_norm) || w.ffn_norm.size() != cfg_.n_embd) { last_fail_ = "ffn_norm.weight il=" + std::to_string(il); return false; }
+        }
     }
 
     // Norm bias: only LayerNorm architectures (stablelm, orion, etc.) have
@@ -2290,6 +2432,21 @@ bool DenseForward::load_layer_data(ModelReader& rd, uint32_t il, LayerWeights& w
         }
     }
 
+    // Parallel attention and FFN with a norm each: attention reads attn_norm
+    // (kept in attn_norm2 here) and the FFN reads ffn_norm.
+    if (quirks_.parallel_residual && quirks_.fused_qkv && w.attn_norm2.empty()) {
+        std::vector<float> fw, fb;
+        rd.read_tensor(p + "ffn_norm.weight", fw);
+        if (fw.size() == cfg_.n_embd) {
+            rd.read_tensor(p + "ffn_norm.bias", fb);
+            if (fb.size() != cfg_.n_embd) fb.clear();
+            w.attn_norm2 = std::move(w.attn_norm);
+            w.attn_norm2_b = std::move(w.attn_norm_b);
+            w.attn_norm = std::move(fw);
+            w.attn_norm_b = std::move(fb);
+        }
+    }
+
     // "Dense-lead" layer (deepseek2/3, see DenseConfig::n_layer_dense_lead):
     // below that threshold, classic gated FFN even though n_expert>0 globally.
     const bool layer_is_moe = cfg_.n_expert > 0 && il >= cfg_.n_layer_dense_lead;
@@ -2328,8 +2485,8 @@ bool DenseForward::load_layer_data(ModelReader& rd, uint32_t il, LayerWeights& w
             if (w.router_bias.size() != cfg_.n_expert) w.router_bias.clear();
         }
         w.ffn_gate_shexp = MatVec{}; w.ffn_up_shexp = MatVec{}; w.ffn_down_shexp = MatVec{};
-        if (quirks_.mla && cfg_.n_expert_shared > 0) {
-            const uint32_t n_ff_sh = cfg_.n_ff_expert * cfg_.n_expert_shared;
+        const uint32_t n_ff_sh = quirks_.mla ? cfg_.n_ff_expert * cfg_.n_expert_shared : cfg_.n_ff_shexp;
+        if (n_ff_sh > 0) {
             if (!load_matrix(rd, p + "ffn_gate_shexp.weight", n_ff_sh, cfg_.n_embd, w.ffn_gate_shexp)) { last_fail_ = "ffn_gate_shexp.weight il=" + std::to_string(il); return false; }
             if (!load_matrix(rd, p + "ffn_up_shexp.weight", n_ff_sh, cfg_.n_embd, w.ffn_up_shexp)) { last_fail_ = "ffn_up_shexp.weight il=" + std::to_string(il); return false; }
             if (!load_matrix(rd, p + "ffn_down_shexp.weight", cfg_.n_embd, n_ff_sh, w.ffn_down_shexp)) { last_fail_ = "ffn_down_shexp.weight il=" + std::to_string(il); return false; }
@@ -2338,12 +2495,16 @@ bool DenseForward::load_layer_data(ModelReader& rd, uint32_t il, LayerWeights& w
         w.router = MatVec{};
         w.router_bias.clear();
         w.ffn_gate_shexp = MatVec{}; w.ffn_up_shexp = MatVec{}; w.ffn_down_shexp = MatVec{};
-        if (quirks_.ffn_gated) {
-            if (!load_matrix(rd, p + "ffn_gate.weight", cfg_.n_ff, cfg_.n_embd, w.wff_gate)) { last_fail_ = "ffn_gate.weight(dense-lead) il=" + std::to_string(il) + " n_ff=" + std::to_string(cfg_.n_ff); return false; }
+        if (quirks_.fused_gate_up) {
+            if (!load_gate_up_fused(rd, p + "ffn_up.weight", cfg_.n_ff, cfg_.n_embd, w.wff_gate, w.wff_up)) { last_fail_ = "ffn_up.weight(fused gate+up) il=" + std::to_string(il) + " n_ff=" + std::to_string(cfg_.n_ff); return false; }
         } else {
-            w.wff_gate = MatVec{};
+            if (quirks_.ffn_gated) {
+                if (!load_matrix(rd, p + "ffn_gate.weight", cfg_.n_ff, cfg_.n_embd, w.wff_gate)) { last_fail_ = "ffn_gate.weight(dense-lead) il=" + std::to_string(il) + " n_ff=" + std::to_string(cfg_.n_ff); return false; }
+            } else {
+                w.wff_gate = MatVec{};
+            }
+            if (!load_matrix(rd, p + "ffn_up.weight", cfg_.n_ff, cfg_.n_embd, w.wff_up)) { last_fail_ = "ffn_up.weight(dense-lead) il=" + std::to_string(il) + " n_ff=" + std::to_string(cfg_.n_ff); return false; }
         }
-        if (!load_matrix(rd, p + "ffn_up.weight", cfg_.n_ff, cfg_.n_embd, w.wff_up)) { last_fail_ = "ffn_up.weight(dense-lead) il=" + std::to_string(il) + " n_ff=" + std::to_string(cfg_.n_ff); return false; }
         if (!load_matrix(rd, p + "ffn_down.weight", cfg_.n_embd, cfg_.n_ff, w.wff_down)) { last_fail_ = "ffn_down.weight(dense-lead) il=" + std::to_string(il) + " n_ff=" + std::to_string(cfg_.n_ff); return false; }
 
         w.ffn_up_b.clear();
@@ -2725,7 +2886,8 @@ bool DenseForward::prefill_cuda_layers(ModelReader& rd, std::vector<float>& x,
     // Same model-level shape as the single-token device layer.
     if (!quirks_.ffn_gated || cfg_.n_expert != 0 || quirks_.alibi || quirks_.mla ||
         (quirks_.qk_norm && quirks_.qk_norm_full_width) || quirks_.no_pre_norm ||
-        quirks_.layer_norm || quirks_.parallel_residual || cfg_.clamp_kqv > 0.0f) {
+        quirks_.layer_norm || quirks_.parallel_residual || cfg_.clamp_kqv > 0.0f ||
+        cfg_.q_scale != 1.0f || cfg_.residual_scale != 1.0f) {
         return false;
     }
     const uint32_t n_layers = cfg_.n_layers;
@@ -2895,6 +3057,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
     last_fail_.clear();
     if (n_tokens == 0 || tokens == nullptr) { last_fail_ = "bad args to step"; return false; }
     if (tok_embd_.empty()) { last_fail_ = "tok_embd_ empty"; return false; }
+    if (tier_) tier_->tick();
 
     // Windowed cache: a local layer holds a bounded number of positions, so a long prompt goes through in blocks, each
     // one through every layer before the next starts (the tail of a block is what the next block's window needs).
@@ -2944,7 +3107,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
     // never comes back to the host.
     static const bool head_dev_on = std::getenv("DESIREEIA_CUDA_NO_HEAD_DEVICE") == nullptr;
     const MatVec& head_m = out_head_.empty() ? tok_embd_ : out_head_;
-    const bool head_dev = head_dev_on && n_tokens == 1 && !all_logits &&
+    const bool head_dev = head_dev_on && n_tokens == 1 && !all_logits && out_b_.empty() &&
         g_active_backend == DESIREEIA_BACKEND_CUDA && !quirks_.layer_norm && out_norm_b_.empty() &&
         head_m.cuda_qs && head_m.lora.empty() &&
         (head_m.format == MatVecFormat::Q8_0 ? (bool) head_m.cuda_scale : cuda_fmt_of(head_m.format) != 0);
@@ -2968,8 +3131,8 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                 for (size_t p = b; p < e; ++p) {
                     float* xp = x.data() + p * n_embd;
                     if (!embed_row((uint32_t) tokens[p], xp)) { embed_ok = false; return; }
-                    if (quirks_.embd_scale_sqrt) {
-                        const float sc = sqrtf((float) n_embd);
+                    if (cfg_.embd_mul != 0.0f) {
+                        const float sc = cfg_.embd_mul;
                         for (uint32_t i = 0; i < n_embd; ++i) xp[i] *= sc;
                     }
                     if (!pos_embd_.empty()) {
@@ -2999,8 +3162,8 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
         if (!overridden) {
             if (!embed_row((uint32_t) t, x.data() + p * n_embd)) { last_fail_ = "embed_row failed t=" + std::to_string(t); return false; }
         }
-        if (quirks_.embd_scale_sqrt) {
-            const float s = sqrtf((float) n_embd);
+        if (cfg_.embd_mul != 0.0f) {
+            const float s = cfg_.embd_mul;
             float* xp = x.data() + p * n_embd;
             for (uint32_t i = 0; i < n_embd; ++i) xp[i] *= s;
         }
@@ -3315,6 +3478,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                 float* kp = k_all.data() + p * kv_dim;
                 float* vp = v_all.data() + p * kv_dim;
 
+                if (cfg_.q_scale != 1.0f) for (uint32_t i = 0; i < q_dim; ++i) qp[i] *= cfg_.q_scale;
                 if (quirks_.qkv_bias) {
                     add_bias(qp, lw->bq.empty() ? nullptr : lw->bq.data(), q_dim);
                     add_bias(kp, lw->bk.empty() ? nullptr : lw->bk.data(), kv_dim);
@@ -3543,6 +3707,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                 if (quirks_.sandwich_norm) {
                     rms_norm_vec(projp, lw->post_attn_norm.data(), projp, n_embd, rms_eps);
                 }
+                if (cfg_.residual_scale != 1.0f) for (uint32_t i = 0; i < n_embd; ++i) projp[i] *= cfg_.residual_scale;
                 if (quirks_.parallel_residual) {
                     // cohere2: proj_all stays ONLY the attention output
                     // (the input residual gets added at the end together
@@ -3563,28 +3728,39 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
             } });
 
             if (cfg_.n_expert > 0) {
-                // MoE branch: per-token gating (depends on the router for
-                // every position), stays iterated token by token as before.
+                // MoE branch. With an ExpertTier the experts of the whole block are
+                // computed at once; otherwise token by token.
+                std::vector<float> mixed;
+                if (tier_) {
+                    mixed.resize((size_t) n_tokens * n_embd);
+                    tier_mix(*lw, l, ffn_xn_all.data(), n_tokens, mixed.data());
+                }
                 for (size_t p = 0; p < n_tokens; ++p) {
                     float* xnp = ffn_xn_all.data() + p * n_embd;
                     float* projp = proj_all.data() + p * n_embd;
-                    matvec(lw->router, cfg_.n_expert, n_embd, xnp, router_logits.data());
-                    auto selected = moe_route(router_logits, cfg_.n_expert_used, cfg_.moe_norm_w, cfg_.moe_w_scale);
-                    maybe_prefetch_experts(*lw, l, selected);
-                    maybe_predict_next_layer(l, xnp, selected);
-                    std::fill(expert_out.begin(), expert_out.end(), 0.0f);
-                    for (const auto& sel : selected) {
-                        const uint32_t eidx = sel.first;
-                        const float weight = sel.second;
-                        if (!expert_ffn(*lw, l, eidx, xnp, quirks_.gelu_tanh,
-                                        ffn, ffn_gate, fout, egate, eup, edown)) {
-                            continue;
+                    if (tier_) {
+                        std::copy_n(mixed.data() + p * n_embd, n_embd, expert_out.data());
+                    } else {
+                        matvec(lw->router, cfg_.n_expert, n_embd, xnp, router_logits.data());
+                        auto selected = moe_route(router_logits, cfg_.n_expert_used, cfg_.moe_norm_w, cfg_.moe_w_scale);
+                        maybe_prefetch_experts(*lw, l, selected);
+                        maybe_predict_next_layer(l, xnp, selected);
+                        std::fill(expert_out.begin(), expert_out.end(), 0.0f);
+                        for (const auto& sel : selected) {
+                            const uint32_t eidx = sel.first;
+                            const float weight = sel.second;
+                            if (!expert_ffn(*lw, l, eidx, xnp, quirks_.gelu_tanh,
+                                            ffn, ffn_gate, fout, egate, eup, edown)) {
+                                continue;
+                            }
+                            for (uint32_t i = 0; i < n_embd; ++i) expert_out[i] += weight * fout[i];
                         }
-                        for (uint32_t i = 0; i < n_embd; ++i) expert_out[i] += weight * fout[i];
                     }
+                    shared_add(*lw, xnp, 1, expert_out.data());
                     if (quirks_.sandwich_norm) {
                         rms_norm_vec(expert_out.data(), lw->post_ffn_norm.data(), expert_out.data(), n_embd, rms_eps);
                     }
+                    if (cfg_.residual_scale != 1.0f) for (float& v : expert_out) v *= cfg_.residual_scale;
                     float* xn2 = x.data() + p * n_embd;
                     if (quirks_.parallel_residual) {
                         const float* xp = x.data() + p * n_embd; // read BEFORE writing xn2 (same buffer)
@@ -3615,6 +3791,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                     if (quirks_.sandwich_norm) {
                         rms_norm_vec(foutp, lw->post_ffn_norm.data(), foutp, n_embd, rms_eps);
                     }
+                    if (cfg_.residual_scale != 1.0f) for (uint32_t i = 0; i < n_embd; ++i) foutp[i] *= cfg_.residual_scale;
                     float* xn2 = x.data() + p * n_embd;
                     if (quirks_.parallel_residual) {
                         // xn2 and xp point at the SAME cell (x[p]): reading
@@ -3636,6 +3813,8 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                     if (has_up_b) for (uint32_t i = 0; i < cfg_.n_ff; ++i) ffnp[i] += lw->ffn_up_b[i];
                     if (quirks_.ffn_act == DenseQuirks::PlainFfnAct::ReluSqr) {
                         for (uint32_t i = 0; i < cfg_.n_ff; ++i) ffnp[i] = relu_sqr(ffnp[i]);
+                    } else if (quirks_.ffn_act == DenseQuirks::PlainFfnAct::GeluErf) {
+                        for (uint32_t i = 0; i < cfg_.n_ff; ++i) ffnp[i] = 0.5f * ffnp[i] * (1.0f + std::erf(ffnp[i] * 0.70710678f));
                     } else {
                         for (uint32_t i = 0; i < cfg_.n_ff; ++i) ffnp[i] = gelu_tanh(ffnp[i]);
                     }
@@ -3649,8 +3828,13 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                     if (quirks_.sandwich_norm) {
                         rms_norm_vec(foutp, lw->post_ffn_norm.data(), foutp, n_embd, rms_eps);
                     }
+                    if (cfg_.residual_scale != 1.0f) for (uint32_t i = 0; i < n_embd; ++i) foutp[i] *= cfg_.residual_scale;
                     float* xn2 = x.data() + p * n_embd;
-                    for (uint32_t i = 0; i < n_embd; ++i) xn2[i] = foutp[i] + projp[i];
+                    if (quirks_.parallel_residual) {
+                        for (uint32_t i = 0; i < n_embd; ++i) xn2[i] = foutp[i] + projp[i] + xn2[i];
+                    } else {
+                        for (uint32_t i = 0; i < n_embd; ++i) xn2[i] = foutp[i] + projp[i];
+                    }
                 } });
             }
             continue;
@@ -3679,7 +3863,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                 !quirks_.no_pre_norm && !quirks_.layer_norm &&
                 !quirks_.parallel_residual &&
                 (!quirks_.attn_gate || cuda_layer_ready(lw->attn_gate)) &&
-                cfg_.clamp_kqv <= 0.0f &&
+                cfg_.clamp_kqv <= 0.0f && cfg_.q_scale == 1.0f && cfg_.residual_scale == 1.0f &&
                 lw->attn_norm2.empty() && lw->attn_norm_b.empty() &&
                 lw->ffn_norm_b.empty() && lw->bo.empty() && lw->ffn_down_b.empty() &&
                 cuda_layer_ready(lw->wq) && cuda_layer_ready(lw->wk) &&
@@ -3690,7 +3874,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                 lw->wo.lora.empty() && lw->wff_gate.lora.empty() &&
                 lw->wff_up.lora.empty() && lw->wff_down.lora.empty()) {
 
-                const bool do_rope = !quirks_.rope_only_swa || cfg_.layer_is_swa(l);
+                const bool do_rope = !quirks_.no_rope && (!quirks_.rope_only_swa || cfg_.layer_is_swa(l));
                 // With no sliding-window pattern every layer shares the
                 // same RoPE parameters and window, so the table is built
                 // and sent once per token rather than 36 times.
@@ -3753,7 +3937,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                     la.x_from_token = 1;
                     la.embd_qs = tok_embd_.cuda_qs.get();
                     la.embd_scale = tok_embd_.cuda_scale.get();
-                    la.embd_mul = quirks_.embd_scale_sqrt ? sqrtf((float) n_embd) : 0.0f;
+                    la.embd_mul = cfg_.embd_mul;
                 }
                 la.download_x = (l + 1 == cfg_.n_layers && !head_dev) ? 1 : 0;
                 la.upload_dyn = send_dyn ? 1 : 0;
@@ -3835,7 +4019,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                 lw->wq.lora.empty() && lw->wk.lora.empty() &&
                 lw->wv.lora.empty() && lw->wo.lora.empty() && lw->bo.empty()) {
 
-                const bool do_rope = !quirks_.rope_only_swa || cfg_.layer_is_swa(l);
+                const bool do_rope = !quirks_.no_rope && (!quirks_.rope_only_swa || cfg_.layer_is_swa(l));
                 // With no sliding-window pattern every layer shares the
                 // same RoPE parameters and window, so the table is built
                 // and sent once per token rather than 36 times.
@@ -3898,6 +4082,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                 {&lw->wv, kv_dim, n_embd, v.data()},
             };
             matvec_shared_group(qkv, 3, attn_in, qk_xq, qk_dscale, qk_xsum);
+            if (cfg_.q_scale != 1.0f) for (float& v : q) v *= cfg_.q_scale;
             if (quirks_.qkv_bias) {
                 add_bias(q.data(), lw->bq.empty() ? nullptr : lw->bq.data(), q_dim);
                 add_bias(k.data(), lw->bk.empty() ? nullptr : lw->bk.data(), kv_dim);
@@ -3930,7 +4115,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
             // A single cache build per layer, then reused by every Q and K
             // head (see rope_cache_init). rope_only_swa (cohere2): NoPE on
             // global layers, no rope call.
-            if (!quirks_.rope_only_swa || cfg_.layer_is_swa(l)) {
+            if (!quirks_.no_rope && (!quirks_.rope_only_swa || cfg_.layer_is_swa(l))) {
                 const uint32_t n_rot_l = cfg_.layer_n_rot(l);
                 rope_fill(rope_cache, l, n_rot_l, pos, rope_th, rope_sc);
                 for (uint32_t h = 0; h < n_head; ++h) {
@@ -4137,6 +4322,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
             if (quirks_.sandwich_norm) {
                 rms_norm_vec(proj.data(), lw->post_attn_norm.data(), proj.data(), n_embd, rms_eps);
             }
+            if (cfg_.residual_scale != 1.0f) for (float& v : proj) v *= cfg_.residual_scale;
             if (quirks_.parallel_residual) {
                 // cohere2: proj stays ONLY the attention output (the
                 // residual gets added at the end together with the FFN
@@ -4160,21 +4346,26 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                 // outputs of only the selected experts, fetched from
                 // ExpertStore (dequantized; no quantized kernel for the
                 // experts yet, a known gap).
-                matvec(lw->router, cfg_.n_expert, n_embd, xnp, router_logits.data());
-                auto selected = moe_route(router_logits, cfg_.n_expert_used, cfg_.moe_norm_w, cfg_.moe_w_scale);
-                maybe_prefetch_experts(*lw, l, selected);
-                maybe_predict_next_layer(l, xnp, selected);
+                if (tier_) {
+                    tier_mix(*lw, l, xnp, 1, expert_out.data());
+                } else {
+                    matvec(lw->router, cfg_.n_expert, n_embd, xnp, router_logits.data());
+                    auto selected = moe_route(router_logits, cfg_.n_expert_used, cfg_.moe_norm_w, cfg_.moe_w_scale);
+                    maybe_prefetch_experts(*lw, l, selected);
+                    maybe_predict_next_layer(l, xnp, selected);
 
-                std::fill(expert_out.begin(), expert_out.end(), 0.0f);
-                for (const auto& sel : selected) {
-                    const uint32_t eidx = sel.first;
-                    const float weight = sel.second;
-                    if (!expert_ffn(*lw, l, eidx, xnp, quirks_.gelu_tanh,
-                                    ffn, ffn_gate, fout, egate, eup, edown)) {
-                        continue;
+                    std::fill(expert_out.begin(), expert_out.end(), 0.0f);
+                    for (const auto& sel : selected) {
+                        const uint32_t eidx = sel.first;
+                        const float weight = sel.second;
+                        if (!expert_ffn(*lw, l, eidx, xnp, quirks_.gelu_tanh,
+                                        ffn, ffn_gate, fout, egate, eup, edown)) {
+                            continue;
+                        }
+                        for (uint32_t i = 0; i < n_embd; ++i) expert_out[i] += weight * fout[i];
                     }
-                    for (uint32_t i = 0; i < n_embd; ++i) expert_out[i] += weight * fout[i];
                 }
+                shared_add(*lw, xnp, 1, expert_out.data());
                 fout = expert_out;
             } else if (quirks_.ffn_gated) {
 #ifdef DESIREEIA_CUDA_ENABLED
@@ -4229,6 +4420,8 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                 }
                 if (quirks_.ffn_act == DenseQuirks::PlainFfnAct::ReluSqr) {
                     for (uint32_t i = 0; i < cfg_.n_ff; ++i) ffn[i] = relu_sqr(ffn[i]);
+                } else if (quirks_.ffn_act == DenseQuirks::PlainFfnAct::GeluErf) {
+                    for (uint32_t i = 0; i < cfg_.n_ff; ++i) ffn[i] = 0.5f * ffn[i] * (1.0f + std::erf(ffn[i] * 0.70710678f));
                 } else {
                     for (uint32_t i = 0; i < cfg_.n_ff; ++i) ffn[i] = gelu_tanh(ffn[i]);
                 } }
@@ -4242,6 +4435,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
             if (quirks_.sandwich_norm) {
                 rms_norm_vec(fout.data(), lw->post_ffn_norm.data(), fout.data(), n_embd, rms_eps);
             }
+            if (cfg_.residual_scale != 1.0f) for (float& v : fout) v *= cfg_.residual_scale;
             float* xn2 = x.data() + p * n_embd;
             if (quirks_.parallel_residual) {
                 // xn2 and xp point at the same cell x[p]: reading xp[i]
@@ -4334,10 +4528,8 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
         }
     }
 
-    if (cfg_.logit_scale != 0.0f) {
-        for (float& v : last_logits) v *= cfg_.logit_scale;
-        if (all_logits) for (float& v : *all_logits) v *= cfg_.logit_scale;
-    }
+    finish_logits(last_logits);
+    if (all_logits) finish_logits(*all_logits);
     return true;
 }
 
@@ -4424,6 +4616,10 @@ int mv_cuda_format(const MatVec& m, const void** d_w) {
     return 0;
 }
 
+bool mv_format(int quant_type, uint32_t cols, MatVecFormat& fmt) {
+    return quant_format_for(quant_type, cols, fmt);
+}
+
 bool mv_load(ModelReader& rd, const std::string& name, uint32_t rows, uint32_t cols, MatVec& out, bool resident) {
     out = MatVec{};
     std::vector<uint8_t> raw;
@@ -4500,6 +4696,50 @@ bool mv_load(ModelReader& rd, const std::string& name, uint32_t rows, uint32_t c
 }
 
 void mv_apply(const MatVec& m, size_t r, size_t c, const float* x, float* y) { matvec(m, r, c, x, y); }
+
+void mv_apply_raw(MatVecFormat fmt, const uint8_t* data, size_t r, size_t c, const float* x, size_t n_tok, float* y) {
+    if (n_tok > 1) {
+        switch (fmt) {
+            case MatVecFormat::Q4_0: matmul_q4_0_batch(data, r, c, x, n_tok, y); return;
+            case MatVecFormat::Q4_K: matmul_q4_k_batch(data, r, c, x, n_tok, y); return;
+            case MatVecFormat::Q5_K: matmul_q5_k_batch(data, r, c, x, n_tok, y); return;
+            case MatVecFormat::Q6_K: matmul_q6_k_batch(data, r, c, x, n_tok, y); return;
+            case MatVecFormat::Q8_0: matmul_q8_0_batch(data, r, c, x, n_tok, y); return;
+            default: break;
+        }
+    }
+    for (size_t t = 0; t < n_tok; ++t) {
+        if (fmt == MatVecFormat::Float) matmul_f32(reinterpret_cast<const float*>(data), r, c, x + t * c, y + t * r);
+        else matvec_raw(fmt, data, r, c, x + t * c, y + t * r);
+    }
+}
+
+int mv_device_code(MatVecFormat fmt) {
+#ifdef DESIREEIA_CUDA_ENABLED
+    return g_active_backend == DESIREEIA_BACKEND_CUDA && fmt != MatVecFormat::Q8_0 ? cuda_fmt_of(fmt) : 0;
+#else
+    (void) fmt;
+    return 0;
+#endif
+}
+
+bool mv_apply_device(int code, const void* d_w, size_t r, size_t c, const float* x, size_t n_tok, float* y) {
+#ifdef DESIREEIA_CUDA_ENABLED
+    if (n_tok > 1 && matmul_kquant_cuda_batch(code, d_w, r, c, x, n_tok, y) == DESIREEIA_OK) return true;
+    for (size_t t = 0; t < n_tok; ++t)
+        if (matmul_kquant_cuda_resident(code, d_w, r, c, x + t * c, y + t * r) != DESIREEIA_OK) return false;
+    return true;
+#else
+    (void) code; (void) d_w; (void) r; (void) c; (void) x; (void) n_tok; (void) y;
+    return false;
+#endif
+}
+
+// n_tok activations of length c, one after the other; y is [token][row].
+void mv_apply_batch(const MatVec& m, size_t r, size_t c, const float* x, size_t n_tok, float* y) {
+    if (n_tok == 1) matvec(m, r, c, x, y);
+    else matvec_batch(m, r, c, x, n_tok, y);
+}
 
 // Matrices that read the same activation: one device episode when they are all resident K-quant matrices.
 void mv_apply_group(const MatVec* const* ms, const size_t* rows, float* const* ys, size_t n, size_t c, const float* x) {

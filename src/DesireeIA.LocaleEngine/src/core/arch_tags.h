@@ -72,6 +72,14 @@ enum class ArchKind {
                // parallel topology but a fused QKV tensor isn't covered
                // by this ArchKind — see Falcon below.
     CommandR,  // cohere2 without the sliding-window/NoPE layout: every layer uses RoPE
+    Qwen35,    // hybrid linear + full attention, separate forward path (HybridForward)
+    Olmoe,     // experts, QK-norm over the whole Q and K, router weights not renormalised
+    Glm4,      // fused gate+up FFN, norms both before and after attention and FFN, biased QKV
+    Olmo,      // LayerNorm with no weights, gated SiLU FFN
+    Phi2,      // one LayerNorm feeds attention and FFN (parallel), fused QKV, GELU FFN, output bias
+    GptNeoX,   // fused QKV, LayerNorm, GELU; parallel or sequential as the file declares
+    Granite,   // embedding, attention, residual and logit scales; dense or experts
+    Phi3,      // RMSNorm before attention and FFN; QKV fused, gate+up fused
     Falcon,    // parallel topology like Cohere2, but with QKV fused into
                // one tensor (DenseQuirks::fused_qkv) and LayerNorm WITH
                // bias. RoPE applies on every layer (unlike Cohere2, no
@@ -145,6 +153,8 @@ struct DenseQuirks {
     // blk.N.attn_norm.bias / blk.N.ffn_norm.bias / output_norm.bias, all
     // optional (absent = 0, i.e. RMSNorm-like behavior with no offset).
     bool layer_norm = false;
+    // The LayerNorms have no weight or bias tensors at all.
+    bool norm_no_weights = false;
 
     // Non-gated FFN: a single up projection -> activation -> down
     // projection, with no ffn_gate (left unused). The families that need
@@ -153,7 +163,7 @@ struct DenseQuirks {
     // the dense GQA/Gemma/Qwen family, which always had two separate
     // gate+up projections.
     bool ffn_gated = true;
-    enum class PlainFfnAct { Gelu, ReluSqr };
+    enum class PlainFfnAct { Gelu, ReluSqr, GeluErf };
     // Only used when ffn_gated == false.
     PlainFfnAct ffn_act = PlainFfnAct::Gelu;
 
@@ -203,6 +213,11 @@ struct DenseQuirks {
     // and the direct quantized formats (no quantization block ever spans a
     // row boundary).
     bool fused_qkv = false;
+
+    // Gate and up fused into blk.N.ffn_up.weight, shape {n_embd, 2*n_ff}
+    // (phi3): the first n_ff rows are the gate, the rest the up projection.
+    // There is no ffn_gate.weight. Split by ROW at load time, like fused_qkv.
+    bool fused_gate_up = false;
 
     // No RoPE at all (gpt2: absolute position; bloom/mpt: ALiBi). Q/K stay
     // unchanged after the projection step.

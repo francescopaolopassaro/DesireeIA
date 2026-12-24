@@ -13,6 +13,7 @@
 #include "core/thread_pool.h"
 #include "models/dense_forward.h"
 #include "models/ssm_forward.h"
+#include "models/hybrid_forward.h"
 #include "models/gemma4_forward.h"
 #include "models/bert_forward.h"
 #include "models/decision_model.h"
@@ -238,13 +239,14 @@ static void drain_pipeline(EngineContext* c) {
 static size_t reusable_prefix(const EngineContext* c, const int32_t* tokens, size_t n_tokens) {
     if (c->session_mode == 0 || !c->kv_valid || n_tokens < 2) return 0;
     const DenseForward* df = dynamic_cast<const DenseForward*>(c->gf);
-    if (!df) return 0;   // recurrent state (SSM) cannot be rewound to a position
+    const HybridForward* hf = dynamic_cast<const HybridForward*>(c->gf);
+    if (!df && !hf) return 0;   // recurrent state (SSM) cannot be rewound to a position
     size_t cached = c->session_mode == 2 ? c->kv_tokens.size() : c->kv_prefilled;
-    size_t limit = std::min({cached, c->kv_tokens.size(), n_tokens - 1, df->cache_len()});
+    size_t limit = std::min({cached, c->kv_tokens.size(), n_tokens - 1, df ? df->cache_len() : hf->cache_len()});
     size_t n = 0;
     while (n < limit && c->kv_tokens[n] == tokens[n]) ++n;
     // windowed cache: the local layers may no longer hold the rows the cut needs; then the prompt is prefilled again
-    return df->usable_prefix(n);
+    return df ? df->usable_prefix(n) : hf->usable_prefix(n);
 }
 
 static void invalidate_session(EngineContext* c) {
@@ -794,7 +796,7 @@ desireeia_ctx* engine_create(const char* model_path, const desireeia_plan& plan,
         static const char* kEogNames[] = {
             "<end_of_turn>", "<eos>", "</s>", "<|endoftext|>", "<|end_of_text|>",
             "<|im_end|>", "<|eot_id|>", "<|eom_id|>", "<EOT>", "[EOT]", "[EOS]",
-            "<end_of_utterance>",
+            "<end_of_utterance>", "<|end|>", "<|user|>", "<|observation|>",
         };
         if (vocab.eos_id >= 0) ctx->eog_ids.insert(vocab.eos_id);
         for (size_t i = 0; i < vocab.tokens.size(); ++i) {
@@ -864,6 +866,17 @@ desireeia_ctx* engine_create(const char* model_path, const desireeia_plan& plan,
         } else {
             delete sf;
             if (log) log(3, "ssm forward init failed");
+        }
+    } else if (meta.format == DESIREEIA_FORMAT_GGUF && arch_kind == ArchKind::Qwen35) {
+        HybridForward* hf = new HybridForward;
+        if (hf->open(*reader, meta, (int32_t) ctx->st.plan.backend)) {
+            ctx->gf = hf;
+            ctx->hooks.cancel = &ctx->cancel;
+            ctx->gf->set_hooks(&ctx->hooks);
+            if (log) log(5, "hybrid forward ready");
+        } else {
+            if (log) log(3, ("hybrid forward init failed: " + hf->last_fail()).c_str());
+            delete hf;
         }
     } else if (meta.format == DESIREEIA_FORMAT_GGUF && arch_kind != ArchKind::Unknown) {
         DenseForward* df = new DenseForward;
@@ -1490,8 +1503,9 @@ bool engine_predict(desireeia_ctx* ctx, const int32_t* tokens, size_t n_tokens, 
             }
         }
     }
-    if (reuse > 0) static_cast<DenseForward*>(c->gf)->truncate_cache(reuse);
-    else c->gf->reset_cache();
+    if (reuse == 0) c->gf->reset_cache();
+    else if (HybridForward* hf = dynamic_cast<HybridForward*>(c->gf)) hf->truncate_cache(reuse);
+    else static_cast<DenseForward*>(c->gf)->truncate_cache(reuse);
     c->last_reused = reuse;
 
     std::vector<float> logits;

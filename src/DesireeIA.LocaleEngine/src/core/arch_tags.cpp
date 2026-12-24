@@ -43,11 +43,21 @@ ArchKind detect_arch(const std::string& tag) {
 
     // --- qwen family ---
     if (tag == "qwen2" || tag == "qwen2moe") return ArchKind::Qwen2;
-    if (tag == "qwen3" || tag == "qwen35") return ArchKind::Qwen3;
+    if (tag == "qwen3" || tag == "qwen3moe") return ArchKind::Qwen3;
+    if (tag == "qwen35" || tag == "qwen35moe") return ArchKind::Qwen35;
     // qwen v1: no quirks beyond SiLU + gated FFN, same shape as DenseGqa.
     if (tag == "qwen") return ArchKind::DenseGqa;
 
     if (tag == "mistral") return ArchKind::Mistral;
+    if (tag == "phi3") return ArchKind::Phi3;
+    if (tag == "phi2") return ArchKind::Phi2;
+    if (tag == "olmo") return ArchKind::Olmo;
+    if (tag == "gptneox") return ArchKind::GptNeoX;
+    if (tag == "granite" || tag == "granitemoe") return ArchKind::Granite;
+    // Absolute positions, fused QKV with bias, LayerNorm: the gpt2 shape.
+    if (tag == "starcoder") return ArchKind::Gpt2;
+    if (tag == "olmoe") return ArchKind::Olmoe;
+    if (tag == "glm4") return ArchKind::Glm4;
     if (tag == "seed_oss" || tag == "seed-oss") return ArchKind::SeedOss;
 
     // --- LayerNorm instead of RMSNorm, otherwise sequential structure ---
@@ -157,7 +167,8 @@ bool arch_rope_adjacent_pairs(const std::string& tag) {
            tag == "internlm2" || tag == "baichuan" || tag == "xverse"  ||
            tag == "smollm3"   || tag == "nanbeige" || tag == "mistral" ||
            tag == "arcee"     || tag == "cohere2"  || tag == "command-r" ||
-           tag == "ernie4_5"  || tag == "mistral3";
+           tag == "ernie4_5"  || tag == "mistral3" || tag == "glm4"     ||
+           tag == "olmo"      || tag == "granite"  || tag == "granitemoe";
 }
 
 DenseQuirks quirks_for(ArchKind kind) {
@@ -262,6 +273,44 @@ DenseQuirks quirks_for(ArchKind kind) {
             q.qkv_bias = false; // fused QKV tensor, no separate bias tensor
             q.ffn_gated = false;
             q.ffn_act = DenseQuirks::PlainFfnAct::Gelu;
+            break;
+        case ArchKind::Olmoe:
+            q.gelu_tanh = false; // SiLU
+            q.qkv_bias = true;   // read if present
+            q.qk_norm = true;
+            q.qk_norm_full_width = true;
+            break;
+        case ArchKind::Glm4:
+            q.gelu_tanh = false; // SiLU
+            q.qkv_bias = true;
+            q.sandwich_norm = true;
+            q.fused_gate_up = true;
+            break;
+        case ArchKind::Olmo:
+            q.layer_norm = true;
+            q.norm_no_weights = true;
+            break;
+        case ArchKind::Phi2:
+            q.layer_norm = true;
+            q.fused_qkv = true;
+            q.qkv_bias = true;
+            q.parallel_residual = true;
+            q.ffn_gated = false;
+            break;
+        case ArchKind::GptNeoX:
+            q.layer_norm = true;
+            q.fused_qkv = true;
+            q.qkv_bias = true;
+            q.ffn_gated = false;
+            q.ffn_act = DenseQuirks::PlainFfnAct::GeluErf;
+            break;
+        case ArchKind::Granite:
+            q.qkv_bias = true; // read if present
+            break;
+        case ArchKind::Phi3:
+            q.gelu_tanh = false; // SiLU, gated FFN
+            q.fused_qkv = true;
+            q.fused_gate_up = true;
             break;
         case ArchKind::Spark25:
             // RMSNorm, sequential topology, gated FFN with GELU, QKV fused

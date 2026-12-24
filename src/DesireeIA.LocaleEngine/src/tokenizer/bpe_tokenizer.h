@@ -50,6 +50,8 @@ private:
     bool add_bos_default_ = true;
     // Raw UTF-8 mode (tokenizer tag "gemma4"): space -> U+2581, split only on newlines, no GPT2 byte map, <0xNN> byte fallback.
     bool raw_ = false;
+    bool split_digits_ = false; // one token per digit before the merges
+    bool split3_ = false; // digits in threes, spaces apart, whole words taken as they are (GLM-4)
 
     // Special-token cache (CONTROL/USER_DEFINED/UNKNOWN), sorted by
     // decreasing text length so the longest match wins.

@@ -158,6 +158,10 @@ struct DenseConfig {
     // the logits and never makes sense in practice — a safe sentinel for
     // "not set".
     float logit_scale = 0.0f;
+    float q_scale = 1.0f;        // applied to Q: a declared attention scale in place of 1/sqrt(head_dim)
+    float residual_scale = 1.0f; // on the attention and FFN outputs before they are added back
+    float embd_mul = 0.0f;       // on the token embeddings; 0 = none
+    uint32_t n_ff_shexp = 0;     // width of the expert every token goes through, 0 = none
 
     // ALiBi (bloom, mpt): the maximum slope used to derive the per-head
     // slope. With n_head_log2 = 1 << floor(log2(n_head)):
@@ -324,10 +328,20 @@ void lora_apply_delta_for_test(const MatVec& m, size_t r, size_t c, const float*
 // Matrix helpers shared with the forward engines in their own files.
 void mv_set_backend(int32_t backend);
 int mv_cuda_format(const MatVec& m, const void** d_w);
+// The kernel format for a tensor of this file type and row width, if there is one.
+bool mv_format(int quant_type, uint32_t cols, MatVecFormat& fmt);
 bool mv_load(ModelReader& rd, const std::string& name, uint32_t rows, uint32_t cols, MatVec& out, bool resident);
 void mv_apply(const MatVec& m, size_t r, size_t c, const float* x, float* y);
 void mv_apply_group(const MatVec* const* ms, const size_t* rows, float* const* ys, size_t n, size_t c, const float* x);
 bool mv_row(const MatVec& m, uint32_t cols, uint32_t idx, float* out);
+void mv_apply_batch(const MatVec& m, size_t r, size_t c, const float* x, size_t n_tok, float* y);
+// A bare quantized block, e.g. one expert inside a stacked tensor.
+void mv_apply_raw(MatVecFormat fmt, const uint8_t* data, size_t r, size_t c, const float* x, size_t n_tok, float* y);
+// Device format code of weights the GPU reads as stored, 0 when there is none (or no GPU backend).
+int mv_device_code(MatVecFormat fmt);
+bool mv_apply_device(int code, const void* d_w, size_t r, size_t c, const float* x, size_t n_tok, float* y);
+
+class ExpertTier;
 
 class DenseForward : public IForwardEngine {
 public:
@@ -519,6 +533,8 @@ private:
     // load_matrix() right after the base tensor is loaded, since that's
     // the one place rows/cols are already known for every named weight.
     void attach_lora_deltas(const std::string& name, uint32_t rows, uint32_t cols, MatVec& out);
+    bool load_gate_up_fused(ModelReader& rd, const std::string& name,
+                            uint32_t n_ff, uint32_t cols, MatVec& wgate, MatVec& wup);
     bool load_qkv_fused(ModelReader& rd, const std::string& name,
                          uint32_t q_dim, uint32_t kv_dim, uint32_t cols,
                          MatVec& wq, MatVec& wk, MatVec& wv);
@@ -619,6 +635,7 @@ private:
 
     std::vector<float> out_norm_;
     std::vector<float> out_norm_b_; // DenseQuirks::layer_norm, optional
+    std::vector<float> out_b_;      // bias of the output head, optional
     // Decode on device, layers that differ: pos/cc_start and RoPE table of
     // every layer, sent once per token (CudaLayerArgs::dyn_all).
     std::vector<uint32_t> dev_dyn_all_;
@@ -706,6 +723,16 @@ private:
     // expert at a time through ExpertStore. Decided at load, from whether the
     // layer cache can hold the model — see the note where it is set.
     bool stack_experts_ = false;
+    bool experts_fit_ = false; // every expert would fit in the RAM budget
+    // Set instead of the stacked layers when the experts have their own store,
+    // with copies of the most routed ones in VRAM (expert_tier.h).
+    std::shared_ptr<ExpertTier> tier_;
+    // Router and experts of one layer for n tokens: x and y are [token][n_embd].
+    // The shared expert's output, added to y for n tokens.
+    void shared_add(const LayerWeights& lw, const float* x, size_t n, float* y);
+    // Output bias and logit scale.
+    void finish_logits(std::vector<float>& logits) const;
+    void tier_mix(const LayerWeights& lw, uint32_t layer, const float* x, size_t n, float* y);
     std::vector<LayerWeights> layer_cache_;
     LayerWeights scratch_;
 
