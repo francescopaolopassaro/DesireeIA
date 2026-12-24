@@ -757,7 +757,14 @@ private:
     size_t kv_pos_bytes_() const { return (size_t) cfg_.n_head_kv * kv_q_row_bytes_; }
     size_t kv_layer_cap_(uint32_t l) const { return (kv_windowed_ && kv_is_local_[l]) ? kv_local_cap_ : cache_capacity_; }
     bool reserve_device_kv_(size_t bytes);
+    std::string arch_tag_;
+    bool noncausal_ = false;    // text diffusion: every position attends to the whole block
+    bool shift_logits_ = true;  // position i is predicted by the logits of i-1
     std::vector<std::pair<uint32_t, float>> route(const LayerWeights& lw, const std::vector<float>& logits) const;
+public:
+    bool diffusion() const { return noncausal_; }
+    bool diffusion_shift_logits() const { return shift_logits_; }
+private:
     void kv_layout_(size_t global_cap, std::vector<size_t>& starts) const;
     size_t layer_kv_off(uint32_t l) const;
     void kv_make_room_(size_t col0, size_t n_tokens);

@@ -82,6 +82,7 @@ enum class ArchKind {
     Granite,   // embedding, attention, residual and logit scales; dense or experts
     ChatGlm,   // biased QKV, fused gate+up FFN, plain pre-norm
     BailingMoe2, // fused QKV without bias, per-head QK-norm
+    Glm4Moe,     // QKV bias, optional per-head QK-norm, FFN norm stored as post_attention_norm
     QkAfterRope, // per-head QK-norm applied after the rotation (hunyuan, maincoder)
     Phi3,      // RMSNorm before attention and FFN; QKV fused, gate+up fused
     Falcon,    // parallel topology like Cohere2, but with QKV fused into
@@ -255,6 +256,9 @@ struct DenseQuirks {
 
     // The per-head QK-norm comes after RoPE instead of before it.
     bool qk_norm_after_rope = false;
+
+    // The norm before the FFN is stored under the name post_attention_norm.
+    bool ffn_norm_is_post_attn = false;
 };
 
 DESIREEIA_INTERNAL DenseQuirks quirks_for(ArchKind kind);
@@ -265,6 +269,9 @@ DESIREEIA_INTERNAL DenseQuirks quirks_for(ArchKind kind);
 // Every other architecture here rotates split halves (j, j + n_rot/2). The
 // engine's kernels all rotate split halves; DenseForward reorders these
 // models' Q/K rows at load time so the two conventions coincide.
+// Text diffusion families: no causal mask, a block of masked tokens filled in steps.
+DESIREEIA_INTERNAL bool arch_is_diffusion(const std::string& tag);
+
 DESIREEIA_INTERNAL bool arch_rope_adjacent_pairs(const std::string& tag);
 
 // Tokenizer algorithms recognized from the "tokenizer.ggml.model" tag (or

@@ -7,7 +7,9 @@
 - New architectures: DeepSeek V4 and Qwen4 (`qwen4exp`), verified on synthetic models only.
 - Fixed: Qwen2 / Qwen3.5 tokenization differed from the reference on code, repeated spaces and punctuation.
 - New architectures on the dense engine: Qwen2-VL and Qwen3-VL (text only), Qwen3-VL MoE, MiniMax-M2, ChatGLM,
-  DeepSeek, dots1, Bailing MoE 2, Hunyuan MoE and VL (text only), Maincoder. Verified on synthetic models only.
+  DeepSeek, dots1, Bailing MoE 1 and 2, GLM-4 MoE, Hunyuan MoE and VL (text only), Maincoder. Verified on synthetic models only.
+- Text diffusion models: LLaDA, LLaDA-MoE, RND1, Dream. `predict` fills a block and `next_token` hands it out, so no
+  wrapper changes. Verified on synthetic models only.
 - Fixed: MoE answers could differ from one run to the next, because the GPU threshold was timed at load. Where only
   part of the experts fits in VRAM, `DESIREEIA_DETERMINISTIC=1` makes answers repeatable.
 

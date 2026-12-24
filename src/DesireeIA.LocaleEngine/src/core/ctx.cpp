@@ -1485,6 +1485,85 @@ bool engine_set_tool_constraint(desireeia_ctx* ctx, const std::string& open_tag,
     return true;
 }
 
+// Text diffusion: the prompt is followed by a block of mask tokens, and each step
+// runs the whole sequence once and writes in the masked positions it is surest of.
+// The finished block is then handed out one token at a time through spec_out.
+static bool diffusion_predict(EngineContext* c, DenseForward* df, const int32_t* tokens, size_t n_tokens,
+                              int32_t& out_token) {
+    auto fail = [&](const std::string& why) {
+        c->st.last_error = "diffusion: " + why;
+        if (c->st.log) c->st.log(3, c->st.last_error.c_str());
+        df->reset_cache();
+        invalidate_session(c);
+        return false;
+    };
+    auto env_or = [](const char* name, int fallback) {
+        const char* v = std::getenv(name);
+        const int n = v ? std::atoi(v) : 0;
+        return n > 0 ? n : fallback;
+    };
+    uint32_t mask_id = 0;
+    if (!c->st.reader->meta_u32("tokenizer.ggml.mask_token_id", mask_id)) return fail("the model declares no mask token");
+    const size_t block = (size_t) env_or("DESIREEIA_DIFFUSION_LENGTH", 128);
+    const int steps = env_or("DESIREEIA_DIFFUSION_STEPS", 64);
+    const float eps = 1e-3f;
+    const bool greedy = c->sampler.params().temperature <= 0.0f;
+
+    std::vector<int32_t> seq(tokens, tokens + n_tokens);
+    seq.resize(n_tokens + block, (int32_t) mask_id);
+    std::vector<float> last, all, row;
+    const std::vector<int32_t> no_history;
+    for (int step = 0; step < steps; ++step) {
+        std::vector<size_t> masked;
+        for (size_t i = n_tokens; i < seq.size(); ++i) if (seq[i] == (int32_t) mask_id) masked.push_back(i);
+        if (masked.empty()) break;
+        df->reset_cache();
+        if (!df->step(*c->st.reader, seq.data(), seq.size(), last, &all)) {
+            return fail(df->was_cancelled() ? "cancelled" : "forward failed (" + df->last_fail() + ")");
+        }
+        const size_t n_vocab = all.size() / seq.size();
+        struct Pick { float confidence; size_t pos; int32_t token; };
+        std::vector<Pick> picks;
+        picks.reserve(masked.size());
+        for (const size_t pos : masked) {
+            const float* lg = all.data() + (df->diffusion_shift_logits() && pos > 0 ? pos - 1 : pos) * n_vocab;
+            size_t best = 0;
+            for (size_t v = 1; v < n_vocab; ++v) if (lg[v] > lg[best]) best = v;
+            int32_t token = (int32_t) best;
+            if (!greedy) {
+                row.assign(lg, lg + n_vocab);
+                token = c->sampler.sample(row, no_history);
+            }
+            double sum = 0.0;
+            for (size_t v = 0; v < n_vocab; ++v) sum += std::exp((double) lg[v] - lg[best]);
+            picks.push_back({ (float) (std::exp((double) lg[token] - lg[best]) / sum), pos, token });
+        }
+        // How many to write in: a schedule linear in time, all of the rest at the last step.
+        const float t = 1.0f - (float) step / steps * (1.0f - eps);
+        const float s = 1.0f - (float) (step + 1) / steps * (1.0f - eps);
+        const size_t count = step < steps - 1 ? (size_t) (masked.size() * (1.0f - s / t)) : masked.size();
+        std::stable_sort(picks.begin(), picks.end(),
+                         [](const Pick& a, const Pick& b) { return a.confidence > b.confidence; });
+        for (size_t i = 0; i < count && i < picks.size(); ++i) seq[picks[i].pos] = picks[i].token;
+    }
+    df->reset_cache();
+
+    invalidate_session(c);              // nothing in the cache can be reused
+    c->has_session = true;
+    c->pending.clear();
+    c->spec_out.clear();
+    for (size_t i = n_tokens; i < seq.size(); ++i) {
+        c->spec_out.push_back(seq[i]);
+        if (c->eog_ids.count(seq[i])) break;
+    }
+    // A block with no end token still has to end the generation.
+    if ((c->spec_out.empty() || !c->eog_ids.count(c->spec_out.back())) && c->eos_id >= 0) c->spec_out.push_back(c->eos_id);
+    if (c->spec_out.empty()) return fail("nothing generated");
+    out_token = c->spec_out.front();
+    c->spec_out.pop_front();
+    return true;
+}
+
 bool engine_predict(desireeia_ctx* ctx, const int32_t* tokens, size_t n_tokens, int32_t& out_token) {
     EngineContext* c = reinterpret_cast<EngineContext*>(ctx);
     if (!c) return false;
@@ -1494,6 +1573,8 @@ bool engine_predict(desireeia_ctx* ctx, const int32_t* tokens, size_t n_tokens, 
     c->cancel.store(false, std::memory_order_relaxed);
 
     c->st.tokens.assign(tokens, tokens + n_tokens);
+    if (DenseForward* df = dynamic_cast<DenseForward*>(c->gf); df && df->diffusion())
+        return diffusion_predict(c, df, tokens, n_tokens, out_token);
 
     // Session: keep the K/V of the prefix shared with the previous call and
     // prefill only what is new; with no shared prefix this is the old full
@@ -1682,6 +1763,7 @@ bool engine_next_token(desireeia_ctx* ctx, int32_t& out_token) {
         c->spec_out.pop_front();
         return true;
     }
+    if (DenseForward* df = dynamic_cast<DenseForward*>(c->gf); df && df->diffusion()) return false;   // block used up
     if (c->spec_cooldown > 0) { --c->spec_cooldown; if (c->spec_align >= 0) ++c->spec_align; }
 
 #ifdef DESIREEIA_CUDA_ENABLED

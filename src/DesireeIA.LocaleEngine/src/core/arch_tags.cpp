@@ -48,6 +48,11 @@ ArchKind detect_arch(const std::string& tag) {
     if (tag == "bailingmoe2") return ArchKind::BailingMoe2;
     if (tag == "hunyuan-moe" || tag == "hunyuan_vl" || tag == "maincoder") return ArchKind::QkAfterRope;
     if (tag == "chatglm") return ArchKind::ChatGlm;
+    if (tag == "llada") return ArchKind::Qwen2;   // QKV bias when the file has it
+    if (tag == "llada-moe" || tag == "rnd1") return ArchKind::Qwen3;
+    if (tag == "dream") return ArchKind::Qwen2;
+    if (tag == "glm4moe") return ArchKind::Glm4Moe;
+    if (tag == "bailingmoe") return ArchKind::DenseGqa;
     if (tag == "deepseek") return ArchKind::DenseGqa;
     // QK-norm over the whole Q and K, like olmoe.
     if (tag == "minimax-m2") return ArchKind::Olmoe;
@@ -168,6 +173,10 @@ TokenizerKind detect_tokenizer(const std::string& tag) {
     return TokenizerKind::Unknown;
 }
 
+bool arch_is_diffusion(const std::string& tag) {
+    return tag == "llada" || tag == "llada-moe" || tag == "rnd1" || tag == "dream";
+}
+
 bool arch_rope_adjacent_pairs(const std::string& tag) {
     // Checked against the reference convention, architecture by
     // architecture. Absent from the list = split halves.
@@ -177,7 +186,8 @@ bool arch_rope_adjacent_pairs(const std::string& tag) {
            tag == "arcee"     || tag == "cohere2"  || tag == "command-r" ||
            tag == "ernie4_5"  || tag == "mistral3" || tag == "glm4"     ||
            tag == "olmo"      || tag == "granite"  || tag == "granitemoe" ||
-           tag == "chatglm"   || tag == "deepseek" || tag == "maincoder";
+           tag == "chatglm"   || tag == "deepseek" || tag == "maincoder" ||
+           tag == "bailingmoe" || tag == "llada";
 }
 
 DenseQuirks quirks_for(ArchKind kind) {
@@ -319,6 +329,11 @@ DenseQuirks quirks_for(ArchKind kind) {
         case ArchKind::ChatGlm:
             q.qkv_bias = true;
             q.fused_gate_up = true;
+            break;
+        case ArchKind::Glm4Moe:
+            q.qkv_bias = true;
+            q.qk_norm = true;
+            q.ffn_norm_is_post_attn = true;
             break;
         case ArchKind::BailingMoe2:
             q.fused_qkv = true;

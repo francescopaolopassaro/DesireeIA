@@ -833,6 +833,9 @@ bool DenseForward::open(ModelReader& rd, const ModelMeta& meta, ArchKind arch, u
     const std::string kp = arch_tag + ".";
     quirks_ = quirks_for(arch);
     rope_adjacent_ = !quirks_.mla && !quirks_.no_rope && arch_rope_adjacent_pairs(arch_tag);
+    noncausal_ = arch_is_diffusion(arch_tag);
+    arch_tag_ = arch_tag;
+    if (noncausal_) { std::string v; shift_logits_ = !(rd.meta_str("diffusion.shift_logits", v) && v != "true"); }
     experts_ = experts;
     cfg_.backend = backend;
 #ifdef DESIREEIA_CUDA_ENABLED
@@ -969,7 +972,8 @@ bool DenseForward::open(ModelReader& rd, const ModelMeta& meta, ArchKind arch, u
         // family here); the later generation does, and those files are
         // exactly the ones that ship the key.
         cfg_.moe_norm_w = (arch_tag != "qwen2moe") && (arch_tag != "olmoe") && !quirks_.mla &&
-                          (arch_tag != "deepseek") && (arch_tag != "dots1") && (arch_tag != "bailingmoe2");
+                          (arch_tag != "deepseek") && (arch_tag != "dots1") && (arch_tag != "bailingmoe2") &&
+                          (arch_tag != "bailingmoe") && (arch_tag != "glm4moe") && (arch_tag != "llada-moe");
         uint32_t norm_w_meta = 0;
         if (rd.meta_u32(kp + "expert_weights_norm", norm_w_meta)) {
             cfg_.moe_norm_w = (norm_w_meta != 0);
@@ -1015,6 +1019,11 @@ bool DenseForward::open(ModelReader& rd, const ModelMeta& meta, ArchKind arch, u
         uint32_t v = 0;
         if (rd.meta_u32(kp + "leading_dense_block_count", v)) cfg_.n_layer_dense_lead = v;
         if (rd.meta_u32(kp + "expert_gating_func", v)) cfg_.moe_sigmoid_gate = (v == 2);
+        else if (arch_tag == "glm4moe") cfg_.moe_sigmoid_gate = true;
+    }
+    if (arch_tag == "glm4moe") {   // some checkpoints carry no QK-norm
+        std::vector<float> probe;
+        if (!rd.read_tensor("blk.0.attn_q_norm.weight", probe)) quirks_.qk_norm = false;
     }
     {
         // YaRN, for EVERY architecture that declares it (it used to be read
@@ -1491,7 +1500,8 @@ bool DenseForward::load_norms(ModelReader& rd) {
     if (quirks_.norm_no_weights) out_norm_.assign(cfg_.n_embd, 1.0f);
     else if (!rd.read_tensor("output_norm.weight", out_norm_)) return false;
     rd.read_tensor("output.bias", out_b_);
-    if (out_b_.size() != cfg_.n_vocab) out_b_.clear();
+    // dream files may carry an output bias that the model does not use.
+    if (out_b_.size() != cfg_.n_vocab || arch_tag_ == "dream") out_b_.clear();
     if (quirks_.layer_norm) {
         rd.read_tensor("output_norm.bias", out_norm_b_);
         if (out_norm_b_.size() != cfg_.n_embd) out_norm_b_.clear();
@@ -2222,7 +2232,7 @@ bool DenseForward::load_layer_data(ModelReader& rd, uint32_t il, LayerWeights& w
             w.ffn_norm.clear();
         } else {
             if (!rd.read_tensor(p + "attn_norm.weight", w.attn_norm) || w.attn_norm.size() != cfg_.n_embd) { last_fail_ = "attn_norm.weight il=" + std::to_string(il); return false; }
-            if (!rd.read_tensor(p + "ffn_norm.weight", w.ffn_norm) || w.ffn_norm.size() != cfg_.n_embd) { last_fail_ = "ffn_norm.weight il=" + std::to_string(il); return false; }
+            if (!rd.read_tensor(p + (quirks_.ffn_norm_is_post_attn ? "post_attention_norm.weight" : "ffn_norm.weight"), w.ffn_norm) || w.ffn_norm.size() != cfg_.n_embd) { last_fail_ = "ffn_norm.weight il=" + std::to_string(il); return false; }
         }
     }
 
@@ -2423,7 +2433,7 @@ bool DenseForward::load_layer_data(ModelReader& rd, uint32_t il, LayerWeights& w
         if (!load_matrix(rd, p + "attn_output.weight", cfg_.n_embd, q_dim, w.wo)) return false;
         w.bo.clear();
         rd.read_tensor(p + "attn_output.bias", w.bo);
-        if (w.bo.size() != cfg_.n_embd) w.bo.clear();
+        if (w.bo.size() != cfg_.n_embd || arch_tag_ == "llada") w.bo.clear();   // llada does not apply it
 
         if (quirks_.qkv_bias) {
             w.bq.clear(); w.bk.clear(); w.bv.clear();
@@ -2459,7 +2469,7 @@ bool DenseForward::load_layer_data(ModelReader& rd, uint32_t il, LayerWeights& w
     // (kept in attn_norm2 here) and the FFN reads ffn_norm.
     if (quirks_.parallel_residual && quirks_.fused_qkv && w.attn_norm2.empty()) {
         std::vector<float> fw, fb;
-        rd.read_tensor(p + "ffn_norm.weight", fw);
+        rd.read_tensor(p + (quirks_.ffn_norm_is_post_attn ? "post_attention_norm.weight" : "ffn_norm.weight"), fw);
         if (fw.size() == cfg_.n_embd) {
             rd.read_tensor(p + "ffn_norm.bias", fb);
             if (fb.size() != cfg_.n_embd) fb.clear();
@@ -3344,7 +3354,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
     // buffers: for an 8k-token prompt on a 4B model those were ~1.2 GB of
     // RAM allocated just to be filled one matrix at a time.
 #ifdef DESIREEIA_CUDA_ENABLED
-    const bool prefill_done = n_tokens > 1 && prefill_cuda_layers(rd, x, col0, n_tokens, all_logits != nullptr);
+    const bool prefill_done = n_tokens > 1 && !noncausal_ && prefill_cuda_layers(rd, x, col0, n_tokens, all_logits != nullptr);
 #else
     const bool prefill_done = false;
 #endif
@@ -3641,7 +3651,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
             // also the only path a non-CUDA build has.
             constexpr size_t kPrefillAttnGpuMin = 1024;
             bool cuda_attn_batch_done = false;
-            if (n_tokens >= kPrefillAttnGpuMin &&
+            if (n_tokens >= kPrefillAttnGpuMin && !noncausal_ &&
                 g_active_backend == DESIREEIA_BACKEND_CUDA && cuda_kv_ready_ &&
                 kv_quantized_ && !quirks_.alibi && !quirks_.mla) {
                 const size_t row_bytes = kv_q_row_bytes_;
@@ -3661,7 +3671,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
             // below stays for ALiBi and the float cache.
             static const bool tiled_cpu_attn = std::getenv("DESIREEIA_NO_TILED_CPU_ATTN") == nullptr;
             bool cpu_tiled_done = false;
-            if (tiled_cpu_attn && kv_quantized_ && !quirks_.alibi) {
+            if (tiled_cpu_attn && kv_quantized_ && !quirks_.alibi && !noncausal_) {
                 const size_t row_bytes = kv_q_row_bytes_;
                 const size_t pos_bytes = (size_t) cfg_.n_head_kv * row_bytes;
                 const size_t layer_off = layer_kv_off(l);
@@ -3679,6 +3689,8 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                     const size_t p = u / (size_t) n_head;
                     const uint32_t h = (uint32_t) (u % (size_t) n_head);
                     const uint32_t pos = col0 + (uint32_t) p;
+                    // Without a causal mask every position reads the whole block.
+                    const uint32_t last = noncausal_ ? col0 + (uint32_t) n_tokens - 1 : pos;
                     const float* qp = q_all.data() + p * q_dim;
                     const bool is_swa = cfg_.n_swa > 0 && cfg_.layer_is_swa(l);
                     const uint32_t cc_start = is_swa
@@ -3698,18 +3710,18 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                                            + (size_t) hkv * row_bytes;
                         if (quirks_.alibi) {
                             const float slope = alibi_slope(h, n_head, cfg_.max_alibi_bias);
-                            for (uint32_t cc = cc_start; cc <= pos; ++cc) {
+                            for (uint32_t cc = cc_start; cc <= last; ++cc) {
                                 scores_h[cc] = kv_dot_q8_0(qh, kb + (size_t) cc * pos_bytes, cfg_.head_dim) * inv_d
                                              - slope * (float) (pos - cc);
                             }
                         } else {
-                            for (uint32_t cc = cc_start; cc <= pos; ++cc) {
+                            for (uint32_t cc = cc_start; cc <= last; ++cc) {
                                 scores_h[cc] = kv_dot_q8_0(qh, kb + (size_t) cc * pos_bytes, cfg_.head_dim) * inv_d;
                             }
                         }
-                        softmax_inplace(scores_h + cc_start, (size_t) pos + 1 - cc_start);
+                        softmax_inplace(scores_h + cc_start, (size_t) last + 1 - cc_start);
                         for (uint32_t d = 0; d < cfg_.head_dim; ++d) oh[d] = 0.0f;
-                        for (uint32_t cc = cc_start; cc <= pos; ++cc) {
+                        for (uint32_t cc = cc_start; cc <= last; ++cc) {
                             kv_axpy_q8_0(oh, vb + (size_t) cc * pos_bytes, cfg_.head_dim, scores_h[cc]);
                         }
                     } else {
@@ -3717,18 +3729,18 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                         const float* vb = v_cache_.data() + ((size_t) l * cache_capacity_) * kv_dim + (size_t) hkv * cfg_.head_dim;
                         if (quirks_.alibi) {
                             const float slope = alibi_slope(h, n_head, cfg_.max_alibi_bias);
-                            for (uint32_t cc = cc_start; cc <= pos; ++cc) {
+                            for (uint32_t cc = cc_start; cc <= last; ++cc) {
                                 scores_h[cc] = dot_f32(qh, kb + (size_t) cc * kv_dim, cfg_.head_dim) * inv_d
                                              - slope * (float) (pos - cc);
                             }
                         } else {
-                            for (uint32_t cc = cc_start; cc <= pos; ++cc) {
+                            for (uint32_t cc = cc_start; cc <= last; ++cc) {
                                 scores_h[cc] = dot_f32(qh, kb + (size_t) cc * kv_dim, cfg_.head_dim) * inv_d;
                             }
                         }
-                        softmax_inplace(scores_h + cc_start, (size_t) pos + 1 - cc_start);
+                        softmax_inplace(scores_h + cc_start, (size_t) last + 1 - cc_start);
                         for (uint32_t d = 0; d < cfg_.head_dim; ++d) oh[d] = 0.0f;
-                        for (uint32_t cc = cc_start; cc <= pos; ++cc) {
+                        for (uint32_t cc = cc_start; cc <= last; ++cc) {
                             axpy_f32(oh, vb + (size_t) cc * kv_dim, scores_h[cc], cfg_.head_dim);
                         }
                     }

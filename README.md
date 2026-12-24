@@ -639,6 +639,20 @@ When only part of the experts fits in VRAM, which ones are there follows the req
 round differently: the same prompt can get a different answer. `DESIREEIA_DETERMINISTIC=1` keeps the experts on the CPU
 in that case (slower when the GPU is faster than the CPU).
 
+### Text diffusion models
+
+LLaDA, LLaDA-MoE, RND1 and Dream do not write one token after another: the prompt is followed by a block of masked
+tokens, filled in over a number of steps. The usual API works (`predict`, then `next_token`), with the whole block
+computed during `predict`.
+
+| Variable | Meaning |
+|---|---|
+| `DESIREEIA_DIFFUSION_LENGTH` | tokens in the block (default 128) |
+| `DESIREEIA_DIFFUSION_STEPS` | denoising steps (default 64) |
+
+Attention runs without a causal mask and on the host: the GPU attention paths are not used yet, so these models are
+slow. Tested on synthetic models only.
+
 ### Several GPUs
 
 With more than one NVIDIA GPU the model is split by layers, as llama.cpp does: each GPU holds a run of consecutive
