@@ -34,6 +34,7 @@ endif()
 add_library(DesireeIALocaleEngine SHARED
     src/abi.cpp
     src/core/probe.cpp
+    src/core/gpu_split.cpp
     src/core/plan.cpp
     src/core/mem_lock.cpp
     src/core/file_map.cpp
@@ -57,6 +58,7 @@ add_library(DesireeIALocaleEngine SHARED
     src/models/ssm_forward.cpp
     src/models/hybrid_forward.cpp
     src/models/expert_tier.cpp
+    src/models/dsv4_forward.cpp
     src/models/gemma4_forward.cpp
     src/models/bert_forward.cpp
     src/models/decision_ops.cpp

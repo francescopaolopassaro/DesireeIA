@@ -4,6 +4,7 @@
 
 #include "gemma4_forward.h"
 #include "core/thread_pool.h"
+#include "../core/gpu_split.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -51,6 +52,7 @@ bool layer_values(ModelReader& rd, const std::string& key, uint32_t n, std::vect
 }
 
 bool Gemma4Forward::open(ModelReader& rd, const ModelMeta& meta, int32_t backend) {
+    gpu_split::use_main();
     mv_set_backend(backend);
     const std::string kp = meta.arch + ".";
     Gemma4Config& c = cfg_;

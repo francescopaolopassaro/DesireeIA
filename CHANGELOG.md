@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Multi-GPU: layer split across NVIDIA GPUs (`DESIREEIA_SPLIT_MODE`, `DESIREEIA_MAIN_GPU`, `DESIREEIA_TENSOR_SPLIT`);
+  on by default when more than one GPU is visible. Tested with logical slots on one card only.
+- New architectures: DeepSeek V4 and Qwen4 (`qwen4exp`), verified on synthetic models only.
+- Fixed: Qwen2 / Qwen3.5 tokenization differed from the reference on code, repeated spaces and punctuation.
+
 ## `DesireeIA` 0.4.9 · engine 0.4.7 (ABI 6)
 
 ### Important fix: the Python package did not load on Linux

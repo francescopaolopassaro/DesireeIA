@@ -756,6 +756,7 @@ private:
     static constexpr size_t kKvBlock = 1024;       // tokens per forward block when the cache is windowed
     size_t kv_pos_bytes_() const { return (size_t) cfg_.n_head_kv * kv_q_row_bytes_; }
     size_t kv_layer_cap_(uint32_t l) const { return (kv_windowed_ && kv_is_local_[l]) ? kv_local_cap_ : cache_capacity_; }
+    bool reserve_device_kv_(size_t bytes);
     void kv_layout_(size_t global_cap, std::vector<size_t>& starts) const;
     size_t layer_kv_off(uint32_t l) const;
     void kv_make_room_(size_t col0, size_t n_tokens);

@@ -100,6 +100,7 @@ bool ExpertTier::load(ModelReader& rd, const std::string& name, uint32_t rows, u
         out.data = map_->data() + at.offset;
         out.row_bytes = (size_t) (at.bytes / rows);
         out.format = fmt;
+        out.mapped = true;
         return true;
     }
     if (!mv_load(rd, name, rows, cols, out.owned, false)) return false;
@@ -136,16 +137,29 @@ bool ExpertTier::open(ModelReader& rd, const std::vector<uint32_t>& layers, uint
     steps_ = 1;
     last_read_.assign((size_t) (layers.back() + 1) * n_expert, 0);
     TensorLocation first;
-    if (rd.locate_tensor("blk." + std::to_string(layers.front()) + ".ffn_up_exps.weight", first))
-        map_ = FileMap::open(first.path);
+    const std::string front = "blk." + std::to_string(layers.front()) + ".";
+    TensorLocation joined_at;
+    const bool joined = rd.locate_tensor(front + "ffn_gate_up_exps.weight", joined_at);
+    if (joined) map_ = FileMap::open(joined_at.path);
+    else if (rd.locate_tensor(front + "ffn_up_exps.weight", first)) map_ = FileMap::open(first.path);
     for (uint32_t i : layers) {
         char buf[32];
         std::snprintf(buf, sizeof(buf), "blk.%u.", i);
         const std::string p = buf;
         Layer& l = layers_[i];
-        if (!load(rd, p + "ffn_gate_exps.weight", n_ff * n_expert, n_embd, l.gate) ||
-            !load(rd, p + "ffn_up_exps.weight", n_ff * n_expert, n_embd, l.up) ||
-            !load(rd, p + "ffn_down_exps.weight", n_embd * n_expert, n_ff, l.down)) {
+        l.stride = joined ? (size_t) n_ff * 2 : n_ff;
+        l.up_first = joined ? n_ff : 0;
+        const bool gates = joined
+            ? load(rd, p + "ffn_gate_up_exps.weight", 2 * n_ff * n_expert, n_embd, l.gate)
+            : load(rd, p + "ffn_gate_exps.weight", n_ff * n_expert, n_embd, l.gate) &&
+              load(rd, p + "ffn_up_exps.weight", n_ff * n_expert, n_embd, l.up);
+        if (joined && gates) {
+            l.up.data = l.gate.data;
+            l.up.row_bytes = l.gate.row_bytes;
+            l.up.format = l.gate.format;
+            l.up.mapped = l.gate.mapped;
+        }
+        if (!gates || !load(rd, p + "ffn_down_exps.weight", n_embd * n_expert, n_ff, l.down)) {
             fail = "cannot load the experts of " + p;
             return false;
         }
@@ -184,12 +198,13 @@ bool ExpertTier::upload(uint32_t layer, uint32_t e) {
     auto put = [&](const Matrix& m, int fmt, size_t first_row, size_t rows, size_t cols, std::shared_ptr<void>& out) {
         void* d = nullptr;
         void* scale = nullptr;
+        cuda_slot_use(0);   // the VRAM budget of the expert slots is that of the main GPU
         if (!cuda_upload_weights(fmt, m.data + first_row * m.row_bytes, rows, cols, &d, &scale)) return false;
         out = std::shared_ptr<void>(d, [](void* p) { cuda_free_device(p); });
         return true;
     };
-    if (!put(l.gate, l.format[0], (size_t) e * n_ff_, n_ff_, n_embd_, s.gate) ||
-        !put(l.up, l.format[1], (size_t) e * n_ff_, n_ff_, n_embd_, s.up) ||
+    if (!put(l.gate, l.format[0], (size_t) e * l.stride, n_ff_, n_embd_, s.gate) ||
+        !put(l.up, l.format[1], (size_t) e * l.stride + l.up_first, n_ff_, n_embd_, s.up) ||
         !put(l.down, l.format[2], (size_t) e * n_embd_, n_embd_, n_ff_, s.down))
         return false;
     l.slots[e] = std::move(s);
@@ -204,7 +219,14 @@ bool ExpertTier::product(uint32_t layer, uint32_t e, bool on_device, const float
     Layer& l = layers_[layer];
     std::vector<float> gate(n * n_ff_), up(n * n_ff_);
     auto activate = [&] {
-        for (size_t i = 0; i < n * n_ff_; ++i) up[i] *= gate[i] / (1.0f + std::exp(-gate[i]));
+        for (size_t i = 0; i < n * n_ff_; ++i) {
+            float g = gate[i], u = up[i];
+            if (clamp_ > 1e-6f) {
+                g = std::min(g, clamp_);
+                u = std::max(-clamp_, std::min(u, clamp_));
+            }
+            up[i] = u * (g / (1.0f + std::exp(-g)));
+        }
     };
     if (on_device) {
 #ifdef DESIREEIA_CUDA_ENABLED
@@ -221,8 +243,8 @@ bool ExpertTier::product(uint32_t layer, uint32_t e, bool on_device, const float
     auto host = [&](const Matrix& w, size_t first_row, size_t rows, size_t cols, const float* in, float* dst) {
         host_product(w.format, w.data, w.row_bytes, first_row, rows, cols, in, n, dst);
     };
-    host(l.gate, (size_t) e * n_ff_, n_ff_, n_embd_, x, gate.data());
-    host(l.up, (size_t) e * n_ff_, n_ff_, n_embd_, x, up.data());
+    host(l.gate, (size_t) e * l.stride, n_ff_, n_embd_, x, gate.data());
+    host(l.up, (size_t) e * l.stride + l.up_first, n_ff_, n_embd_, x, up.data());
     activate();
     host(l.down, (size_t) e * n_embd_, n_embd_, n_ff_, up.data(), out);
     return true;
@@ -267,7 +289,7 @@ void ExpertTier::run(uint32_t layer, const float* x, size_t n, size_t k, const u
     if (map_) {
         std::vector<std::pair<uint64_t, uint64_t>> ranges;
         auto want = [&](const Matrix& w, size_t first_row, size_t rows) {
-            if (!w.owned.raw.empty() || !w.owned.f.empty()) return;
+            if (!w.mapped) return;
             ranges.emplace_back((uint64_t) (w.data - map_->data()) + first_row * w.row_bytes, (uint64_t) rows * w.row_bytes);
         };
         for (uint32_t e = 0; e < n_expert_; ++e) {
@@ -278,8 +300,8 @@ void ExpertTier::run(uint32_t layer, const float* x, size_t n, size_t k, const u
             const bool recent = seen && steps_ - seen < kStillResident;
             seen = steps_;
             if (recent) continue;
-            want(l.gate, (size_t) e * n_ff_, n_ff_);
-            want(l.up, (size_t) e * n_ff_, n_ff_);
+            want(l.gate, (size_t) e * l.stride, n_ff_);
+            want(l.up, (size_t) e * l.stride + l.up_first, n_ff_);
             want(l.down, (size_t) e * n_embd_, n_embd_);
         }
         map_->prefetch(ranges);

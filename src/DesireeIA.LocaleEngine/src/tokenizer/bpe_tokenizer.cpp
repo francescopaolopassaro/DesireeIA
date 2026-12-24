@@ -181,16 +181,42 @@ std::vector<std::string> pre_tokenize(const std::string& text) {
     return chunks;
 }
 
-// The split used by GLM-4:
+// Byte length and class of the character at i. Above ASCII, the Latin-1,
+// general and CJK punctuation and symbol blocks count as punctuation and every
+// other character as a letter.
+bool is_unicode_punct(const std::string& text, size_t i) {
+    const unsigned char c = (unsigned char) text[i];
+    const size_t len = utf8_len(c);
+    if (len == 1 || i + len > text.size()) return false;
+    uint32_t v = c & (0x7Fu >> len);
+    for (size_t k = 1; k < len; ++k) v = (v << 6) | ((unsigned char) text[i + k] & 0x3Fu);
+    return (v >= 0xA1 && v <= 0xBF && v != 0xAA && v != 0xB5 && v != 0xBA && v != 0xB2 && v != 0xB3 &&
+            v != 0xB9 && !(v >= 0xBC && v <= 0xBE)) || v == 0xD7 || v == 0xF7 ||
+           (v >= 0x2010 && v <= 0x2BFF) || (v >= 0x3001 && v <= 0x303F) || (v >= 0xFF01 && v <= 0xFF0F) ||
+           (v >= 0xFF1A && v <= 0xFF20) || v >= 0x1F000;
+}
+
+// The split used by GLM-4 (digits three at a time) and Qwen (one at a time):
 //   'contraction | [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N}{1,3}
 //   | ␠?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
 // Unlike the split above, a space never joins a number and digits go three at
 // a time. As above, every byte >= 0x80 counts as a letter.
-std::vector<std::string> pre_tokenize_split3(const std::string& text) {
+std::vector<std::string> pre_tokenize_split3(const std::string& text, size_t max_digits) {
     std::vector<std::string> chunks;
     const size_t n = text.size();
-    auto letter = [&](size_t i) { return i < n && (is_ascii_alpha((unsigned char) text[i]) || (unsigned char) text[i] >= 0x80); };
-    auto digit = [&](size_t i) { return i < n && is_ascii_digit((unsigned char) text[i]); };
+    auto next = [&](size_t i) { return i < n ? std::min(n, i + utf8_len((unsigned char) text[i])) : n; };
+    // Superscripts and fractions of Latin-1 are numbers too.
+    auto digit = [&](size_t i) {
+        if (i >= n) return false;
+        if (is_ascii_digit((unsigned char) text[i])) return true;
+        if ((unsigned char) text[i] != 0xC2 || i + 1 >= n) return false;
+        const unsigned char c = (unsigned char) text[i + 1];
+        return c == 0xB2 || c == 0xB3 || c == 0xB9 || (c >= 0xBC && c <= 0xBE);
+    };
+    auto letter = [&](size_t i) {
+        return i < n && !digit(i) && (is_ascii_alpha((unsigned char) text[i]) ||
+                                      ((unsigned char) text[i] >= 0x80 && !is_unicode_punct(text, i)));
+    };
     auto space = [&](size_t i) { return i < n && is_space((unsigned char) text[i]); };
     auto newline = [&](size_t i) { return i < n && (text[i] == '\n' || text[i] == '\r'); };
     auto other = [&](size_t i) { return i < n && !letter(i) && !digit(i) && !space(i); };
@@ -204,14 +230,14 @@ std::vector<std::string> pre_tokenize_split3(const std::string& text) {
             else if (a == 's' || a == 't' || a == 'm' || a == 'd') j = i + 2;
         }
         if (j == i) {
-            if (letter(i) || (!digit(i) && !newline(i) && letter(i + 1))) {
-                j = i + 1;
-                while (letter(j)) ++j;
+            if (letter(i) || (!digit(i) && !newline(i) && letter(next(i)))) {
+                j = next(i);
+                while (letter(j)) j = next(j);
             } else if (digit(i)) {
-                while (j < i + 3 && digit(j)) ++j;
+                for (size_t k = 0; k < max_digits && digit(j); ++k) j = next(j);
             } else if (other(i) || (text[i] == ' ' && other(i + 1))) {
-                j = i + 1;
-                while (other(j)) ++j;
+                j = next(i);
+                while (other(j)) j = next(j);
                 while (newline(j)) ++j;
             } else {
                 size_t end = i, after_newline = i;
@@ -219,6 +245,70 @@ std::vector<std::string> pre_tokenize_split3(const std::string& text) {
                 if (after_newline > i) j = after_newline;
                 else j = (end < n && end - i > 1) ? end - 1 : end;
             }
+        }
+        chunks.push_back(text.substr(i, j - i));
+        i = j;
+    }
+    return chunks;
+}
+
+// The DeepSeek split: digits in threes and CJK runs first, then in what is left
+//   punct[A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ | ␠?[\p{P}\p{S}]+[\r\n]* | spaces
+// Above ASCII, the general and CJK punctuation blocks count as punctuation and
+// every other character as a letter.
+std::vector<std::string> pre_tokenize_deepseek(const std::string& text) {
+    std::vector<std::string> chunks;
+    const size_t n = text.size();
+    auto code = [&](size_t i) -> uint32_t {
+        const unsigned char c = (unsigned char) text[i];
+        const size_t len = utf8_len(c);
+        if (len == 1 || i + len > n) return c;
+        uint32_t v = c & (0x7Fu >> len);
+        for (size_t k = 1; k < len; ++k) v = (v << 6) | ((unsigned char) text[i + k] & 0x3Fu);
+        return v;
+    };
+    auto next = [&](size_t i) { return std::min(n, i + utf8_len((unsigned char) text[i])); };
+    auto cjk = [&](size_t i) {
+        if (i >= n) return false;
+        const uint32_t v = code(i);
+        return (v >= 0x4E00 && v <= 0x9FA5) || (v >= 0x3040 && v <= 0x30FF);
+    };
+    auto digit = [&](size_t i) { return i < n && is_ascii_digit((unsigned char) text[i]); };
+    auto space = [&](size_t i) { return i < n && is_space((unsigned char) text[i]); };
+    auto newline = [&](size_t i) { return i < n && (text[i] == '\n' || text[i] == '\r'); };
+    auto punct = [&](size_t i) {
+        if (i >= n) return false;
+        const unsigned char c = (unsigned char) text[i];
+        if (c < 0x80) return !is_ascii_alpha(c) && !is_ascii_digit(c) && !is_space(c) && c > 0x20;
+        const uint32_t v = code(i);
+        return v == 0xA1 || v == 0xAB || v == 0xBB || v == 0xBF || (v >= 0x2010 && v <= 0x2BFF) ||
+               (v >= 0x3001 && v <= 0x303F) || (v >= 0xFF01 && v <= 0xFF0F) || (v >= 0xFF1A && v <= 0xFF20);
+    };
+    auto letter = [&](size_t i) { return i < n && !space(i) && !digit(i) && !cjk(i) && !punct(i) && (unsigned char) text[i] > 0x20; };
+    size_t i = 0;
+    while (i < n) {
+        size_t j = i;
+        if (digit(i)) {
+            while (j < i + 3 && digit(j)) ++j;
+        } else if (cjk(i)) {
+            while (cjk(j)) j = next(j);
+        } else if (punct(i) && (unsigned char) text[i] < 0x80 && i + 1 < n && is_ascii_alpha((unsigned char) text[i + 1])) {
+            j = i + 1;
+            while (j < n && is_ascii_alpha((unsigned char) text[j])) ++j;
+        } else if (letter(i) || (!newline(i) && !punct(i) && letter(next(i)))) {
+            j = next(i);
+            while (letter(j)) j = next(j);
+        } else if (punct(i) || (text[i] == ' ' && punct(i + 1))) {
+            j = next(i);
+            while (punct(j)) j = next(j);
+            while (newline(j)) ++j;
+        } else if (space(i)) {
+            size_t end = i, after_newline = i;
+            while (space(end)) { if (newline(end)) after_newline = end + 1; ++end; }
+            if (after_newline > i) j = after_newline;
+            else j = (end < n && !digit(end) && !cjk(end) && end - i > 1) ? end - 1 : end;
+        } else {
+            j = next(i);
         }
         chunks.push_back(text.substr(i, j - i));
         i = j;
@@ -261,7 +351,11 @@ bool BpeTokenizer::load(const VocabData& vocab) {
     unk_id_ = vocab.unk_id;
     add_bos_default_ = vocab.add_bos;
     raw_ = vocab.tokenizer_tag == "gemma4";
-    split3_ = vocab.pre_tag == "glm4" || vocab.pre_tag == "glm5";
+    // digits per chunk of the three-way split; 0: the generic split
+    split3_ = vocab.pre_tag == "glm4" || vocab.pre_tag == "glm5" ? 3
+            : vocab.pre_tag == "qwen2" || vocab.pre_tag == "qwen35" || vocab.pre_tag == "qwen4" ? 1 : 0;
+    deepseek_ = vocab.pre_tag == "deepseek-v3";
+    whole_words_ = vocab.pre_tag == "qwen4"; // a word that is a token is not rebuilt from merges
     split_digits_ = vocab.pre_tag == "starcoder" || vocab.pre_tag == "refact" || vocab.pre_tag == "smollm" ||
                     vocab.pre_tag == "codeshell" || vocab.pre_tag == "exaone" || vocab.pre_tag == "command-r";
     if (raw_) add_bos_default_ = true; // the model is trained with it whatever the file declares
@@ -353,7 +447,7 @@ void encode_plain(const std::string& text,
                   const std::unordered_map<std::string, int32_t>& piece_to_id,
                   int32_t unk_id,
                   const std::function<std::vector<std::string>(const std::string&)>& bpe_merge_fn,
-                  std::vector<int32_t>& out, bool raw, bool split3, bool split_digits) {
+                  std::vector<int32_t>& out, bool raw, int split3, bool split_digits, bool deepseek, bool whole_words) {
     if (raw) {
         std::string norm;
         for (char ch : text) { if (ch == ' ') norm += "\xE2\x96\x81"; else norm += ch; }
@@ -383,9 +477,9 @@ void encode_plain(const std::string& text,
         }
         return;
     }
-    for (const std::string& chunk : split3 ? pre_tokenize_split3(text) : split_digits ? pre_tokenize_digits(text) : pre_tokenize(text)) {
+    for (const std::string& chunk : split3 ? pre_tokenize_split3(text, (size_t) split3) : deepseek ? pre_tokenize_deepseek(text) : split_digits ? pre_tokenize_digits(text) : pre_tokenize(text)) {
         const std::string mapped = map_bytes(chunk);
-        if (split3) {
+        if (split3 == 3 || whole_words) {
             auto whole = piece_to_id.find(mapped);
             if (whole != piece_to_id.end()) { out.push_back(whole->second); continue; }
         }
@@ -417,7 +511,7 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool add_bos)
     auto merge_fn = [this](const std::string& s) { return bpe_merge(s); };
 
     if (special_tokens_.empty()) {
-        encode_plain(text, piece_to_id_, unk_id_, merge_fn, out, raw_, split3_, split_digits_);
+        encode_plain(text, piece_to_id_, unk_id_, merge_fn, out, raw_, split3_, split_digits_, deepseek_, whole_words_);
         return out;
     }
 
@@ -445,14 +539,14 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool add_bos)
             continue;
         }
         if (pos > plain_start) {
-            encode_plain(text.substr(plain_start, pos - plain_start), piece_to_id_, unk_id_, merge_fn, out, raw_, split3_, split_digits_);
+            encode_plain(text.substr(plain_start, pos - plain_start), piece_to_id_, unk_id_, merge_fn, out, raw_, split3_, split_digits_, deepseek_, whole_words_);
         }
         out.push_back(matched_id);
         pos += matched_len;
         plain_start = pos;
     }
     if (plain_start < text.size()) {
-        encode_plain(text.substr(plain_start), piece_to_id_, unk_id_, merge_fn, out, raw_, split3_, split_digits_);
+        encode_plain(text.substr(plain_start), piece_to_id_, unk_id_, merge_fn, out, raw_, split3_, split_digits_, deepseek_, whole_words_);
     }
     return out;
 }

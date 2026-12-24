@@ -11,6 +11,7 @@
 #include "../quant/quant.h"
 #include "../kv/kv_quant.h"
 #include "../core/mem_lock.h"
+#include "../core/gpu_split.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -827,6 +828,7 @@ void lora_apply_delta_for_test(const MatVec& m, size_t r, size_t c, const float*
 
 bool DenseForward::open(ModelReader& rd, const ModelMeta& meta, ArchKind arch, uint64_t ram_budget_mb,
                          ExpertStore* experts, bool kv_quantized, int32_t backend) {
+    gpu_split::use_main();
     const std::string arch_tag = meta.arch.empty() ? "gemma" : meta.arch;
     const std::string kp = arch_tag + ".";
     quirks_ = quirks_for(arch);
@@ -1388,6 +1390,8 @@ bool DenseForward::import_kv(size_t n, const uint8_t* k, const uint8_t* v, size_
 }
 
 bool DenseForward::load_embd(ModelReader& rd) {
+    // Embedding and output head sit with the last layer: its output stays on device for the head.
+    gpu_split::use_output(cfg_.n_layers);
     // The embedding and the output head live for the whole session (loaded
     // once here, never reloaded), so they're always valid candidates for
     // VRAM residency — independent of cache_enabled_, which concerns only
@@ -1832,7 +1836,7 @@ void DenseForward::probe_configure_() {
     probe_src_.assign(cfg_.n_layers, (uint8_t) 0);
     probe_gpu_ = false;
 #ifdef DESIREEIA_CUDA_ENABLED
-    if (g_active_backend == DESIREEIA_BACKEND_CUDA && cuda_kv_ready_ && kv_quantized_ && !kv_windowed_ && cache_capacity_ > 0) {
+    if (gpu_split::slots() == 1 && g_active_backend == DESIREEIA_BACKEND_CUDA && cuda_kv_ready_ && kv_quantized_ && !kv_windowed_ && cache_capacity_ > 0) {
         const size_t pos_bytes = (size_t) cfg_.n_head_kv * kv_q_row_bytes_;
         probe_gpu_ = cuda_attention_probe_configure(true, cfg_.n_layers, cfg_.n_head, kProbeMaxPos, cache_capacity_ * pos_bytes);
     }
@@ -2165,6 +2169,7 @@ bool DenseForward::load_qkv_fused(ModelReader& rd, const std::string& name,
 }
 
 bool DenseForward::load_layer_data(ModelReader& rd, uint32_t il, LayerWeights& w) {
+    gpu_split::use_layer(il, cfg_.n_layers);
     // A layer's weights are persistent only when the weight cache is
     // active; otherwise they end up in scratch_ and are re-read from disk
     // on every step (nothing to reuse on VRAM). See loading_persistent_.
@@ -2663,7 +2668,7 @@ void DenseForward::grow_cache(size_t needed) {
             if (g_kv_owner != nullptr && g_kv_owner != this) { g_kv_owner->sync_host_kv(); cuda_drop_graphs(); }
             g_kv_owner = this;
             const size_t bytes = k_cache_q_.size();
-            cuda_kv_ready_ = cuda_kv_cache_reserve(bytes) &&
+            cuda_kv_ready_ = reserve_device_kv_(bytes) &&
                               cuda_kv_cache_upload(k_cache_q_.data(), v_cache_q_.data(), bytes);
         }
 #endif
@@ -2701,7 +2706,7 @@ void DenseForward::grow_cache(size_t needed) {
     // path — never a half-and-half state.
     if (g_active_backend == DESIREEIA_BACKEND_CUDA) {
         const size_t bytes = k_cache_.size() * sizeof(float);
-        cuda_kv_ready_ = cuda_kv_cache_reserve(bytes) &&
+        cuda_kv_ready_ = reserve_device_kv_(bytes) &&
                           cuda_kv_cache_upload(k_cache_.data(), v_cache_.data(), bytes);
     }
 #endif
@@ -2864,11 +2869,36 @@ void DenseForward::claim_device_kv() {
     g_kv_owner = this;
     cuda_drop_graphs();
     const size_t bytes = k_cache_q_.size();
-    cuda_kv_ready_ = cuda_kv_cache_reserve(bytes) && cuda_kv_cache_upload(k_cache_q_.data(), v_cache_q_.data(), bytes);
+    cuda_kv_ready_ = reserve_device_kv_(bytes) && cuda_kv_cache_upload(k_cache_q_.data(), v_cache_q_.data(), bytes);
     kv_host_stale_ = false;
     probe_dirty_ = attn_probe_on_;
 #endif
 }
+
+#ifdef DESIREEIA_CUDA_ENABLED
+// Reserves the device cache, telling the backend which part each slot holds: the layers it owns.
+bool DenseForward::reserve_device_kv_(size_t bytes) {
+    const int n_slots = gpu_split::slots();
+    if (n_slots > 1) {
+        std::vector<size_t> starts;
+        if (kv_quantized_) {
+            kv_layout_(cache_capacity_, starts);
+        } else {
+            for (uint32_t l = 0; l <= cfg_.n_layers; ++l) starts.push_back(bytes / cfg_.n_layers * l);
+        }
+        std::vector<size_t> bounds((size_t) n_slots + 1, 0);
+        uint32_t l = 0;
+        for (int s = 0; s < n_slots; ++s) {
+            while (l < cfg_.n_layers && gpu_split::layer_slot(l, cfg_.n_layers) <= s) ++l;
+            bounds[(size_t) s + 1] = starts[l];
+        }
+        cuda_kv_set_bounds(bounds.data(), n_slots);
+    } else {
+        cuda_kv_set_bounds(nullptr, 1);
+    }
+    return cuda_kv_cache_reserve(bytes);
+}
+#endif
 
 void DenseForward::sync_host_kv() {
     if (!kv_host_stale_) return;
@@ -2946,7 +2976,14 @@ bool DenseForward::prefill_cuda_layers(ModelReader& rd, std::vector<float>& x,
     struct RopeKey { float theta, scale; uint32_t rot; };
     std::vector<RopeKey> rope_keys;
     int rope_slot = 0;
+    // Activations going from one device to the next: a buffer apart, x keeps the embeddings.
+    std::vector<float> hop;
     for (uint32_t l = 0; l < n_layers; ++l) {
+        const bool enters = l == 0 || gpu_split::layer_slot(l, n_layers) != gpu_split::layer_slot(l - 1, n_layers);
+        const bool leaves = l + 1 < n_layers &&
+            gpu_split::layer_slot(l + 1, n_layers) != gpu_split::layer_slot(l, n_layers);
+        if (enters) { rope_keys.clear(); last_theta = -1.0f; }   // each device has its own RoPE tables
+        if (leaves && hop.empty()) hop.resize(x.size());
         if (prefill_interrupted(l)) { restore_x(); return false; }
         const LayerWeights* lw = get_layer(rd, l);
         if (!lw) { restore_x(); return false; }
@@ -3010,9 +3047,9 @@ bool DenseForward::prefill_cuda_layers(ModelReader& rd, std::vector<float>& x,
                 ? lw->post_attn_norm.data() : nullptr;
             a.post_ffn_norm_w = (quirks_.sandwich_norm && !lw->post_ffn_norm.empty())
                 ? lw->post_ffn_norm.data() : nullptr;
-            a.x = x.data();
-            a.x_out = x.data();
-            a.x_out_row0 = x_row0;
+            a.x = (l > 0 && enters) ? hop.data() : x.data();
+            a.x_out = leaves ? hop.data() : x.data();
+            a.x_out_row0 = leaves ? 0u : x_row0;
             a.rope_caches = do_rope ? rope_tab.data() : nullptr;
             a.upload_rope = (upload_rope && ci == 0) ? 1 : 0;
             a.rope_slot = rope_slot;
@@ -3037,8 +3074,8 @@ bool DenseForward::prefill_cuda_layers(ModelReader& rd, std::vector<float>& x,
             a.fmt_gate = cuda_fmt_of(lw->wff_gate.format);
             a.fmt_up = cuda_fmt_of(lw->wff_up.format);
             a.fmt_down = cuda_fmt_of(lw->wff_down.format);
-            a.upload_x = (l == 0 && ci == 0) ? 1 : 0;
-            a.download_x = (l + 1 == n_layers && ci + 1 == n_chunks) ? 1 : 0;
+            a.upload_x = (enters && ci == 0) ? 1 : 0;
+            a.download_x = ((leaves || l + 1 == n_layers) && ci + 1 == n_chunks) ? 1 : 0;
             a.prepare_weights = (ci == 0) ? 1 : 0;
             if (!kv_mirror) kv_host_stale_ = true;    // the device rows are ahead from here on
             if (cuda_layer_forward_batch(a) != DESIREEIA_OK) {
@@ -3879,7 +3916,11 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                 // same RoPE parameters and window, so the table is built
                 // and sent once per token rather than 36 times.
                 const bool uniform_layers = cfg_.swa_pattern == 0 && cfg_.swa_mask.empty();
-                const bool send_dyn = (l == 0) || !uniform_layers;
+                const bool enters = l == 0 ||
+                    gpu_split::layer_slot(l, cfg_.n_layers) != gpu_split::layer_slot(l - 1, cfg_.n_layers);
+                const bool leaves = l + 1 < cfg_.n_layers &&
+                    gpu_split::layer_slot(l + 1, cfg_.n_layers) != gpu_split::layer_slot(l, cfg_.n_layers);
+                const bool send_dyn = enters || !uniform_layers;
                 if (do_rope && send_dyn) {
                     rope_fill(rope_cache, l, cfg_.layer_n_rot(l), pos, rope_th, rope_sc);
                 }
@@ -3932,14 +3973,15 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                 }
                 // x crosses the whole stack on device: uploaded once before
                 // the first layer, read back once after the last.
-                la.upload_x = (l == 0) ? 1 : 0;
+                // With the model split, it also comes back and goes out again between devices.
+                la.upload_x = enters ? 1 : 0;
                 if (dev_token_in_) {
                     la.x_from_token = 1;
                     la.embd_qs = tok_embd_.cuda_qs.get();
                     la.embd_scale = tok_embd_.cuda_scale.get();
                     la.embd_mul = cfg_.embd_mul;
                 }
-                la.download_x = (l + 1 == cfg_.n_layers && !head_dev) ? 1 : 0;
+                la.download_x = ((l + 1 == cfg_.n_layers && !head_dev) || leaves) ? 1 : 0;
                 la.upload_dyn = send_dyn ? 1 : 0;
                 if (!uniform_layers) {
                     // Every layer's pos/window and RoPE table, built with the
@@ -4558,6 +4600,7 @@ bool DenseForward::pipeline_supported() const {
     static const bool on = std::getenv("DESIREEIA_NO_PIPELINE") == nullptr;
     if (!on || g_active_backend != DESIREEIA_BACKEND_CUDA || !cuda_kv_ready_ || !kv_quantized_) return false;
     if (std::getenv("DESIREEIA_CUDA_NO_HEAD_DEVICE") || std::getenv("DESIREEIA_CUDA_NO_LAYER")) return false;
+    if (gpu_split::slots() > 1) return false;   // the drawn token and the first layer would sit on two devices
     const MatVec& head_m = out_head_.empty() ? tok_embd_ : out_head_;
     const bool head_ok = !quirks_.layer_norm && out_norm_b_.empty() && head_m.cuda_qs && head_m.lora.empty() &&
         (head_m.format == MatVecFormat::Q8_0 ? (bool) head_m.cuda_scale : cuda_fmt_of(head_m.format) != 0) &&

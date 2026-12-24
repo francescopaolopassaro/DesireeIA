@@ -142,6 +142,11 @@ public:
         (void)key; (void)out;
         return false;
     }
+    // Short arrays of 64-bit integers (hash constants and table ranges).
+    virtual bool meta_u64_array(const std::string& key, std::vector<uint64_t>& out) {
+        (void)key; (void)out;
+        return false;
+    }
     virtual bool read_vocab(VocabData& out) {
         (void)out;
         return false;
@@ -636,6 +641,14 @@ DESIREEIA_INTERNAL int matmul_q8_0_cuda_ffn_gated(const void* d_up_qs, const voi
 DESIREEIA_INTERNAL bool cuda_kv_cache_reserve(size_t total_bytes);
 // Frees the device KV cache (desireeia_trim_cache).
 DESIREEIA_INTERNAL void cuda_kv_cache_release();
+
+// A model split across GPUs: one slot per share, each with its device. Weights
+// are uploaded on the current slot and later calls follow them there. The KV
+// bounds (n + 1 byte offsets) say which part of the cache each slot holds.
+DESIREEIA_INTERNAL void cuda_slots_configure(const int* devices, int n);
+DESIREEIA_INTERNAL int cuda_slots_max();
+DESIREEIA_INTERNAL void cuda_slot_use(int slot);
+DESIREEIA_INTERNAL void cuda_kv_set_bounds(const size_t* bounds, int n);
 // GPUs visible to the engine, and one's name/memory/capability.
 DESIREEIA_INTERNAL int32_t cuda_gpu_count();
 DESIREEIA_INTERNAL bool cuda_probe_gpu(int32_t index, char* name, size_t name_len, uint64_t& total,

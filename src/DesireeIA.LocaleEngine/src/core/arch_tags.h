@@ -73,6 +73,7 @@ enum class ArchKind {
                // by this ArchKind — see Falcon below.
     CommandR,  // cohere2 without the sliding-window/NoPE layout: every layer uses RoPE
     Qwen35,    // hybrid linear + full attention, separate forward path (HybridForward)
+    DeepSeek4, // hyper-connections + compressed attention, separate forward path (Dsv4Forward)
     Olmoe,     // experts, QK-norm over the whole Q and K, router weights not renormalised
     Glm4,      // fused gate+up FFN, norms both before and after attention and FFN, biased QKV
     Olmo,      // LayerNorm with no weights, gated SiLU FFN

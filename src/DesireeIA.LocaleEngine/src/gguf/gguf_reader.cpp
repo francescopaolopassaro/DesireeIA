@@ -204,6 +204,12 @@ public:
                     kv_arr_[key] = std::move(vals);
                     continue;
                 }
+                if (n > 0 && n <= kMetaArrayMax && key.rfind("tokenizer.", 0) != 0 && (elem == 10 || elem == 11)) {
+                    std::vector<uint64_t> vals((size_t) n, 0);
+                    for (uint64_t a = 0; a < n; ++a) if (!read_at(f, vals[(size_t) a])) return false;
+                    kv_arr64_[key] = std::move(vals);
+                    continue;
+                }
                 for (uint64_t a = 0; a < n; ++a) {
                     if (!skip_gguf_value(f, elem)) return false;
                 }
@@ -441,6 +447,13 @@ public:
         return true;
     }
 
+    bool meta_u64_array(const std::string& key, std::vector<uint64_t>& out) override {
+        auto it = kv_arr64_.find(key);
+        if (it == kv_arr64_.end()) return false;
+        out = it->second;
+        return true;
+    }
+
     bool read_vocab(VocabData& out) override {
         if (vocab_.tokens.empty()) return false;
         out = vocab_;
@@ -457,6 +470,7 @@ private:
     std::unordered_map<std::string, float> kv_float_;
     std::unordered_map<std::string, std::string> kv_string_;
     std::unordered_map<std::string, std::vector<uint32_t>> kv_arr_;
+    std::unordered_map<std::string, std::vector<uint64_t>> kv_arr64_;
     VocabData vocab_;
 };
 

@@ -44,7 +44,8 @@ ArchKind detect_arch(const std::string& tag) {
     // --- qwen family ---
     if (tag == "qwen2" || tag == "qwen2moe") return ArchKind::Qwen2;
     if (tag == "qwen3" || tag == "qwen3moe") return ArchKind::Qwen3;
-    if (tag == "qwen35" || tag == "qwen35moe") return ArchKind::Qwen35;
+    if (tag == "qwen35" || tag == "qwen35moe" || tag == "qwen4exp") return ArchKind::Qwen35;
+    if (tag == "deepseek4") return ArchKind::DeepSeek4;
     // qwen v1: no quirks beyond SiLU + gated FFN, same shape as DenseGqa.
     if (tag == "qwen") return ArchKind::DenseGqa;
 

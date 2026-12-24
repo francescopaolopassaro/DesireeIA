@@ -9,6 +9,7 @@
 #include "dense_forward.h"
 #include "expert_tier.h"
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace desireeia {
@@ -20,6 +21,12 @@ namespace desireeia {
 // per-channel sigmoid gate on the output. Every layer then has a SiLU gated
 // FFN. Text only: the multi-axis rotary positions reduce to plain ones when
 // there is no image.
+//
+// The Qwen4 layout ("qwen4exp") is the same pair of layers with: several
+// residual streams joined by low-rank hyper-connections in place of the two
+// norms, a sigmoid output gate on the linear attention, attention that reads
+// only the best-scoring blocks of positions plus the unfinished tail, and in
+// one layer an embedding hashed from the last few tokens.
 class HybridForward : public IForwardEngine {
 public:
     bool open(ModelReader& rd, const ModelMeta& meta, int32_t backend);
@@ -40,7 +47,29 @@ public:
     void truncate_cache(size_t n);
 
 private:
+    // One hyper-connection: the streams are normed, a low-rank gate selects
+    // what the sublayer reads and `inject` how much of its output each gets back.
+    struct Mix {
+        std::vector<float> norm; // [streams, n_embd]
+        MatVec down, up, inject; // with `joined`, down holds the inject rows too
+        bool joined = false;
+    };
+    // The n-gram embedding of one layer.
+    struct Ngram {
+        MatVec key, value;
+        std::vector<float> norm_key, norm_query, norm_conv, conv;
+        std::vector<float> history; // [(kernel-1) * dilation, streams * n_embd], oldest first
+    };
     struct Layer {
+        Mix attn_mix, ffn_mix;
+        std::unique_ptr<Ngram> ngram;
+        // selective attention
+        MatVec index_q, index_k;
+        std::vector<float> index_q_norm, index_k_norm;
+        std::vector<float> index_raw, index_pooled; // [positions, dim], [blocks, dim]
+        // tensors the converter may join
+        MatVec qkv_gate, beta_alpha;
+        bool joined_qkv = false, joined_beta = false;
         bool recurrent = false;
         std::vector<float> attn_norm, ffn_norm;
         MatVec ffn_gate, ffn_up, ffn_down, out; // with experts, the ffn_* are the shared one
@@ -58,13 +87,19 @@ private:
 
     struct Checkpoint {
         size_t pos = 0;
-        std::vector<std::vector<float>> conv_state, state; // one entry per layer
+        std::vector<std::vector<float>> conv_state, state, ngram; // one entry per layer
     };
 
     void linear_attention(Layer& l, const float* x, size_t n, float* y);
     void full_attention(Layer& l, const float* x, size_t n, float* y);
     void block(const int32_t* ids, size_t n, bool all, std::vector<float>& logits);
     void save_checkpoint();
+    bool open_qwen4(ModelReader& rd, const ModelMeta& meta);
+    void feed_forward(Layer& l, const float* normed, size_t n, float* y);
+    void stream_block(const int32_t* ids, size_t n, bool all, std::vector<float>& logits);
+    void mix(const Mix& m, const float* streams, size_t n, float* x, float* share);
+    void ngram_add(Layer& l, const float* embedded, size_t n, float* streams);
+    void head_logits(const float* top, size_t rows, std::vector<float>& logits);
     void experts(uint32_t layer, const float* x, size_t n, float* y);
 
     uint32_t n_vocab_ = 0, n_embd_ = 0, n_ff_ = 0, n_ctx_train_ = 0;
@@ -74,6 +109,16 @@ private:
     uint32_t n_expert_ = 0, n_used_ = 0, n_ff_expert_ = 0;
     ExpertTier tier_;
     size_t n_past_ = 0;
+    // Qwen4 only; streams_ == 0 otherwise.
+    uint32_t streams_ = 0, mix_rank_ = 0;
+    uint32_t pool_ = 0, idx_heads_ = 0, idx_dim_ = 0, top_k_ = 0;
+    uint32_t ngram_ = 0, heads_per_ngram_ = 0, ngram_kernel_ = 0, ngram_dim_ = 0, ngram_eos_ = 0;
+    std::vector<uint64_t> multipliers_, head_offsets_, head_sizes_;
+    MatVec ngram_table_;
+    uint32_t ngram_rows_ = 0;
+    std::vector<int32_t> tokens_;
+    Mix head_mix_;
+    float weight_scale_ = 0.0f;
     MatVec embd_, head_;
     std::vector<float> out_norm_;
     std::vector<Layer> layers_;

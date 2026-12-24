@@ -51,7 +51,9 @@ private:
     // Raw UTF-8 mode (tokenizer tag "gemma4"): space -> U+2581, split only on newlines, no GPT2 byte map, <0xNN> byte fallback.
     bool raw_ = false;
     bool split_digits_ = false; // one token per digit before the merges
-    bool split3_ = false; // digits in threes, spaces apart, whole words taken as they are (GLM-4)
+    bool whole_words_ = false;
+    bool deepseek_ = false; // digits in threes and CJK apart (DeepSeek)
+    int split3_ = 0; // spaces apart; digits in threes and whole words kept (GLM-4) or one by one (Qwen)
 
     // Special-token cache (CONTROL/USER_DEFINED/UNKNOWN), sorted by
     // decreasing text length so the longest match wins.

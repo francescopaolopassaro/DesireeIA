@@ -633,6 +633,22 @@ Backends are probed and the strongest available one is selected automatically, i
 4. Metal (Apple Silicon)
 5. CPU (always available — scalar fallback if AVX2 isn't present)
 
+### Several GPUs
+
+With more than one NVIDIA GPU the model is split by layers, as llama.cpp does: each GPU holds a run of consecutive
+layers and their part of the KV cache, and the activation crosses the host once at each boundary.
+
+| Variable | Meaning |
+|---|---|
+| `DESIREEIA_SPLIT_MODE` | `layer` (default) or `none` |
+| `DESIREEIA_MAIN_GPU` | device used with `none` (default 0) |
+| `DESIREEIA_TENSOR_SPLIT` | share of each GPU, e.g. `3,1` (default: in proportion to free memory) |
+| `DESIREEIA_GPU_LOG` | print which share each GPU got |
+| `DESIREEIA_GPU_VIRTUAL` | `N`: split into N slots on the main GPU, to test the split with one card |
+
+Not there: splitting a single tensor across GPUs; pipelined decode is off when the model is split; the VRAM expert
+slots stay on the main GPU. Tested with slots on one card only, not yet on two physical GPUs.
+
 ### CUDA backend
 
 No external library is required to *use* CUDA acceleration — the whole

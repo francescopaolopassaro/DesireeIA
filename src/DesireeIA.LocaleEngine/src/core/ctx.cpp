@@ -14,12 +14,14 @@
 #include "models/dense_forward.h"
 #include "models/ssm_forward.h"
 #include "models/hybrid_forward.h"
+#include "models/dsv4_forward.h"
 #include "models/gemma4_forward.h"
 #include "models/bert_forward.h"
 #include "models/decision_model.h"
 #include "vision/vision_gguf.h"
 #include "ssd_tier/hybrid_tier.h"
 #include "tokenizer/tokenizer.h"
+#include "gpu_split.h"
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
@@ -240,13 +242,15 @@ static size_t reusable_prefix(const EngineContext* c, const int32_t* tokens, siz
     if (c->session_mode == 0 || !c->kv_valid || n_tokens < 2) return 0;
     const DenseForward* df = dynamic_cast<const DenseForward*>(c->gf);
     const HybridForward* hf = dynamic_cast<const HybridForward*>(c->gf);
-    if (!df && !hf) return 0;   // recurrent state (SSM) cannot be rewound to a position
+    const Dsv4Forward* v4 = dynamic_cast<const Dsv4Forward*>(c->gf);
+    if (!df && !hf && !v4) return 0;   // recurrent state (SSM) cannot be rewound to a position
     size_t cached = c->session_mode == 2 ? c->kv_tokens.size() : c->kv_prefilled;
-    size_t limit = std::min({cached, c->kv_tokens.size(), n_tokens - 1, df ? df->cache_len() : hf->cache_len()});
+    size_t limit = std::min({cached, c->kv_tokens.size(), n_tokens - 1,
+                           df ? df->cache_len() : hf ? hf->cache_len() : v4->cache_len()});
     size_t n = 0;
     while (n < limit && c->kv_tokens[n] == tokens[n]) ++n;
     // windowed cache: the local layers may no longer hold the rows the cut needs; then the prompt is prefilled again
-    return df ? df->usable_prefix(n) : hf->usable_prefix(n);
+    return df ? df->usable_prefix(n) : hf ? hf->usable_prefix(n) : v4->usable_prefix(n);
 }
 
 static void invalidate_session(EngineContext* c) {
@@ -878,6 +882,17 @@ desireeia_ctx* engine_create(const char* model_path, const desireeia_plan& plan,
             if (log) log(3, ("hybrid forward init failed: " + hf->last_fail()).c_str());
             delete hf;
         }
+    } else if (meta.format == DESIREEIA_FORMAT_GGUF && arch_kind == ArchKind::DeepSeek4) {
+        Dsv4Forward* v4 = new Dsv4Forward;
+        if (v4->open(*reader, meta, (int32_t) ctx->st.plan.backend)) {
+            ctx->gf = v4;
+            ctx->hooks.cancel = &ctx->cancel;
+            ctx->gf->set_hooks(&ctx->hooks);
+            if (log) log(5, "deepseek4 forward ready");
+        } else {
+            if (log) log(3, ("deepseek4 forward init failed: " + v4->last_fail()).c_str());
+            delete v4;
+        }
     } else if (meta.format == DESIREEIA_FORMAT_GGUF && arch_kind != ArchKind::Unknown) {
         DenseForward* df = new DenseForward;
         if (df->open(*reader, meta, arch_kind, ctx->st.plan.ram_budget_mb, ctx->st.experts,
@@ -1505,6 +1520,7 @@ bool engine_predict(desireeia_ctx* ctx, const int32_t* tokens, size_t n_tokens, 
     }
     if (reuse == 0) c->gf->reset_cache();
     else if (HybridForward* hf = dynamic_cast<HybridForward*>(c->gf)) hf->truncate_cache(reuse);
+    else if (Dsv4Forward* v4 = dynamic_cast<Dsv4Forward*>(c->gf)) v4->truncate_cache(reuse);
     else static_cast<DenseForward*>(c->gf)->truncate_cache(reuse);
     c->last_reused = reuse;
 
@@ -2503,6 +2519,7 @@ bool engine_encode_image(desireeia_ctx* ctx, const DesireeAIImage& image,
     if (!c || !c->st.vision || !c->st.vision->initialized) return false;
     std::lock_guard<std::mutex> lk(c->mtx);
     drain_pipeline(const_cast<EngineContext*>(c));
+    gpu_split::use_main();   // the encoder lives on the main GPU
     if (!image.data || image.width == 0 || image.height == 0) return false;
 
     if (!vision::vision_encode_image(*c->st.vision, image, out_embd)) return false;

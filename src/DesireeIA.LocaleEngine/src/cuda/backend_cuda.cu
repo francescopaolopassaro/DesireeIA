@@ -2517,7 +2517,12 @@ struct CudaScratch {
     // fallback) goes through there regardless.
     uint8_t* d_kcache = nullptr;
     uint8_t* d_vcache = nullptr;
-    size_t kv_bytes = 0;   // bytes allocated for each of the two
+    size_t kv_bytes = 0;   // end of the range held, in bytes of the whole cache
+    // What was allocated. d_kcache / d_vcache are these minus kv_lo, so every
+    // offset into the whole cache works on the part this slot holds.
+    uint8_t* d_kalloc = nullptr;
+    uint8_t* d_valloc = nullptr;
+    size_t kv_lo = 0, kv_cap = 0;
     float* d_q = nullptr;
     size_t q_cap = 0;
     float* d_scores = nullptr;
@@ -2558,7 +2563,48 @@ struct CudaScratch {
     size_t xn_cap = 0;
 };
 
-CudaScratch g_scratch;
+// One set of device state per slot. A slot is one share of a model split
+// across GPUs: its device, its scratch buffers, its stream and its part of the
+// KV cache. Calls find their slot from where their weights live.
+constexpr int kMaxSlots = 16;
+int g_slot = 0;
+int g_slot_count = 1;
+int g_slot_device[kMaxSlots] = {};
+std::unordered_map<const void*, int> g_weight_slot;   // uploaded weights -> slot
+size_t g_kv_bounds[kMaxSlots + 1] = {};               // bytes of the KV cache each slot holds
+bool g_kv_split = false;
+
+CudaScratch g_scratch_slots[kMaxSlots];
+#define g_scratch g_scratch_slots[g_slot]
+
+static bool slots_in_use() { return g_slot_count > 1 || g_slot_device[0] != 0; }
+
+static void slot_use(int s) {
+    g_slot = s;
+    if (slots_in_use()) cudaSetDevice(g_slot_device[s]);
+}
+
+// Makes current the slot holding these weights (the first one when unknown).
+static void slot_of(const void* weights) {
+    if (!slots_in_use()) return;
+    auto it = g_weight_slot.find(weights);
+    slot_use(it == g_weight_slot.end() ? 0 : it->second);
+}
+
+// The slot whose part of the KV cache holds this byte.
+static void kv_slot_of(size_t byte_off) {
+    if (!g_kv_split) return;
+    for (int i = 0; i < g_slot_count; ++i) {
+        const CudaScratch& c = g_scratch_slots[i];
+        if (c.d_kcache && byte_off >= c.kv_lo && byte_off < c.kv_lo + c.kv_cap) { slot_use(i); return; }
+    }
+}
+
+// Restores the current slot on scope exit.
+struct SlotScope {
+    int prev = g_slot;
+    ~SlotScope() { slot_use(prev); }
+};
 
 // Per-layer captured CUDA graphs.
 //
@@ -2952,6 +2998,7 @@ static void hkq_prep_clear() {
 void cuda_free_device(void* p) {
     if (!p) return;
     hkq_prep_erase(p);
+    g_weight_slot.erase(p);
     cudaFree(p);
 }
 
@@ -2966,56 +3013,67 @@ std::unordered_map<const float*, HeadNormCache> g_head_norms;
 float* g_head_pinned = nullptr;
 size_t g_head_pinned_cap = 0;
 
+static void kv_free_slot() {
+    if (g_scratch.d_kalloc) cudaFree(g_scratch.d_kalloc);
+    if (g_scratch.d_valloc) cudaFree(g_scratch.d_valloc);
+    g_scratch.d_kalloc = g_scratch.d_valloc = nullptr;
+    g_scratch.d_kcache = g_scratch.d_vcache = nullptr;
+    g_scratch.kv_bytes = g_scratch.kv_lo = g_scratch.kv_cap = 0;
+}
+
 void cuda_backend_shutdown() {
     invalidate_graphs();
     hkq_prep_clear();
     for (auto& kv : g_head_norms) if (kv.second.d) cudaFree(kv.second.d);
     g_head_norms.clear();
     if (g_head_pinned) { cudaFreeHost(g_head_pinned); g_head_pinned = nullptr; g_head_pinned_cap = 0; }
-    if (g_scratch.d_dyn_all) { cudaFree(g_scratch.d_dyn_all); g_scratch.d_dyn_all = nullptr; g_scratch.dyn_all_cap = 0; }
-    if (g_scratch.d_rope_all) { cudaFree(g_scratch.d_rope_all); g_scratch.d_rope_all = nullptr; g_scratch.rope_all_cap = 0; }
     layer_batch_release(true);
-    if (g_scratch.d_stage) { cudaFree(g_scratch.d_stage); g_scratch.d_stage = nullptr; }
-    if (g_scratch.d_y) { cudaFree(g_scratch.d_y); g_scratch.d_y = nullptr; }
-    if (g_scratch.d_gate) { cudaFree(g_scratch.d_gate); g_scratch.d_gate = nullptr; }
-    if (g_scratch.d_up) { cudaFree(g_scratch.d_up); g_scratch.d_up = nullptr; }
-    if (g_scratch.d_hq) { cudaFree(g_scratch.d_hq); g_scratch.d_hq = nullptr; }
-    if (g_scratch.d_hscale) { cudaFree(g_scratch.d_hscale); g_scratch.d_hscale = nullptr; }
-    if (g_scratch.d_out) { cudaFree(g_scratch.d_out); g_scratch.d_out = nullptr; }
-    if (g_scratch.d_kcache) { cudaFree(g_scratch.d_kcache); g_scratch.d_kcache = nullptr; }
-    if (g_scratch.d_vcache) { cudaFree(g_scratch.d_vcache); g_scratch.d_vcache = nullptr; }
-    if (g_scratch.d_q) { cudaFree(g_scratch.d_q); g_scratch.d_q = nullptr; }
-    if (g_scratch.d_scores) { cudaFree(g_scratch.d_scores); g_scratch.d_scores = nullptr; }
-    if (g_scratch.d_attn) { cudaFree(g_scratch.d_attn); g_scratch.d_attn = nullptr; }
-    if (g_scratch.d_apart) { cudaFree(g_scratch.d_apart); g_scratch.d_apart = nullptr; g_scratch.apart_cap = 0; }
-    if (g_scratch.d_xin) { cudaFree(g_scratch.d_xin); g_scratch.d_xin = nullptr; }
-    if (g_scratch.d_qbuf) { cudaFree(g_scratch.d_qbuf); g_scratch.d_qbuf = nullptr; }
-    if (g_scratch.d_kbuf) { cudaFree(g_scratch.d_kbuf); g_scratch.d_kbuf = nullptr; }
-    if (g_scratch.d_vbuf) { cudaFree(g_scratch.d_vbuf); g_scratch.d_vbuf = nullptr; }
-    if (g_scratch.d_rope) { cudaFree(g_scratch.d_rope); g_scratch.d_rope = nullptr; }
-    if (g_scratch.d_bq) { cudaFree(g_scratch.d_bq); g_scratch.d_bq = nullptr; }
-    if (g_scratch.d_bk) { cudaFree(g_scratch.d_bk); g_scratch.d_bk = nullptr; }
-    if (g_scratch.d_bv) { cudaFree(g_scratch.d_bv); g_scratch.d_bv = nullptr; }
-    if (g_scratch.d_stage2) { cudaFree(g_scratch.d_stage2); g_scratch.d_stage2 = nullptr; }
-    if (g_scratch.d_xsum) { cudaFree(g_scratch.d_xsum); g_scratch.d_xsum = nullptr; }
-    if (g_scratch.d_bat_x) { cudaFree(g_scratch.d_bat_x); g_scratch.d_bat_x = nullptr; }
-    if (g_scratch.d_bat_q) { cudaFree(g_scratch.d_bat_q); g_scratch.d_bat_q = nullptr; }
-    if (g_scratch.d_bat_sum) { cudaFree(g_scratch.d_bat_sum); g_scratch.d_bat_sum = nullptr; }
-    if (g_scratch.d_bat_y) { cudaFree(g_scratch.d_bat_y); g_scratch.d_bat_y = nullptr; }
-    if (g_scratch.d_bat_qa) { cudaFree(g_scratch.d_bat_qa); g_scratch.d_bat_qa = nullptr; }
-    if (g_scratch.d_bat_o) { cudaFree(g_scratch.d_bat_o); g_scratch.d_bat_o = nullptr; }
-    g_scratch.xsum_cap = 0;
-    g_scratch.xin_cap = 0; g_scratch.qbuf_cap = 0; g_scratch.kvbuf_cap = 0;
-    g_scratch.rope_cap = 0; g_scratch.bq_cap = 0; g_scratch.bkv_cap = 0;
-    g_scratch.stage2_cap = 0;
-    g_scratch.kv_bytes = 0; g_scratch.q_cap = 0;
-    g_scratch.scores_cap = 0; g_scratch.attn_cap = 0;
-    g_scratch.ff_cap = 0;
-    g_scratch.out_cap = 0;
-    g_scratch.nb_cap = 0;
-    g_scratch.rows_cap = 0;
-    if (g_scratch.stream) { cudaStreamDestroy(g_scratch.stream); g_scratch.stream = nullptr; }
-    g_scratch.stream_ready = false;
+    for (int i = 0; i < g_slot_count; ++i) {
+        slot_use(i);
+        if (g_scratch.d_dyn_all) { cudaFree(g_scratch.d_dyn_all); g_scratch.d_dyn_all = nullptr; g_scratch.dyn_all_cap = 0; }
+        if (g_scratch.d_rope_all) { cudaFree(g_scratch.d_rope_all); g_scratch.d_rope_all = nullptr; g_scratch.rope_all_cap = 0; }
+        if (g_scratch.d_stage) { cudaFree(g_scratch.d_stage); g_scratch.d_stage = nullptr; }
+        if (g_scratch.d_y) { cudaFree(g_scratch.d_y); g_scratch.d_y = nullptr; }
+        if (g_scratch.d_gate) { cudaFree(g_scratch.d_gate); g_scratch.d_gate = nullptr; }
+        if (g_scratch.d_up) { cudaFree(g_scratch.d_up); g_scratch.d_up = nullptr; }
+        if (g_scratch.d_hq) { cudaFree(g_scratch.d_hq); g_scratch.d_hq = nullptr; }
+        if (g_scratch.d_hscale) { cudaFree(g_scratch.d_hscale); g_scratch.d_hscale = nullptr; }
+        if (g_scratch.d_out) { cudaFree(g_scratch.d_out); g_scratch.d_out = nullptr; }
+        kv_free_slot();
+        if (g_scratch.d_q) { cudaFree(g_scratch.d_q); g_scratch.d_q = nullptr; }
+        if (g_scratch.d_scores) { cudaFree(g_scratch.d_scores); g_scratch.d_scores = nullptr; }
+        if (g_scratch.d_attn) { cudaFree(g_scratch.d_attn); g_scratch.d_attn = nullptr; }
+        if (g_scratch.d_apart) { cudaFree(g_scratch.d_apart); g_scratch.d_apart = nullptr; g_scratch.apart_cap = 0; }
+        if (g_scratch.d_xin) { cudaFree(g_scratch.d_xin); g_scratch.d_xin = nullptr; }
+        if (g_scratch.d_qbuf) { cudaFree(g_scratch.d_qbuf); g_scratch.d_qbuf = nullptr; }
+        if (g_scratch.d_kbuf) { cudaFree(g_scratch.d_kbuf); g_scratch.d_kbuf = nullptr; }
+        if (g_scratch.d_vbuf) { cudaFree(g_scratch.d_vbuf); g_scratch.d_vbuf = nullptr; }
+        if (g_scratch.d_rope) { cudaFree(g_scratch.d_rope); g_scratch.d_rope = nullptr; }
+        if (g_scratch.d_bq) { cudaFree(g_scratch.d_bq); g_scratch.d_bq = nullptr; }
+        if (g_scratch.d_bk) { cudaFree(g_scratch.d_bk); g_scratch.d_bk = nullptr; }
+        if (g_scratch.d_bv) { cudaFree(g_scratch.d_bv); g_scratch.d_bv = nullptr; }
+        if (g_scratch.d_stage2) { cudaFree(g_scratch.d_stage2); g_scratch.d_stage2 = nullptr; }
+        if (g_scratch.d_xsum) { cudaFree(g_scratch.d_xsum); g_scratch.d_xsum = nullptr; }
+        if (g_scratch.d_bat_x) { cudaFree(g_scratch.d_bat_x); g_scratch.d_bat_x = nullptr; }
+        if (g_scratch.d_bat_q) { cudaFree(g_scratch.d_bat_q); g_scratch.d_bat_q = nullptr; }
+        if (g_scratch.d_bat_sum) { cudaFree(g_scratch.d_bat_sum); g_scratch.d_bat_sum = nullptr; }
+        if (g_scratch.d_bat_y) { cudaFree(g_scratch.d_bat_y); g_scratch.d_bat_y = nullptr; }
+        if (g_scratch.d_bat_qa) { cudaFree(g_scratch.d_bat_qa); g_scratch.d_bat_qa = nullptr; }
+        if (g_scratch.d_bat_o) { cudaFree(g_scratch.d_bat_o); g_scratch.d_bat_o = nullptr; }
+        g_scratch.xsum_cap = 0;
+        g_scratch.xin_cap = 0; g_scratch.qbuf_cap = 0; g_scratch.kvbuf_cap = 0;
+        g_scratch.rope_cap = 0; g_scratch.bq_cap = 0; g_scratch.bkv_cap = 0;
+        g_scratch.stage2_cap = 0;
+        g_scratch.kv_bytes = 0; g_scratch.q_cap = 0;
+        g_scratch.scores_cap = 0; g_scratch.attn_cap = 0;
+        g_scratch.ff_cap = 0;
+        g_scratch.out_cap = 0;
+        g_scratch.nb_cap = 0;
+        g_scratch.rows_cap = 0;
+        if (g_scratch.stream) { cudaStreamDestroy(g_scratch.stream); g_scratch.stream = nullptr; }
+        g_scratch.stream_ready = false;
+    }
+    slot_use(0);
 }
 
 // Uploads a weight matrix to VRAM in the representation its format wants.
@@ -3072,6 +3130,7 @@ bool cuda_upload_weights(int format, const uint8_t* data, size_t rows, size_t co
             return false;
         }
         *out_d_qs = d;
+        g_weight_slot[d] = g_slot;
         return true;
     }
     return false;
@@ -3100,6 +3159,7 @@ bool matmul_q8_0_cuda_upload_weights(const uint8_t* q8_data, size_t rows, size_t
 
     *out_d_qs = d_qs;
     *out_d_scale = d_scale;
+    g_weight_slot[d_qs] = g_slot;
     return true;
 }
 
@@ -3110,6 +3170,7 @@ bool matmul_q8_0_cuda_upload_weights(const uint8_t* q8_data, size_t rows, size_t
 // the earlier version (weight upload repeated every token) disappears.
 int matmul_q8_0_cuda_resident(const void* d_qs, const void* d_scale, size_t rows, size_t cols,
                                const float* x, float* y) {
+    slot_of(d_qs);
     if (!d_qs || !d_scale || cols == 0 || cols % 32 != 0 || rows == 0) {
         return DESIREEIA_ERR_NOT_SUPPORTED;
     }
@@ -3291,6 +3352,7 @@ bool launch_matmul_kquant_group(int format, KQuantGroupDesc& g,
 // device, weights read in their native layout, one synchronisation.
 int matmul_kquant_cuda_resident(int format, const void* d_w, size_t rows, size_t cols,
                                  const float* x, float* y) {
+    slot_of(d_w);
     const size_t per_block = cuda_block_weights(format);
     if (!d_w || rows == 0 || per_block == 0 || cols % per_block != 0 || cols % 32 != 0) {
         return DESIREEIA_ERR_NOT_SUPPORTED;
@@ -3329,6 +3391,7 @@ int matmul_kquant_cuda_resident(int format, const void* d_w, size_t rows, size_t
 }
 
 int matmul_kquant_cuda_resident_same_x(const CudaKQuantJob* jobs, size_t n, size_t cols, const float* x) {
+    if (n > 0) slot_of(jobs[0].d_w);
     if (!jobs || n == 0 || cols % 32 != 0) return DESIREEIA_ERR_NOT_SUPPORTED;
     size_t total = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -3489,26 +3552,38 @@ __global__ void __launch_bounds__(256) argmax_pass_kernel(
     }
 }
 
-float* g_topk_v[2] = {};
-int32_t* g_topk_i[2] = {};
-size_t g_topk_cap = 0;
-void* g_topk_pinned = nullptr;
+float* g_topk_v_slots[kMaxSlots][2] = {};
+#define g_topk_v g_topk_v_slots[g_slot]
+int32_t* g_topk_i_slots[kMaxSlots][2] = {};
+#define g_topk_i g_topk_i_slots[g_slot]
+size_t g_topk_cap_slots[kMaxSlots] = {};
+#define g_topk_cap g_topk_cap_slots[g_slot]
+void* g_topk_pinned_slots[kMaxSlots] = {};
+#define g_topk_pinned g_topk_pinned_slots[g_slot]
 
 // ---------------------------------------------------------------------
 // Pipelined decode: the token on the device, the recent history the
 // penalties read (a ring), and four pinned readback slots with an event
 // each (a token and the one drawn speculatively after it are in flight).
 constexpr int kHistRing = 256;
-int32_t* g_dtok = nullptr;          // [1] the last drawn token
-int32_t* g_dtok_ring = nullptr;     // [4] each draw, kept for its readback
-int32_t* g_hist = nullptr;          // [kHistRing]
-uint32_t* g_hist_meta = nullptr;    // [0] tokens in the history, [1] next ring position
-int32_t* g_tok_pinned = nullptr;    // [4]
-cudaEvent_t g_tok_ev[4] = {};
+int32_t* g_dtok_slots[kMaxSlots] = {};          // [1] the last drawn token
+#define g_dtok g_dtok_slots[g_slot]
+int32_t* g_dtok_ring_slots[kMaxSlots] = {};     // [4] each draw, kept for its readback
+#define g_dtok_ring g_dtok_ring_slots[g_slot]
+int32_t* g_hist_slots[kMaxSlots] = {};          // [kHistRing]
+#define g_hist g_hist_slots[g_slot]
+uint32_t* g_hist_meta_slots[kMaxSlots] = {};    // [0] tokens in the history, [1] next ring position
+#define g_hist_meta g_hist_meta_slots[g_slot]
+int32_t* g_tok_pinned_slots[kMaxSlots] = {};    // [4]
+#define g_tok_pinned g_tok_pinned_slots[g_slot]
+cudaEvent_t g_tok_ev_slots[kMaxSlots][4] = {};
+#define g_tok_ev g_tok_ev_slots[g_slot]
 // The readback copy runs on its own stream: on the decode stream the next
 // step waited for the device-to-host copy (tens of microseconds on WDDM).
-cudaStream_t g_tok_stream = nullptr;
-cudaEvent_t g_drawn_ev[4] = {};
+cudaStream_t g_tok_stream_slots[kMaxSlots] = {};
+#define g_tok_stream g_tok_stream_slots[g_slot]
+cudaEvent_t g_drawn_ev_slots[kMaxSlots][4] = {};
+#define g_drawn_ev g_drawn_ev_slots[g_slot]
 
 static bool sample_state_ready() {
     if (g_dtok) return true;
@@ -3638,6 +3713,7 @@ __global__ void __launch_bounds__(256) sample_candidates_kernel(
 
 int cuda_head_forward_topk(int format, const void* d_qs, const void* d_scale, const float* norm_w,
                            size_t n_embd, float eps, size_t rows, uint32_t kk, int32_t* ids, float* vals) {
+    slot_of(d_qs);
     if (kk == 0 || kk > 256 || rows < kk) return DESIREEIA_ERR_NOT_SUPPORTED;
     const size_t cap = ((rows + kTopkBlock - 1) / kTopkBlock) * kk;
     if (cap > g_topk_cap || !g_topk_pinned) {
@@ -3687,6 +3763,7 @@ int cuda_head_forward_topk(int format, const void* d_qs, const void* d_scale, co
 
 int cuda_head_forward_sample(int format, const void* d_qs, const void* d_scale, const float* norm_w,
                              size_t n_embd, float eps, size_t rows, const CudaSampleArgs& s) {
+    slot_of(d_qs);
     const uint32_t kk = s.kk;
     if (kk == 0 || kk > 256 || rows < kk || s.slot > 3 || !sample_state_ready()) return DESIREEIA_ERR_NOT_SUPPORTED;
     const size_t cap = ((rows + kTopkBlock - 1) / kTopkBlock) * kk;
@@ -3750,6 +3827,7 @@ int cuda_sample_history(const int32_t* hist, size_t n) {
 
 int cuda_head_forward(int format, const void* d_qs, const void* d_scale, const float* norm_w,
                       size_t n_embd, float eps, size_t rows, float* y) {
+    slot_of(d_qs);
     const int rc = head_forward_launch(format, d_qs, d_scale, norm_w, n_embd, eps, rows);
     if (rc != DESIREEIA_OK) return rc;
     cudaStream_t stream = scratch_stream();
@@ -3798,6 +3876,7 @@ int cuda_attention_batch(const float* q_all, float* out_all,
                           uint32_t head_dim, uint32_t q_dim,
                           size_t row_bytes, size_t pos_bytes, size_t layer_off,
                           uint32_t col0, uint32_t n_swa) {
+    kv_slot_of(layer_off + (size_t) col0 * pos_bytes);
     static const bool attn_batch_enabled = std::getenv("DESIREEIA_CUDA_NO_ATTN_BATCH") == nullptr;
     if (!attn_batch_enabled) return DESIREEIA_ERR_NOT_SUPPORTED;
     if (!g_scratch.d_kcache || n_tokens == 0 || n_head == 0) return DESIREEIA_ERR_NOT_SUPPORTED;
@@ -3850,6 +3929,7 @@ int cuda_attention_batch(const float* q_all, float* out_all,
 // anything around it.
 int matmul_kquant_cuda_batch(int format, const void* d_w, size_t rows, size_t cols,
                               const float* x, size_t n_tok, float* y) {
+    slot_of(d_w);
     // Escape hatch, same purpose as DESIREEIA_CUDA_NO_GROUP: batching must
     // be a pure scheduling change, and that has to be checkable against
     // the per-column path rather than argued.
@@ -3918,6 +3998,7 @@ int matmul_kquant_cuda_batch(int format, const void* d_w, size_t rows, size_t co
 // n kernels, n async D2H, ONE synchronization. See the note on CudaQ80Job
 // in engine.h for why.
 int matmul_q8_0_cuda_resident_group(const CudaQ80Job* jobs, size_t n, size_t cols, const float* x) {
+    if (n > 0) slot_of(jobs[0].d_qs);
     if (!jobs || n == 0 || cols == 0 || cols % 32 != 0) return DESIREEIA_ERR_NOT_SUPPORTED;
     size_t rows_total = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -3971,38 +4052,59 @@ int matmul_q8_0_cuda_resident_group(const CudaQ80Job* jobs, size_t n, size_t col
 // changes (grow_cache): the valid content is reloaded right after with
 // cuda_kv_cache_upload, so the mirror starts back aligned.
 bool cuda_kv_cache_reserve(size_t total_bytes) {
-    if (total_bytes <= g_scratch.kv_bytes && g_scratch.d_kcache) return true;
-    // The captured per-layer graphs bake in d_kcache/d_vcache as fixed
-    // addresses. Reallocating underneath them without dropping the graphs
-    // leaves every replay reading FREED VRAM from that point on — output
-    // stays perfect until the cache first grows (the host cache starts at
-    // 512 positions and doubles), then collapses into token garbage and
-    // never recovers, which is exactly how this was found. Every other
-    // grow path in this file already invalidates; this one did not.
-    invalidate_graphs();
-    if (g_scratch.d_kcache) cudaFree(g_scratch.d_kcache);
-    if (g_scratch.d_vcache) cudaFree(g_scratch.d_vcache);
-    g_scratch.d_kcache = nullptr;
-    g_scratch.d_vcache = nullptr;
-    g_scratch.kv_bytes = 0;
-    if (total_bytes == 0) return true;
-    if (cudaMalloc(&g_scratch.d_kcache, total_bytes) != cudaSuccess) return false;
-    if (cudaMalloc(&g_scratch.d_vcache, total_bytes) != cudaSuccess) {
-        cudaFree(g_scratch.d_kcache);
-        g_scratch.d_kcache = nullptr;
-        return false;
+    SlotScope scope;
+    for (int i = 0; i < g_slot_count; ++i) {
+        slot_use(i);
+        const size_t lo = g_kv_split ? std::min(g_kv_bounds[i], total_bytes) : 0;
+        const size_t hi = g_kv_split ? std::min(g_kv_bounds[i + 1], total_bytes) : total_bytes;
+        const size_t len = hi - lo;
+        if (g_scratch.d_kcache && lo == g_scratch.kv_lo && len <= g_scratch.kv_cap && len > 0) continue;
+        if (!g_scratch.d_kcache && len == 0) continue;
+        // The captured per-layer graphs bake in d_kcache/d_vcache as fixed
+        // addresses. Reallocating underneath them without dropping the graphs
+        // leaves every replay reading FREED VRAM from that point on — output
+        // stays perfect until the cache first grows (the host cache starts at
+        // 512 positions and doubles), then collapses into token garbage and
+        // never recovers, which is exactly how this was found. Every other
+        // grow path in this file already invalidates; this one did not.
+        invalidate_graphs();
+        kv_free_slot();
+        if (len == 0) continue;
+        if (cudaMalloc(&g_scratch.d_kalloc, len) != cudaSuccess) return false;
+        if (cudaMalloc(&g_scratch.d_valloc, len) != cudaSuccess) { kv_free_slot(); return false; }
+        g_scratch.d_kcache = g_scratch.d_kalloc - lo;
+        g_scratch.d_vcache = g_scratch.d_valloc - lo;
+        g_scratch.kv_lo = lo;
+        g_scratch.kv_cap = len;
+        g_scratch.kv_bytes = hi;
     }
-    g_scratch.kv_bytes = total_bytes;
     return true;
 }
 
 void cuda_kv_cache_release() {
+    SlotScope scope;
     invalidate_graphs();
-    if (g_scratch.d_kcache) cudaFree(g_scratch.d_kcache);
-    if (g_scratch.d_vcache) cudaFree(g_scratch.d_vcache);
-    g_scratch.d_kcache = nullptr;
-    g_scratch.d_vcache = nullptr;
-    g_scratch.kv_bytes = 0;
+    for (int i = 0; i < g_slot_count; ++i) {
+        slot_use(i);
+        kv_free_slot();
+    }
+}
+
+void cuda_kv_set_bounds(const size_t* bounds, int n) {
+    g_kv_split = bounds != nullptr && n > 1 && n <= kMaxSlots;
+    for (int i = 0; g_kv_split && i <= n; ++i) g_kv_bounds[i] = bounds[i];
+}
+
+void cuda_slots_configure(const int* devices, int n) {
+    g_slot_count = std::max(1, std::min(n, kMaxSlots));
+    for (int i = 0; i < g_slot_count; ++i) g_slot_device[i] = devices[i];
+    slot_use(0);
+}
+
+int cuda_slots_max() { return kMaxSlots; }
+
+void cuda_slot_use(int slot) {
+    if (slot >= 0 && slot < g_slot_count) slot_use(slot);
 }
 
 int32_t cuda_gpu_count() {
@@ -4047,20 +4149,38 @@ bool cuda_probe_gpu(int32_t index, char* name, size_t name_len, uint64_t& total,
 // pull the device copy down FIRST, or it re-uploads stale data over the
 // real thing.
 bool cuda_kv_cache_download(void* k_host, void* v_host, size_t total_bytes) {
-    if (!g_scratch.d_kcache || total_bytes > g_scratch.kv_bytes) return false;
-    cudaStream_t stream = scratch_stream();
-    cudaMemcpyAsync(k_host, g_scratch.d_kcache, total_bytes, cudaMemcpyDeviceToHost, stream);
-    cudaMemcpyAsync(v_host, g_scratch.d_vcache, total_bytes, cudaMemcpyDeviceToHost, stream);
-    return cudaStreamSynchronize(stream) == cudaSuccess;
+    SlotScope scope;
+    size_t done = 0;
+    for (int i = 0; i < g_slot_count; ++i) {
+        slot_use(i);
+        if (!g_scratch.d_kcache || g_scratch.kv_lo >= total_bytes) continue;
+        const size_t lo = g_scratch.kv_lo;
+        const size_t len = std::min(g_scratch.kv_cap, total_bytes - lo);
+        cudaStream_t stream = scratch_stream();
+        cudaMemcpyAsync(static_cast<uint8_t*>(k_host) + lo, g_scratch.d_kcache + lo, len, cudaMemcpyDeviceToHost, stream);
+        cudaMemcpyAsync(static_cast<uint8_t*>(v_host) + lo, g_scratch.d_vcache + lo, len, cudaMemcpyDeviceToHost, stream);
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+        done += len;
+    }
+    return done == total_bytes && total_bytes > 0;
 }
 
 // Reloads the whole host cache onto device (after a grow/reset).
 bool cuda_kv_cache_upload(const void* k_host, const void* v_host, size_t total_bytes) {
-    if (!g_scratch.d_kcache || total_bytes > g_scratch.kv_bytes) return false;
-    cudaStream_t stream = scratch_stream();
-    cudaMemcpyAsync(g_scratch.d_kcache, k_host, total_bytes, cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(g_scratch.d_vcache, v_host, total_bytes, cudaMemcpyHostToDevice, stream);
-    return cudaStreamSynchronize(stream) == cudaSuccess;
+    SlotScope scope;
+    size_t done = 0;
+    for (int i = 0; i < g_slot_count; ++i) {
+        slot_use(i);
+        if (!g_scratch.d_kcache || g_scratch.kv_lo >= total_bytes) continue;
+        const size_t lo = g_scratch.kv_lo;
+        const size_t len = std::min(g_scratch.kv_cap, total_bytes - lo);
+        cudaStream_t stream = scratch_stream();
+        cudaMemcpyAsync(g_scratch.d_kcache + lo, static_cast<const uint8_t*>(k_host) + lo, len, cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(g_scratch.d_vcache + lo, static_cast<const uint8_t*>(v_host) + lo, len, cudaMemcpyHostToDevice, stream);
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+        done += len;
+    }
+    return done == total_bytes && total_bytes > 0;
 }
 
 // Mirrors a single position (k and v of a layer). Async on the shared
@@ -4068,6 +4188,8 @@ bool cuda_kv_cache_upload(const void* k_host, const void* v_host, size_t total_b
 // by the stream, so no synchronization is needed here.
 // The opposite of cuda_kv_cache_write for a byte range: device -> host, waiting for the copy.
 bool cuda_kv_cache_read(size_t byte_off, void* k, void* v, size_t bytes) {
+    SlotScope scope;
+    kv_slot_of(byte_off);
     if (!g_scratch.d_kcache || byte_off + bytes > g_scratch.kv_bytes) return false;
     cudaStream_t stream = scratch_stream();
     cudaMemcpyAsync(k, g_scratch.d_kcache + byte_off, bytes, cudaMemcpyDeviceToHost, stream);
@@ -4076,6 +4198,8 @@ bool cuda_kv_cache_read(size_t byte_off, void* k, void* v, size_t bytes) {
 }
 
 bool cuda_kv_cache_write(size_t byte_off, const void* k, const void* v, size_t bytes) {
+    SlotScope scope;
+    kv_slot_of(byte_off);
     if (!g_scratch.d_kcache || byte_off + bytes > g_scratch.kv_bytes) return false;
     cudaStream_t stream = scratch_stream();
     cudaMemcpyAsync(g_scratch.d_kcache + byte_off, k, bytes, cudaMemcpyHostToDevice, stream);
@@ -4088,6 +4212,8 @@ bool cuda_kv_cache_write(size_t byte_off, const void* k, const void* v, size_t b
 // kernels that read the rows.
 bool cuda_kv_cache_move(size_t dst_off, size_t src_off, size_t bytes) {
     if (bytes == 0 || dst_off == src_off) return true;
+    SlotScope scope;
+    kv_slot_of(src_off);        // a move stays inside one layer, hence one slot
     if (!g_scratch.d_kcache || std::max(dst_off, src_off) + bytes > g_scratch.kv_bytes) return false;
     cudaStream_t stream = scratch_stream();
     void* stage = nullptr;
@@ -4155,6 +4281,7 @@ int cuda_attention_out(const void* d_wo_qs, const void* d_wo_scale,
                         size_t layer_off, uint32_t cc_start, uint32_t pos,
                         size_t n_embd, size_t q_dim, float* proj,
                         int kv_quantized, size_t row_bytes) {
+    slot_of(d_wo_qs);
     if (!g_scratch.d_kcache || !d_wo_qs || !d_wo_scale) return DESIREEIA_ERR_NOT_SUPPORTED;
     if (q_dim % 32 != 0) return DESIREEIA_ERR_NOT_SUPPORTED;
 
@@ -4271,6 +4398,7 @@ static void emit_matvec(int fmt, const void* w, const void* scale,
 // the GPU, and the whole layer is one submission and one synchronisation
 // instead of two of each.
 int cuda_layer_forward(const CudaLayerArgs& a) {
+    slot_of(a.wq_qs);
     if (!g_scratch.d_kcache) return DESIREEIA_ERR_NOT_SUPPORTED;
     if (a.n_embd % 32 != 0 || a.q_dim % 32 != 0 || a.n_ff % 32 != 0) {
         return DESIREEIA_ERR_NOT_SUPPORTED;
@@ -4654,6 +4782,7 @@ int cuda_layer_forward(const CudaLayerArgs& a) {
 // clamp, MLA, non-Q8_0 weights, LoRA) is rejected up front by the caller,
 // which then runs the CPU path that remains the definition of record.
 int cuda_qkv_attention_out(const CudaQkvAttnArgs& a) {
+    slot_of(a.wq_qs);
     if (!g_scratch.d_kcache) return DESIREEIA_ERR_NOT_SUPPORTED;
     if (a.n_embd % 32 != 0 || a.q_dim % 32 != 0) return DESIREEIA_ERR_NOT_SUPPORTED;
 
@@ -4771,6 +4900,7 @@ int matmul_q8_0_cuda_ffn_gated(const void* d_up_qs, const void* d_up_scale,
                                 const void* d_down_qs, const void* d_down_scale,
                                 size_t n_ff, size_t n_embd,
                                 const float* x, float* out, int act_gelu) {
+    slot_of(d_up_qs);
     if (!d_up_qs || !d_up_scale || !d_gate_qs || !d_gate_scale || !d_down_qs || !d_down_scale) {
         return DESIREEIA_ERR_NOT_SUPPORTED;
     }
@@ -5169,7 +5299,8 @@ struct TensorCoreScratch {
     // Which conversions of the current input are valid (reset when the input changes).
     bool f16_in = false, i8_in = false;
 };
-TensorCoreScratch g_tc;
+TensorCoreScratch g_tc_slots[kMaxSlots];
+#define g_tc g_tc_slots[g_slot]
 
 bool tc_grow(void** p, size_t& cap, size_t bytes) {
     if (bytes <= cap && *p) return true;
@@ -8318,7 +8449,8 @@ struct LayerBatchScratch {
     uint32_t kv16_pos = 0, kv16_valid = 0;
     float* rope_x[3] = {}; size_t rope_x_cap[3] = {};   // RoPE tables 1-3 (rope_slot)
 };
-LayerBatchScratch g_lb;
+LayerBatchScratch g_lb_slots[kMaxSlots];
+#define g_lb g_lb_slots[g_slot]
 
 // Norm weights and biases of a layer, uploaded once (keyed like the decode
 // graphs, by the device pointer of the layer's Wq).
@@ -8422,6 +8554,7 @@ static bool lb_reserve(uint32_t n_tok, uint32_t n_total, size_t n_embd, size_t q
 // buffer too: called by invalidate_graphs and cuda_backend_shutdown, the
 // same two points that release everything else on the device.
 namespace {
+void layer_batch_release_slot(bool free_buffers);
 void layer_batch_release(bool free_buffers) {
     for (auto& kv : g_lb_consts) {
         auto& c = kv.second;
@@ -8431,6 +8564,13 @@ void layer_batch_release(bool free_buffers) {
         }
     }
     g_lb_consts.clear();
+    const int current = g_slot;          // only the index moves: frees work from any device
+    for (g_slot = 0; g_slot < g_slot_count; ++g_slot) layer_batch_release_slot(free_buffers);
+    g_slot = current;
+    if (free_buffers) hkq_prep_clear();   // a release asks for the memory back
+}
+
+void layer_batch_release_slot(bool free_buffers) {
     for (int i = 0; i < kTcSlots; ++i) g_tc.ready[i] = false;
     g_lb.kv16_valid = 0;          // the KV cache it mirrors may have moved
     if (!free_buffers) return;
@@ -8444,7 +8584,6 @@ void layer_batch_release(bool free_buffers) {
     if (s.xsum) cudaFree(s.xsum);
     s = LayerBatchScratch{};
     tensor_core_release();
-    hkq_prep_clear();             // a release asks for the memory back
 }
 } // namespace
 
@@ -8461,6 +8600,7 @@ struct LbMirror { uint8_t* k; uint8_t* v; size_t off; size_t bytes; };
 std::vector<LbMirror> g_lb_mirror;
 
 int cuda_layer_forward_batch(const CudaLayerBatchArgs& a) {
+    slot_of(a.wq_qs);
     static const bool enabled = std::getenv("DESIREEIA_CUDA_NO_PREFILL_LAYER") == nullptr;
     if (!enabled) return DESIREEIA_ERR_NOT_SUPPORTED;
     if (!g_scratch.d_kcache || a.n_tok == 0 || a.n_total == 0) return DESIREEIA_ERR_NOT_SUPPORTED;
@@ -9051,6 +9191,7 @@ void g4_dev_free() {
 bool g4_dev_init(uint32_t n_layers, uint32_t E, uint32_t P, uint32_t n_vocab, float eps, float softcap, uint32_t cap_global,
                  uint32_t max_cols, uint32_t max_q, uint32_t max_ff, uint32_t max_kv, const G4DevMat& head, const float* out_norm,
                  const float* factors, size_t n_factors) {
+    slot_use(0);
     g4_dev_free();
     G4Dev& d = g_g4;
     d.n_layers = n_layers; d.E = E; d.P = P; d.n_vocab = n_vocab; d.eps = eps; d.softcap = softcap;
@@ -9072,6 +9213,7 @@ bool g4_dev_init(uint32_t n_layers, uint32_t E, uint32_t P, uint32_t n_vocab, fl
 
 bool g4_dev_set_layer(uint32_t l, const G4DevLayer& in, const float* attn_norm, const float* q_norm, const float* k_norm,
                       const float* post_attn, const float* ffn_norm, const float* post_ffn, const float* ple_post) {
+    slot_use(0);
     G4Dev& d = g_g4;
     if (l >= d.n_layers) return false;
     G4DevLayer L = in;
@@ -9093,6 +9235,7 @@ bool g4_dev_set_layer(uint32_t l, const G4DevLayer& in, const float* attn_norm, 
 }
 
 int g4_dev_token(const float* x_in, const float* ple_in, uint32_t pos, float* logits_out) {
+    slot_use(0);
     G4Dev& d = g_g4;
     cudaStream_t s = scratch_stream();
     const uint32_t E = d.E, P = d.P;
