@@ -544,7 +544,7 @@ void Dsv4Forward::block(const int32_t* ids, size_t n, bool all, std::vector<floa
         mix_out();
     }
     n_past_ += n;
-    tier_.tick();
+    tier_.step_done();
 
     // The head mixes the streams back into one.
     const size_t first = all ? 0 : n - 1, count = n - first;

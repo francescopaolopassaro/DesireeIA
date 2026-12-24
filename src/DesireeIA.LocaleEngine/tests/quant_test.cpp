@@ -1,0 +1,127 @@
+// DesireeIA
+// Copyright (c) 2026 Passaro Francesco Paolo
+// Licensed under the MIT License - see LICENSE.
+//
+// Every product of every weight format against the exact one: the weights are expanded to floats and multiplied in
+// double precision. Blocks are random bytes with sensible scales, so every bit pattern is exercised. The products round
+// the activation to 8 bits, which costs a few thousandths; a wrong bit, scale or block order costs far more.
+#include "core/engine.h"
+#include "quant/quant.h"
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+using namespace desireeia;
+
+namespace {
+
+constexpr double kLimit = 0.012;
+int failed = 0, passed = 0;
+
+struct Format { const char* name; int type; int cuda; int scale_at; int min_at; };
+// scale_at / min_at: byte offsets of the half-precision scale and minimum of a block
+const Format kFormats[] = {
+    {"Q4_0", DESIREEIA_QTYPE_Q4_0, 1, 0, -1}, {"Q4_1", DESIREEIA_QTYPE_Q4_1, 2, 0, 2},
+    {"Q5_0", DESIREEIA_QTYPE_Q5_0, 3, 0, -1}, {"Q5_1", DESIREEIA_QTYPE_Q5_1, 4, 0, 2},
+    {"Q4_K", DESIREEIA_QTYPE_Q4_K, 5, 0, 2},  {"Q5_K", DESIREEIA_QTYPE_Q5_K, 6, 0, 2},
+    {"Q6_K", DESIREEIA_QTYPE_Q6_K, 7, 208, -1}, {"Q8_0", DESIREEIA_QTYPE_Q8_0, 0, 0, -1},
+    {"Q2_K", DESIREEIA_QTYPE_Q2_K, -1, 80, 82}, {"Q3_K", DESIREEIA_QTYPE_Q3_K, -1, 108, -1},
+    {"IQ2_XXS", DESIREEIA_QTYPE_IQ2_XXS, DESIREEIA_CUDA_FMT_IQ2_XXS, 0, -1},
+    {"IQ2_XS", DESIREEIA_QTYPE_IQ2_XS, DESIREEIA_CUDA_FMT_IQ2_XS, 0, -1},
+    {"IQ2_S", DESIREEIA_QTYPE_IQ2_S, DESIREEIA_CUDA_FMT_IQ2_S, 0, -1},
+    {"IQ3_XXS", DESIREEIA_QTYPE_IQ3_XXS, DESIREEIA_CUDA_FMT_IQ3_XXS, 0, -1},
+    {"IQ3_S", DESIREEIA_QTYPE_IQ3_S, DESIREEIA_CUDA_FMT_IQ3_S, 0, -1},
+    {"IQ4_XS", DESIREEIA_QTYPE_IQ4_XS, DESIREEIA_CUDA_FMT_IQ4_XS, 0, -1},
+    {"IQ4_NL", DESIREEIA_QTYPE_IQ4_NL, DESIREEIA_CUDA_FMT_IQ4_NL, 0, -1},
+};
+
+void check(const char* format, const char* path, size_t rows, size_t cols, size_t n, int rc,
+           const std::vector<double>& want, const std::vector<float>& got) {
+    if (rc == DESIREEIA_ERR_NOT_SUPPORTED) return;
+    double err = 0.0, ref = 0.0;
+    for (size_t i = 0; i < want.size(); ++i) {
+        err += (got[i] - want[i]) * (got[i] - want[i]);
+        ref += want[i] * want[i];
+    }
+    const double rel = std::sqrt(err / ref);
+    const bool ok = rc == DESIREEIA_OK && rel < kLimit;       // false for NaN too
+    ok ? ++passed : ++failed;
+    std::printf("%-7s %-16s %5zux%-5zu n=%-4zu error %.5f %s\n", format, path, rows, cols, n, rel, ok ? "ok" : "FAILED");
+}
+
+int cpu_product(int type, const uint8_t* w, size_t rows, size_t cols, const float* x, size_t n, float* y) {
+    switch (type) {
+        case DESIREEIA_QTYPE_Q4_0: return matmul_q4_0_batch(w, rows, cols, x, n, y);
+        case DESIREEIA_QTYPE_Q4_1: return matmul_q4_1_batch(w, rows, cols, x, n, y);
+        case DESIREEIA_QTYPE_Q5_0: return matmul_q5_0_batch(w, rows, cols, x, n, y);
+        case DESIREEIA_QTYPE_Q5_1: return matmul_q5_1_batch(w, rows, cols, x, n, y);
+        case DESIREEIA_QTYPE_Q2_K: return matmul_q2_k_batch(w, rows, cols, x, n, y);
+        case DESIREEIA_QTYPE_Q3_K: return matmul_q3_k_batch(w, rows, cols, x, n, y);
+        case DESIREEIA_QTYPE_Q4_K: return matmul_q4_k_batch(w, rows, cols, x, n, y);
+        case DESIREEIA_QTYPE_Q5_K: return matmul_q5_k_batch(w, rows, cols, x, n, y);
+        case DESIREEIA_QTYPE_Q6_K: return matmul_q6_k_batch(w, rows, cols, x, n, y);
+        case DESIREEIA_QTYPE_Q8_0: return matmul_q8_0_batch(w, rows, cols, x, n, y);
+    }
+    return matmul_iq_batch(type, w, rows, cols, x, n, y);
+}
+
+void run(const Format& f, size_t rows, size_t cols, size_t n, std::mt19937& rng) {
+    const size_t block = (size_t) desireeia_blck_size(f.type), bytes = desireeia_type_size(f.type);
+    if (cols % block != 0) return;
+    std::vector<uint8_t> w(rows * (cols / block) * bytes);
+    for (auto& b : w) b = (uint8_t) rng();
+    // halves between 2^-9 and 2^-8, minimums of either sign where the format subtracts nothing by itself
+    auto half = [&](bool negative) { return (uint16_t) ((negative ? 0x8000u : 0u) | (6u << 10) | (rng() & 0x3ffu)); };
+    const bool k_quant = block == 256;
+    for (size_t b = 0; b < w.size(); b += bytes) {
+        const uint16_t d = half(!k_quant && (rng() & 1));
+        std::memcpy(&w[b + f.scale_at], &d, 2);
+        if (f.min_at >= 0) {
+            const uint16_t m = half(!k_quant && (rng() & 1));
+            std::memcpy(&w[b + f.min_at], &m, 2);
+        }
+    }
+    std::vector<float> dense(rows * cols), x(n * cols);
+    if (desireeia_dequantize_row(f.type, w.data(), dense.data(), (int64_t) dense.size()) != DESIREEIA_OK) { ++failed; return; }
+    std::normal_distribution<float> normal;
+    for (auto& v : x) v = normal(rng);
+    std::vector<double> want(n * rows);
+    for (size_t t = 0; t < n; ++t)
+        for (size_t r = 0; r < rows; ++r) {
+            double s = 0.0;
+            for (size_t c = 0; c < cols; ++c) s += (double) dense[r * cols + c] * x[t * cols + c];
+            want[t * rows + r] = s;
+        }
+    std::vector<float> got(n * rows);
+    check(f.name, "cpu", rows, cols, n, cpu_product(f.type, w.data(), rows, cols, x.data(), n, got.data()), want, got);
+#ifdef DESIREEIA_CUDA_ENABLED
+    if (f.cuda < 0) return;
+    void *dw = nullptr, *ds = nullptr, *unused = nullptr;
+    const bool up = f.cuda == 0 ? matmul_q8_0_cuda_upload_weights(w.data(), rows, cols, &dw, &ds)
+                                : cuda_upload_weights(f.cuda, w.data(), rows, cols, &dw, &unused);
+    if (!up) { std::printf("%s: no device, skipped\n", f.name); return; }
+    if (n == 1) {
+        const int rc = f.cuda == 0 ? matmul_q8_0_cuda_resident(dw, ds, rows, cols, x.data(), got.data())
+                                   : matmul_kquant_cuda_resident(f.cuda, dw, rows, cols, x.data(), got.data());
+        check(f.name, "device one", rows, cols, n, rc, want, got);
+    } else {
+        check(f.name, "device batch", rows, cols, n, matmul_kquant_cuda_batch(f.cuda, dw, rows, cols, x.data(), n, got.data()), want, got);
+        check(f.name, "device cores", rows, cols, n, matmul_gemm_cuda_batch(f.cuda, dw, ds, rows, cols, x.data(), n, got.data()), want, got);
+    }
+    cuda_free_device(dw);
+    if (ds) cuda_free_device(ds);
+#endif
+}
+
+} // namespace
+
+int main() {
+    std::mt19937 rng(7);
+    const size_t shapes[][3] = {{1024, 1024, 1}, {130, 512, 1}, {1024, 1024, 32}, {896, 896, 40}, {512, 2048, 200}, {4864, 896, 16}};
+    for (const Format& f : kFormats)
+        for (const auto& s : shapes) run(f, s[0], s[1], s[2], rng);
+    std::printf("passed=%d failed=%d\n", passed, failed);
+    return failed ? 1 : 0;
+}

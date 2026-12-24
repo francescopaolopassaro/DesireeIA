@@ -182,6 +182,15 @@ if(DESIREEIA_BUILD_TESTS)
     endif()
     add_test(NAME desireeia_selftest COMMAND desireeia_selftest)
 
+    # Every weight format on every multiply path, against the exact product.
+    add_executable(desireeia_quant_test tests/quant_test.cpp)
+    target_include_directories(desireeia_quant_test PRIVATE src)
+    target_link_libraries(desireeia_quant_test PRIVATE DesireeIALocaleEngine)
+    if(DESIREEIA_ENABLE_CUDA)
+        target_compile_definitions(desireeia_quant_test PRIVATE DESIREEIA_CUDA_ENABLED)
+    endif()
+    add_test(NAME desireeia_quant_test COMMAND desireeia_quant_test)
+
     # Agentic layer without a model: tool-call constraint, Jinja chat
     # templates (vs jinja2 fixtures), context memory.
     add_executable(desireeia_agentic_test tests/agentic_test.cpp)

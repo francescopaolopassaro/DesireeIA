@@ -6,6 +6,7 @@
 #include "core/thread_pool.h"
 #include "../core/gpu_split.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -33,7 +34,10 @@ bool HybridForward::open(ModelReader& rd, const ModelMeta& meta, int32_t backend
     gpu_split::use_main();
     const std::string kp = meta.arch + ".";
     n_vocab_ = meta.n_vocab;
-    const uint32_t n_layers = meta.n_layers;
+    // The block count includes the trailing blocks that only predict further tokens: they are not part of the stack.
+    uint32_t n_layers = meta.n_layers, extra = 0;
+    rd.meta_u32(kp + "nextn_predict_layers", extra);
+    n_layers = extra < n_layers ? n_layers - extra : 0;
     uint32_t interval = 4;
     rd.meta_u32(kp + "embedding_length", n_embd_);
     rd.meta_u32(kp + "feed_forward_length", n_ff_);
@@ -70,6 +74,7 @@ bool HybridForward::open(ModelReader& rd, const ModelMeta& meta, int32_t backend
     }
 
     mv_set_backend(backend);
+    on_cuda_ = backend == DESIREEIA_BACKEND_CUDA;
     auto matrix = [&](const std::string& name, uint32_t rows, uint32_t cols, MatVec& out) {
         if (mv_load(rd, name, rows, cols, out, true)) return true;
         fail_ = "cannot load " + name;
@@ -85,8 +90,9 @@ bool HybridForward::open(ModelReader& rd, const ModelMeta& meta, int32_t backend
     const bool qwen4 = meta.arch == "qwen4exp";
     if (qwen4 && !open_qwen4(rd, meta)) return false;
 
-    if (!matrix("token_embd.weight", n_vocab_, n_embd_, embd_)) return false;
     mv_load(rd, "output.weight", n_vocab_, n_embd_, head_, true); // absent: tied to the embeddings
+    if ((head_.empty() || !embd_rows_.open(rd, "token_embd.weight", n_vocab_, n_embd_)) &&
+        !matrix("token_embd.weight", n_vocab_, n_embd_, embd_)) return false;
     if (!qwen4 && !vec("output_norm.weight", n_embd_, out_norm_)) return false;
     // Two matrices on the same input, or the one the converter joined them into.
     auto pair = [&](const std::string& joined, uint32_t rows, const std::string& a, uint32_t a_rows, MatVec& am,
@@ -174,6 +180,7 @@ bool HybridForward::open(ModelReader& rd, const ModelMeta& meta, int32_t backend
         std::iota(all.begin(), all.end(), 0u);
         if (!tier_.open(rd, all, n_embd_, n_ff_expert_, n_expert_, ExpertTier::vram_budget(), fail_)) return false;
     }
+    open_device();
     reset_cache();
     return true;
 }
@@ -200,7 +207,139 @@ void HybridForward::experts(uint32_t layer, const float* x, size_t n, float* y) 
     tier_.run(layer, x, n, n_used_, chosen.data(), weights.data(), y);
 }
 
+void HybridForward::embed(uint32_t token, float* out) const {
+    if (embd_.empty()) embd_rows_.row(token, out);
+    else mv_row(embd_, n_embd_, token, out);
+}
+
+HybridForward::~HybridForward() { close_device(); }
+
+void HybridForward::close_device() {
+#ifdef DESIREEIA_CUDA_ENABLED
+    if (dev_) hy_dev_close(dev_);
+#endif
+    dev_ = nullptr;
+}
+
+// Moves the whole model to the device when every matrix is already there. Otherwise the host path below runs, with the
+// device only multiplying. DESIREEIA_HYBRID_HOST=1 forces that.
+void HybridForward::open_device() {
+    close_device();
+#ifdef DESIREEIA_CUDA_ENABLED
+    if (!on_cuda_ || !streams_ != !n_expert_ || gpu_split::slots() > 1 || std::getenv("DESIREEIA_HYBRID_HOST")) return;
+    bool all = true;
+    auto mat = [&](const MatVec& m, uint32_t rows, uint32_t cols) {
+        HyMat d;
+        d.rows = rows;
+        d.cols = cols;
+        if (streams_ && m.format == MatVecFormat::Float && m.f.size() == (size_t) rows * cols) {
+            d.format = -1;
+            d.w = m.f.data();
+        } else if (!mv_device_matrix(m, d.format, &d.w, &d.scale)) {
+            all = false;
+        }
+        return d;
+    };
+    const uint32_t flat = streams_ * n_embd_;
+    auto mixer = [&](const Mix& m, bool share) {
+        HyMix d;
+        d.joined = m.joined;
+        d.norm = m.norm.data();
+        d.down = mat(m.down, mix_rank_ + (m.joined ? streams_ : 0), flat);
+        d.up = mat(m.up, flat, mix_rank_);
+        if (share && !m.joined) d.inject = mat(m.inject, streams_, flat);
+        return d;
+    };
+    const uint32_t kv = n_head_kv_ * head_dim_;
+    std::vector<HyLayer> layers;
+    for (const Layer& l : layers_) {
+        if (l.joined_qkv != l.joined_beta || (l.joined_qkv && !streams_)) return;
+        HyLayer d;
+        d.joined = l.joined_qkv;
+        d.recurrent = l.recurrent;
+        d.gate = mat(l.ffn_gate, n_ff_, n_embd_);
+        d.up = mat(l.ffn_up, n_ff_, n_embd_);
+        d.down = mat(l.ffn_down, n_embd_, n_ff_);
+        if (streams_) {
+            d.attn_mix = mixer(l.attn_mix, true);
+            d.ffn_mix = mixer(l.ffn_mix, true);
+            d.router = mat(l.router, n_expert_, n_embd_);
+            d.shared_gate = mat(l.shared_gate, 1, n_embd_);
+        } else {
+            d.attn_norm = l.attn_norm.data();
+            d.ffn_norm = l.ffn_norm.data();
+        }
+        if (l.ngram) {
+            const Ngram& g = *l.ngram;
+            const uint32_t cols = (ngram_ - 1) * heads_per_ngram_ * ngram_dim_;
+            d.ngram_key = mat(g.key, flat, cols);
+            d.ngram_value = mat(g.value, n_embd_, cols);
+            d.ngram_norm_key = g.norm_key.data();
+            d.ngram_norm_query = g.norm_query.data();
+            d.ngram_norm_conv = g.norm_conv.data();
+            d.ngram_conv = g.conv.data();
+        }
+        if (l.recurrent && l.joined_qkv) {
+            d.qkv = mat(l.qkv_gate, state_size_ * k_heads_ * 2 + 2 * inner_, n_embd_);
+            d.beta = mat(l.beta_alpha, 2 * v_heads_, n_embd_);
+        } else if (l.recurrent) {
+            d.qkv = mat(l.qkv, state_size_ * k_heads_ * 2 + inner_, n_embd_);
+            d.z = mat(l.z, inner_, n_embd_);
+            d.beta = mat(l.beta, v_heads_, n_embd_);
+            d.alpha = mat(l.alpha, v_heads_, n_embd_);
+        }
+        if (l.recurrent) {
+            d.out = mat(l.out, n_embd_, inner_);
+            d.conv = l.conv.data();
+            d.dt = l.dt.data();
+            d.a = l.a.data();
+            d.ssm_norm = l.ssm_norm.data();
+        } else {
+            d.q = mat(l.q, n_head_ * head_dim_ * 2, n_embd_);
+            d.k = mat(l.k, kv, n_embd_);
+            d.v = mat(l.v, kv, n_embd_);
+            d.out = mat(l.out, n_embd_, n_head_ * head_dim_);
+            d.q_norm = l.q_norm.data();
+            d.k_norm = l.k_norm.data();
+            if (!l.index_k_norm.empty()) {
+                d.index_q = mat(l.index_q, idx_heads_ * idx_dim_, n_embd_);
+                d.index_k = mat(l.index_k, idx_dim_, n_embd_);
+                d.index_q_norm = l.index_q_norm.data();
+                d.index_k_norm = l.index_k_norm.data();
+            }
+        }
+        if (!all) return;
+        layers.push_back(d);
+    }
+    const HyMat head = mat(head_.empty() ? embd_ : head_, n_vocab_, n_embd_);
+    if (!all) return;
+    HyConfig c;
+    c.n_vocab = n_vocab_; c.n_embd = n_embd_; c.n_ff = n_ff_; c.n_head = n_head_; c.n_head_kv = n_head_kv_;
+    c.head_dim = head_dim_; c.n_rot = n_rot_; c.conv_kernel = conv_kernel_; c.state_size = state_size_;
+    c.k_heads = k_heads_; c.v_heads = v_heads_; c.inner = inner_; c.eps = eps_; c.rope_base = rope_base_;
+    if (!streams_) {
+        dev_ = hy_dev_open(c, layers, head, out_norm_.data());
+        return;
+    }
+    c.streams = streams_; c.mix_rank = mix_rank_; c.n_expert = n_expert_; c.n_used = n_used_; c.n_ff_expert = n_ff_expert_;
+    c.idx_heads = idx_heads_; c.idx_dim = idx_dim_; c.pool = pool_ ? pool_ : 1; c.top_k = top_k_; c.weight_scale = weight_scale_;
+    c.ngram = ngram_; c.ngram_taps = ngram_kernel_; c.ngram_cols = ngram_ ? (ngram_ - 1) * heads_per_ngram_ * ngram_dim_ : 0;
+    const HyMix top = mixer(head_mix_, false);
+    if (all) dev_ = hy_dev_open(c, layers, head, nullptr, &top, &tier_);
+    if (!dev_) tier_.set_slots(tier_.default_slots());   // the host path uses the slots its own way
+#endif
+}
+
 void HybridForward::reset_cache() {
+#ifdef DESIREEIA_CUDA_ENABLED
+    if (dev_) {
+        hy_dev_reset(dev_);
+        tokens_.clear();
+        n_past_ = 0;
+        checkpoints_.clear();
+        return;
+    }
+#endif
     const size_t channels = (size_t) state_size_ * k_heads_ * 2 + inner_;
     for (Layer& l : layers_) {
         if (l.recurrent) {
@@ -220,6 +359,9 @@ void HybridForward::reset_cache() {
 }
 
 uint64_t HybridForward::kv_bytes() const {
+#ifdef DESIREEIA_CUDA_ENABLED
+    if (dev_) return hy_dev_bytes(dev_);
+#endif
     uint64_t floats = 0;
     for (const Layer& l : layers_)
         floats += l.conv_state.size() + l.state.size() + l.key_cache.size() + l.value_cache.size() +
@@ -487,7 +629,7 @@ void HybridForward::block(const int32_t* ids, size_t n, bool all, std::vector<fl
     }
     const size_t e = n_embd_;
     std::vector<float> x(n * e), normed(n * e), y(n * e);
-    for (size_t t = 0; t < n; ++t) mv_row(embd_, n_embd_, (uint32_t) ids[t], x.data() + t * e);
+    for (size_t t = 0; t < n; ++t) embed((uint32_t) ids[t], x.data() + t * e);
 
     for (Layer& l : layers_) {
         for (size_t t = 0; t < n; ++t) rms_norm(x.data() + t * e, l.attn_norm.data(), normed.data() + t * e, e, eps_);
@@ -500,7 +642,7 @@ void HybridForward::block(const int32_t* ids, size_t n, bool all, std::vector<fl
         for (size_t i = 0; i < n * e; ++i) x[i] += y[i];
     }
     n_past_ += n;
-    if (n_expert_) tier_.tick();
+    if (n_expert_) tier_.step_done();
 
     const size_t from = all ? 0 : n - 1, rows = n - from;
     for (size_t t = from; t < n; ++t) rms_norm(x.data() + t * e, out_norm_.data(), normed.data() + t * e, e, eps_);
@@ -596,7 +738,7 @@ bool HybridForward::open_qwen4(ModelReader& rd, const ModelMeta& meta) {
         fail_ = "hybrid model: an FP8 n-gram table is not supported";
         return false;
     }
-    if (!mv_load(rd, "per_layer_token_embd.weight", ngram_rows_, ngram_dim_, ngram_table_, true)) {
+    if (!ngram_table_.open(rd, "per_layer_token_embd.weight", ngram_rows_, ngram_dim_)) {
         fail_ = "cannot load the n-gram table";
         return false;
     }
@@ -682,43 +824,54 @@ void HybridForward::ngram_add(Layer& l, const float* embedded, size_t n, float* 
     g.history.swap(kept);
 }
 
+// Table rows of each token: a hash of it with its predecessors, for every n-gram length; an end-of-sequence among them
+// cuts the context. The n tokens are the last of tokens_.
+std::vector<float> HybridForward::ngram_rows(size_t n) {
+    std::vector<float> embedded;
+    if (!ngram_) return embedded;
+    const size_t heads = (size_t) (ngram_ - 1) * heads_per_ngram_, cols = heads * ngram_dim_;
+    embedded.resize(n * cols);
+    std::vector<uint64_t> context(ngram_);
+    std::vector<uint32_t> picked(n * heads);
+    for (size_t t = 0; t < n; ++t) {
+        const size_t pos = n_past_ + t;
+        context[0] = (uint64_t) tokens_[pos];
+        bool cut = false;
+        for (size_t back = 1; back < ngram_; ++back) {
+            const int64_t tok = !cut && pos >= back ? tokens_[pos - back] : -1;
+            cut = cut || tok < 0 || tok == (int64_t) ngram_eos_;
+            context[back] = cut ? (uint64_t) ngram_eos_ : (uint64_t) tok;
+        }
+        for (size_t len = 2; len <= ngram_; ++len) {
+            uint64_t mixed = context[0] * multipliers_[0];
+            for (size_t j = 1; j < len; ++j) mixed ^= context[j] * multipliers_[j];
+            for (size_t g = 0; g < heads_per_ngram_; ++g) {
+                const size_t head = (len - 2) * heads_per_ngram_ + g;
+                picked[t * heads + head] = (uint32_t) (mixed % head_sizes_[head] + head_offsets_[head]);
+            }
+        }
+    }
+    ngram_table_.prefetch(picked);
+    // Most of the time goes into waiting for the disk, one page per row: many threads wait together.
+    const size_t parts = std::min<size_t>(picked.size(), 512);
+    parallel_units(parts, [&](size_t from, size_t to) {
+        for (size_t i = from * picked.size() / parts; i < to * picked.size() / parts; ++i)
+            ngram_table_.row(picked[i], embedded.data() + i * ngram_dim_);
+    });
+    return embedded;
+}
+
 void HybridForward::stream_block(const int32_t* ids, size_t n, bool all, std::vector<float>& logits) {
     const size_t h = streams_, e = n_embd_, flat = h * e;
     std::vector<float> streams(n * flat), x(n * e), y(n * e), share(n * h);
     for (size_t t = 0; t < n; ++t) {
         float* row = streams.data() + t * flat;
-        mv_row(embd_, n_embd_, (uint32_t) ids[t], row);
+        embed((uint32_t) ids[t], row);
         for (size_t s = 1; s < h; ++s) std::copy_n(row, e, row + s * e);
     }
     tokens_.insert(tokens_.end(), ids, ids + n);
 
-    // Table rows of each token: a hash of it with its predecessors, for every
-    // n-gram length; an end-of-sequence among them cuts the context.
-    std::vector<float> embedded;
-    if (ngram_) {
-        const size_t heads = (size_t) (ngram_ - 1) * heads_per_ngram_, cols = heads * ngram_dim_;
-        embedded.resize(n * cols);
-        std::vector<uint64_t> context(ngram_);
-        for (size_t t = 0; t < n; ++t) {
-            const size_t pos = n_past_ + t;
-            context[0] = (uint64_t) tokens_[pos];
-            bool cut = false;
-            for (size_t back = 1; back < ngram_; ++back) {
-                const int64_t tok = !cut && pos >= back ? tokens_[pos - back] : -1;
-                cut = cut || tok < 0 || tok == (int64_t) ngram_eos_;
-                context[back] = cut ? (uint64_t) ngram_eos_ : (uint64_t) tok;
-            }
-            for (size_t len = 2; len <= ngram_; ++len) {
-                uint64_t mixed = context[0] * multipliers_[0];
-                for (size_t j = 1; j < len; ++j) mixed ^= context[j] * multipliers_[j];
-                for (size_t g = 0; g < heads_per_ngram_; ++g) {
-                    const size_t head = (len - 2) * heads_per_ngram_ + g;
-                    const uint32_t row = (uint32_t) (mixed % head_sizes_[head] + head_offsets_[head]);
-                    mv_row(ngram_table_, ngram_dim_, row, embedded.data() + t * cols + head * ngram_dim_);
-                }
-            }
-        }
-    }
+    const std::vector<float> embedded = ngram_rows(n);
 
     auto give_back = [&] {
         for (size_t t = 0; t < n; ++t)
@@ -736,7 +889,7 @@ void HybridForward::stream_block(const int32_t* ids, size_t n, bool all, std::ve
         give_back();
     }
     n_past_ += n;
-    if (n_expert_) tier_.tick();
+    if (n_expert_) tier_.step_done();
 
     // The last mixer takes the place of the output norm.
     const size_t from = all ? 0 : n - 1, rows = n - from;
@@ -745,18 +898,36 @@ void HybridForward::stream_block(const int32_t* ids, size_t n, bool all, std::ve
     head_logits(top.data(), rows, logits);
 }
 
+// A device copy no checkpoint uses, dropping the oldest checkpoint when they are all taken.
+size_t HybridForward::free_slot() {
+    if (checkpoints_.size() >= kCheckpoints) checkpoints_.erase(checkpoints_.begin());
+    size_t slot = 0;
+    auto taken = [&] {
+        for (const Checkpoint& o : checkpoints_) if (o.slot == slot) return true;
+        return false;
+    };
+    while (taken()) ++slot;
+    return slot;
+}
+
 void HybridForward::save_checkpoint() {
-    constexpr size_t kKeep = 4;
     while (!checkpoints_.empty() && checkpoints_.back().pos >= n_past_) checkpoints_.pop_back();
     Checkpoint c;
     c.pos = n_past_;
+#ifdef DESIREEIA_CUDA_ENABLED
+    if (dev_) {
+        c.slot = free_slot();
+        if (hy_dev_save(dev_, c.slot)) checkpoints_.push_back(std::move(c));
+        return;
+    }
+#endif
     for (const Layer& l : layers_) {
         c.conv_state.push_back(l.conv_state);
         c.state.push_back(l.state);
         c.ngram.push_back(l.ngram ? l.ngram->history : std::vector<float>());
     }
     checkpoints_.push_back(std::move(c));
-    if (checkpoints_.size() > kKeep) checkpoints_.erase(checkpoints_.begin());
+    if (checkpoints_.size() > kCheckpoints) checkpoints_.erase(checkpoints_.begin());
 }
 
 size_t HybridForward::usable_prefix(size_t n) const {
@@ -770,6 +941,15 @@ void HybridForward::truncate_cache(size_t n) {
     if (n >= n_past_) return;
     for (const Checkpoint& c : checkpoints_) {
         if (c.pos != n) continue;
+#ifdef DESIREEIA_CUDA_ENABLED
+        if (dev_) { // the attention cache just gets overwritten from n on
+            if (!hy_dev_load(dev_, c.slot)) break;
+            if (streams_) tokens_.resize(n);
+            n_past_ = n;
+            while (checkpoints_.back().pos > n) checkpoints_.pop_back();
+            return;
+        }
+#endif
         const size_t kv = (size_t) n_head_kv_ * head_dim_;
         for (size_t i = 0; i < layers_.size(); ++i) {
             Layer& l = layers_[i];
@@ -794,10 +974,41 @@ void HybridForward::truncate_cache(size_t n) {
     reset_cache(); // no copy at that position: the caller asked usable_prefix first
 }
 
+int HybridForward::step_candidates(ModelReader& rd, const int32_t* tokens, size_t n_tokens, uint32_t kk,
+                                   std::vector<int32_t>& ids, std::vector<float>& vals, std::vector<float>& logits) {
+    (void) rd;
+#ifdef DESIREEIA_CUDA_ENABLED
+    if (!dev_ || n_tokens != 1 || tokens[0] < 0 || (uint32_t) tokens[0] >= n_vocab_) return 0;
+    std::vector<float> x(n_embd_);
+    embed((uint32_t) tokens[0], x.data());
+    std::vector<float> embedded;
+    if (streams_) {
+        if (!hy_dev_short_head(dev_, kk)) return 0;
+        tokens_.push_back(tokens[0]);
+        embedded = ngram_rows(1);
+        hy_dev_embedded(dev_, embedded.data());
+    }
+    const int got = hy_dev_candidates(dev_, x.data(), n_past_, kk, ids, vals, logits);
+    if (got > 0) ++n_past_;
+    if (got < 0) {
+        fail_ = "the device ran out of memory or stopped: the next request runs on the host";
+        close_device();
+        reset_cache();
+    }
+    return got;
+#else
+    (void) tokens; (void) n_tokens; (void) kk; (void) ids; (void) vals; (void) logits;
+    return 0;
+#endif
+}
+
 bool HybridForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                          std::vector<float>& last_logits, std::vector<float>* all_logits) {
     (void) rd; // every weight is resident after open()
-    constexpr size_t kBlock = 64, kTail = 32;
+    // The device pays a fixed price per matrix and block, so it gets long blocks.
+    static const size_t env_block = std::getenv("DESIREEIA_HYBRID_BLOCK") ? (size_t) std::atoi(std::getenv("DESIREEIA_HYBRID_BLOCK")) : 0;
+    const size_t kBlock = env_block ? env_block : (dev_ && streams_ ? kHyStreamBlock : on_cuda_ ? 512 : 64);
+    constexpr size_t kTail = 32;
     cancelled_ = false;
     if (n_tokens == 0 || tokens == nullptr || layers_.empty()) return false;
     for (size_t p = 0; p < n_tokens; ++p) if (tokens[p] < 0 || (uint32_t) tokens[p] >= n_vocab_) return false;
@@ -812,12 +1023,40 @@ bool HybridForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens
         // Stop a little before the end of a long prompt: the next turn usually
         // shares everything but its last few template tokens.
         const bool tail_cut = n_tokens > kTail * 2 && done < n_tokens - kTail && done + n >= n_tokens - kTail;
-        if (tail_cut) n = n_tokens - kTail - done;
+        const size_t cut = tail_cut ? n_tokens - kTail - done : 0;
+        if (tail_cut && !dev_) n = cut; // the device copies the state on its way
+#ifdef DESIREEIA_CUDA_ENABLED
+        if (dev_) {
+            std::vector<float> x(n * n_embd_);
+            for (size_t t = 0; t < n; ++t) embed((uint32_t) tokens[done + t], x.data() + t * n_embd_);
+            std::vector<float> embedded;
+            if (streams_) {
+                tokens_.insert(tokens_.end(), tokens + done, tokens + done + n);
+                embedded = ngram_rows(n);
+                hy_dev_embedded(dev_, embedded.data());
+            }
+            logits.resize((all_logits ? n : 1) * (size_t) n_vocab_);
+            const size_t slot = cut ? free_slot() : 0;
+            if (hy_dev_block(dev_, x.data(), n, n_past_, all_logits != nullptr, logits.data(), cut, slot) != DESIREEIA_OK) {
+                fail_ = "the device ran out of memory or stopped: the next request runs on the host";
+                close_device();
+                reset_cache();
+                return false;
+            }
+            if (cut > 0 && cut < n) {
+                Checkpoint c;
+                c.pos = n_past_ + cut;
+                c.slot = slot;
+                checkpoints_.push_back(std::move(c));
+            }
+            n_past_ += n;
+        } else
+#endif
         block(tokens + done, n, all_logits != nullptr, logits);
         done += n;
         if (all_logits) all_logits->insert(all_logits->end(), logits.begin(), logits.end());
         if (n_tokens > 1 && hooks_ && hooks_->progress) hooks_->progress(done, n_tokens, hooks_->user);
-        if (tail_cut) save_checkpoint();
+        if (tail_cut && !(dev_ && cut < n)) save_checkpoint();
     }
     last_logits.assign(logits.end() - (ptrdiff_t) n_vocab_, logits.end());
     if (n_tokens > 1) save_checkpoint();

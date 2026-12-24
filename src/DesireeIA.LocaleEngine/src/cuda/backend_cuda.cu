@@ -32,9 +32,13 @@
 #include <cuda_fp16.h>
 #include <mma.h>
 #include <cstring>
+#include <deque>
+#include <future>
+#include <numeric>
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
+#include <memory>
 
 namespace desireeia {
 
@@ -1085,6 +1089,104 @@ static __device__ __forceinline__ void q4k_row_group(
     }
 }
 
+// The same body for Q5_K, whose weights carry a fifth bit.
+static __device__ __forceinline__ void q5k_row_group(
+        const uint8_t* __restrict__ w,
+        const int8_t* __restrict__ x_qs,
+        const float* __restrict__ x_scale,
+        const int32_t* __restrict__ x_sum,
+        size_t n_super, size_t rows,
+        float* __restrict__ y,
+        const float* __restrict__ bias,
+        size_t row0) {
+    constexpr int R = 4;
+    if (row0 >= rows) return;
+    const int nrow = (int) min((size_t) R, rows - row0);
+
+    const size_t row_bytes = n_super * 176;
+    const uint8_t* wr[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        wr[r] = w + (row0 + (size_t) (r < nrow ? r : 0)) * row_bytes;
+    }
+
+    const size_t n_sub = n_super * 8;
+    float acc[R];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+
+    for (size_t sub = threadIdx.x; sub < n_sub; sub += DESIREEIA_CUDA_WARP) {
+        const size_t sblk = sub >> 3;
+        const int j = (int) (sub & 7);
+        const int shift = (j & 1) ? 4 : 0;
+        const int qoff = (j / 2) * 8;
+        const int* a = reinterpret_cast<const int*>(x_qs + sub * 32);
+        const float xs = x_scale[sub];
+        const float xsum = (float) x_sum[sub];
+
+        int av[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) av[k] = a[k];
+
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r >= nrow) continue;
+            // 176-byte blocks, 16-byte aligned: header, the fifth bits (bit j of
+            // each of 32 bytes for sub-block j), then the nibbles.
+            const uint8_t* b = wr[r] + sblk * 176;
+            const int4 hdr = *reinterpret_cast<const int4*>(b);
+            const int4* q4 = reinterpret_cast<const int4*>(b + 48) + (qoff >> 2);
+            const int4* h4 = reinterpret_cast<const int4*>(b + 16);
+            const int4 ha = h4[0], hb = h4[1];
+            const int hs[8] = { ha.x, ha.y, ha.z, ha.w, hb.x, hb.y, hb.z, hb.w };
+            const int4 qa = q4[0], qb = q4[1];
+            const int qs[8] = { qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w };
+            // q16[i] of get_scales_pair_k4: the i-th 16-bit word of bytes 4..15
+            auto q16 = [&](int i) -> uint32_t {
+                const uint32_t w = (uint32_t) (i < 2 ? hdr.y : (i < 4 ? hdr.z : hdr.w));
+                return (i & 1) ? (w >> 16) : (w & 0xffffu);
+            };
+            const int pair = j / 2;
+            uint32_t a0, a1;
+            if (pair < 2) {
+                a0 = q16(pair + 0) & 0x3f3fu;
+                a1 = q16(pair + 2) & 0x3f3fu;
+            } else {
+                a0 = ((q16(pair + 2) >> 0) & 0x0f0fu) | ((q16(pair - 2) & 0xc0c0u) >> 2);
+                a1 = ((q16(pair + 2) >> 4) & 0x0f0fu) | ((q16(pair - 0) & 0xc0c0u) >> 2);
+            }
+            const uint32_t scj = (j & 1) ? ((a0 >> 8) & 0xffu) : (a0 & 0xffu);
+            const uint32_t mnj = (j & 1) ? ((a1 >> 8) & 0xffu) : (a1 & 0xffu);
+            int dot = 0;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                dot = desireeia_dp4a(((qs[k] >> shift) & 0x0F0F0F0F) | (int) ((((uint32_t) hs[k] >> j) & 0x01010101u) << 4), av[k], dot);
+            }
+            const float d    = __half2float(__ushort_as_half((unsigned short) ((uint32_t) hdr.x & 0xffffu)));
+            const float dmin = __half2float(__ushort_as_half((unsigned short) ((uint32_t) hdr.x >> 16)));
+            acc[r] += xs * (d * (float) scj * (float) dot -
+                            dmin * (float) mnj * xsum);
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        #pragma unroll
+        for (int off = DESIREEIA_CUDA_WARP / 2; off > 0; off >>= 1) {
+            acc[r] += __shfl_xor_sync(0xffffffff, acc[r], off, DESIREEIA_CUDA_WARP);
+        }
+    }
+    if (threadIdx.x == 0) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r < nrow) {
+                const size_t rr = row0 + (size_t) r;
+                y[rr] = bias ? acc[r] + bias[rr] : acc[r];
+            }
+        }
+    }
+}
+
 template <int nwarps>
 __global__ void matmul_q4_k_kernel(const uint8_t* __restrict__ w,
                                     const int8_t* __restrict__ x_qs,
@@ -1470,6 +1572,54 @@ __global__ void matmul_q6_k_group_kernel(KQuantGroupDesc g,
 // kernel and shared by all rows.
 
 // Q4_0: w[j] = (qs[j] & 0xF) - 8, w[j+16] = (qs[j] >> 4) - 8, times d.
+// The formats in blocks of 32 (scale, optional minimum, optional 32 fifth bits, 32 nibbles), four rows per warp as in
+// q4k_row_group. Blocks are only 2-byte aligned: they are read in 16-bit halves.
+template <bool FIVE, bool MIN>
+static __device__ __forceinline__ void q32_row_group(
+        const uint8_t* __restrict__ w, const int8_t* __restrict__ x_qs, const float* __restrict__ x_scale,
+        const int32_t* __restrict__ x_sum, size_t nb, size_t rows, float* __restrict__ y,
+        const float* __restrict__ bias, size_t row0) {
+    constexpr int R = 4, head = MIN ? 4 : 2, block = head + (FIVE ? 4 : 0) + 16;
+    if (row0 >= rows) return;
+    const int nrow = (int) min((size_t) R, rows - row0);
+    float acc[R] = {};
+    for (size_t b = threadIdx.x; b < nb; b += DESIREEIA_CUDA_WARP) {
+        const int4* a4 = reinterpret_cast<const int4*>(x_qs + b * 32);
+        const int4 a0 = a4[0], a1 = a4[1];
+        const int lo[4] = {a0.x, a0.y, a0.z, a0.w}, hi[4] = {a1.x, a1.y, a1.z, a1.w};
+        const float xs = x_scale[b], xsum = (float) x_sum[b];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r >= nrow) continue;
+            const uint16_t* h = reinterpret_cast<const uint16_t*>(w + ((row0 + r) * nb + b) * block);
+            const float d = __half2float(__ushort_as_half(h[0]));
+            uint32_t fifth = 0;
+            if (FIVE) fifth = (uint32_t) h[head / 2] | ((uint32_t) h[head / 2 + 1] << 16);
+            const uint16_t* q = h + head / 2 + (FIVE ? 2 : 0);
+            int dot = 0;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t v = (uint32_t) q[2 * k] | ((uint32_t) q[2 * k + 1] << 16);
+                uint32_t vl = v & 0x0F0F0F0Fu, vh = (v >> 4) & 0x0F0F0F0Fu;
+                if (FIVE) {                            // four bits spread to the 16s place of four bytes
+                    vl |= ((((fifth >> (4 * k)) & 15u) * 0x00204081u) & 0x01010101u) << 4;
+                    vh |= ((((fifth >> (16 + 4 * k)) & 15u) * 0x00204081u) & 0x01010101u) << 4;
+                }
+                dot = desireeia_dp4a((int) vl, lo[k], dot);
+                dot = desireeia_dp4a((int) vh, hi[k], dot);
+            }
+            if (MIN) acc[r] += xs * (d * (float) dot + __half2float(__ushort_as_half(h[1])) * xsum);
+            else     acc[r] += xs * d * ((float) dot - (FIVE ? 16.0f : 8.0f) * xsum);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        #pragma unroll
+        for (int off = DESIREEIA_CUDA_WARP / 2; off > 0; off >>= 1) acc[r] += __shfl_xor_sync(0xffffffff, acc[r], off, DESIREEIA_CUDA_WARP);
+        if (threadIdx.x == 0 && r < nrow) y[row0 + r] = bias ? acc[r] + bias[row0 + r] : acc[r];
+    }
+}
+
 template <int nwarps>
 __global__ void matmul_q4_0_kernel(const uint8_t* __restrict__ w,
                                     const int8_t* __restrict__ x_qs,
@@ -1478,31 +1628,7 @@ __global__ void matmul_q4_0_kernel(const uint8_t* __restrict__ w,
                                     size_t nb, size_t rows,
                                     float* __restrict__ y,
                                     const float* __restrict__ bias) {
-    const size_t row = (size_t) blockIdx.x * nwarps + threadIdx.y;
-    if (row >= rows) return;
-    const uint8_t* w_row = w + row * nb * 18;
-
-    float acc = 0.0f;
-    for (size_t b = threadIdx.x; b < nb; b += DESIREEIA_CUDA_WARP) {
-        const uint8_t* blk = w_row + b * 18;
-        const float d = __half2float(*reinterpret_cast<const __half*>(blk));
-        const uint8_t* qs = blk + 2;
-        const int8_t* a = x_qs + b * 32;
-        int dot = 0;
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const uint8_t q = qs[j];
-            dot += (int) (q & 0x0F) * (int) a[j];
-            dot += (int) (q >> 4)   * (int) a[j + 16];
-        }
-        // value = (q - 8)*d  ->  the -8 factors out over the block sum.
-        acc += d * x_scale[b] * (float) (dot - 8 * x_sum[b]);
-    }
-    #pragma unroll
-    for (int off = DESIREEIA_CUDA_WARP / 2; off > 0; off >>= 1) {
-        acc += __shfl_xor_sync(0xffffffff, acc, off, DESIREEIA_CUDA_WARP);
-    }
-    if (threadIdx.x == 0) y[row] = bias ? acc + bias[row] : acc;
+    q32_row_group<false, false>(w, x_qs, x_scale, x_sum, nb, rows, y, bias, ((size_t) blockIdx.x * nwarps + threadIdx.y) * 4);
 }
 
 // Q4_1: w = q*d + m, with q the raw nibble (no offset).
@@ -1514,31 +1640,7 @@ __global__ void matmul_q4_1_kernel(const uint8_t* __restrict__ w,
                                     size_t nb, size_t rows,
                                     float* __restrict__ y,
                                     const float* __restrict__ bias) {
-    const size_t row = (size_t) blockIdx.x * nwarps + threadIdx.y;
-    if (row >= rows) return;
-    const uint8_t* w_row = w + row * nb * 20;
-
-    float acc = 0.0f;
-    for (size_t b = threadIdx.x; b < nb; b += DESIREEIA_CUDA_WARP) {
-        const uint8_t* blk = w_row + b * 20;
-        const float d = __half2float(*reinterpret_cast<const __half*>(blk));
-        const float m = __half2float(*reinterpret_cast<const __half*>(blk + 2));
-        const uint8_t* qs = blk + 4;
-        const int8_t* a = x_qs + b * 32;
-        int dot = 0;
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const uint8_t q = qs[j];
-            dot += (int) (q & 0x0F) * (int) a[j];
-            dot += (int) (q >> 4)   * (int) a[j + 16];
-        }
-        acc += x_scale[b] * (d * (float) dot + m * (float) x_sum[b]);
-    }
-    #pragma unroll
-    for (int off = DESIREEIA_CUDA_WARP / 2; off > 0; off >>= 1) {
-        acc += __shfl_xor_sync(0xffffffff, acc, off, DESIREEIA_CUDA_WARP);
-    }
-    if (threadIdx.x == 0) y[row] = bias ? acc + bias[row] : acc;
+    q32_row_group<false, true>(w, x_qs, x_scale, x_sum, nb, rows, y, bias, ((size_t) blockIdx.x * nwarps + threadIdx.y) * 4);
 }
 
 // Q5_0: the fifth bit comes from a 32-bit qh field, bit j for the low
@@ -1552,34 +1654,7 @@ __global__ void matmul_q5_0_kernel(const uint8_t* __restrict__ w,
                                     size_t nb, size_t rows,
                                     float* __restrict__ y,
                                     const float* __restrict__ bias) {
-    const size_t row = (size_t) blockIdx.x * nwarps + threadIdx.y;
-    if (row >= rows) return;
-    const uint8_t* w_row = w + row * nb * 22;
-
-    float acc = 0.0f;
-    for (size_t b = threadIdx.x; b < nb; b += DESIREEIA_CUDA_WARP) {
-        const uint8_t* blk = w_row + b * 22;
-        const float d = __half2float(*reinterpret_cast<const __half*>(blk));
-        uint32_t qh = (uint32_t) blk[2] | ((uint32_t) blk[3] << 8) |
-                      ((uint32_t) blk[4] << 16) | ((uint32_t) blk[5] << 24);
-        const uint8_t* qs = blk + 6;
-        const int8_t* a = x_qs + b * 32;
-        int dot = 0;
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const uint8_t q = qs[j];
-            const int xh0 = (int) (((qh >> j) << 4) & 0x10);
-            const int xh1 = (int) ((qh >> (j + 12)) & 0x10);
-            dot += (int) ((q & 0x0F) | xh0) * (int) a[j];
-            dot += (int) ((q >> 4)   | xh1) * (int) a[j + 16];
-        }
-        acc += d * x_scale[b] * (float) (dot - 16 * x_sum[b]);
-    }
-    #pragma unroll
-    for (int off = DESIREEIA_CUDA_WARP / 2; off > 0; off >>= 1) {
-        acc += __shfl_xor_sync(0xffffffff, acc, off, DESIREEIA_CUDA_WARP);
-    }
-    if (threadIdx.x == 0) y[row] = bias ? acc + bias[row] : acc;
+    q32_row_group<true, false>(w, x_qs, x_scale, x_sum, nb, rows, y, bias, ((size_t) blockIdx.x * nwarps + threadIdx.y) * 4);
 }
 
 // Q5_1: same five-bit packing as Q5_0 but with a minimum instead of the
@@ -1592,40 +1667,9 @@ __global__ void matmul_q5_1_kernel(const uint8_t* __restrict__ w,
                                     size_t nb, size_t rows,
                                     float* __restrict__ y,
                                     const float* __restrict__ bias) {
-    const size_t row = (size_t) blockIdx.x * nwarps + threadIdx.y;
-    if (row >= rows) return;
-    const uint8_t* w_row = w + row * nb * 24;
-
-    float acc = 0.0f;
-    for (size_t b = threadIdx.x; b < nb; b += DESIREEIA_CUDA_WARP) {
-        const uint8_t* blk = w_row + b * 24;
-        const float d = __half2float(*reinterpret_cast<const __half*>(blk));
-        const float m = __half2float(*reinterpret_cast<const __half*>(blk + 2));
-        uint32_t qh = (uint32_t) blk[4] | ((uint32_t) blk[5] << 8) |
-                      ((uint32_t) blk[6] << 16) | ((uint32_t) blk[7] << 24);
-        const uint8_t* qs = blk + 8;
-        const int8_t* a = x_qs + b * 32;
-        int dot = 0;
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const uint8_t q = qs[j];
-            const int xh0 = (int) (((qh >> j) << 4) & 0x10);
-            const int xh1 = (int) ((qh >> (j + 12)) & 0x10);
-            dot += (int) ((q & 0x0F) | xh0) * (int) a[j];
-            dot += (int) ((q >> 4)   | xh1) * (int) a[j + 16];
-        }
-        acc += x_scale[b] * (d * (float) dot + m * (float) x_sum[b]);
-    }
-    #pragma unroll
-    for (int off = DESIREEIA_CUDA_WARP / 2; off > 0; off >>= 1) {
-        acc += __shfl_xor_sync(0xffffffff, acc, off, DESIREEIA_CUDA_WARP);
-    }
-    if (threadIdx.x == 0) y[row] = bias ? acc + bias[row] : acc;
+    q32_row_group<true, true>(w, x_qs, x_scale, x_sum, nb, rows, y, bias, ((size_t) blockIdx.x * nwarps + threadIdx.y) * 4);
 }
 
-// Q5_K: like Q4_K plus a fifth bit per weight taken from qh. Sub-block sb
-// uses group g = sb/2 of the packed nibbles and bit (2g + (sb&1)) of qh,
-// matching dequantize_row_q5_K.
 template <int nwarps>
 __global__ void matmul_q5_k_kernel(const uint8_t* __restrict__ w,
                                     const int8_t* __restrict__ x_qs,
@@ -1634,47 +1678,8 @@ __global__ void matmul_q5_k_kernel(const uint8_t* __restrict__ w,
                                     size_t n_super, size_t rows,
                                     float* __restrict__ y,
                                     const float* __restrict__ bias) {
-    const size_t row = (size_t) blockIdx.x * nwarps + threadIdx.y;
-    if (row >= rows) return;
-    const uint8_t* w_row = w + row * n_super * 176;
-
-    float acc = 0.0f;
-    for (size_t s = threadIdx.x; s < n_super; s += DESIREEIA_CUDA_WARP) {
-        const uint8_t* blk = w_row + s * 176;
-        const float d    = __half2float(*reinterpret_cast<const __half*>(blk));
-        const float dmin = __half2float(*reinterpret_cast<const __half*>(blk + 2));
-        const uint8_t* scales = blk + 4;
-        const uint8_t* qh = blk + 16;
-        const uint8_t* qs = blk + 48;
-
-        const size_t sub0 = s * 8;
-        float sum_d = 0.0f;
-        float sum_m = 0.0f;
-        #pragma unroll
-        for (int sb = 0; sb < 8; ++sb) {
-            uint8_t sc, mn;
-            get_scale_min_k4_dev(sb, scales, &sc, &mn);
-            const uint8_t* ql = qs + (sb / 2) * 32;
-            const int shift = (sb & 1) ? 4 : 0;
-            const uint8_t hmask = (uint8_t) (1u << (2 * (sb / 2) + (sb & 1)));
-            const int8_t* a = x_qs + (sub0 + sb) * 32;
-            int dot = 0;
-            #pragma unroll
-            for (int l = 0; l < 32; ++l) {
-                const int q = ((ql[l] >> shift) & 0x0F) + ((qh[l] & hmask) ? 16 : 0);
-                dot += q * (int) a[l];
-            }
-            const float xs = x_scale[sub0 + sb];
-            sum_d += xs * (float) sc * (float) dot;
-            sum_m += xs * (float) mn * (float) x_sum[sub0 + sb];
-        }
-        acc += d * sum_d - dmin * sum_m;
-    }
-    #pragma unroll
-    for (int off = DESIREEIA_CUDA_WARP / 2; off > 0; off >>= 1) {
-        acc += __shfl_xor_sync(0xffffffff, acc, off, DESIREEIA_CUDA_WARP);
-    }
-    if (threadIdx.x == 0) y[row] = bias ? acc + bias[row] : acc;
+    q5k_row_group(w, x_qs, x_scale, x_sum, n_super, rows, y, bias,
+                  ((size_t) blockIdx.x * nwarps + threadIdx.y) * 4);
 }
 
 // RMS norm, matching rms_norm_vec in dense_forward.cpp: the sum of squares
@@ -3076,6 +3081,8 @@ void cuda_backend_shutdown() {
     slot_use(0);
 }
 
+#include "iq_dev.inl"
+
 // Uploads a weight matrix to VRAM in the representation its format wants.
 //
 // Q8_0 is split into a contiguous int8 array plus an fp16 scale array,
@@ -3096,7 +3103,7 @@ size_t cuda_block_bytes(int format) {
         case DESIREEIA_CUDA_FMT_Q4_K: return 144;
         case DESIREEIA_CUDA_FMT_Q5_K: return 176;
         case DESIREEIA_CUDA_FMT_Q6_K: return 210;
-        default: return 0;
+        default: return iq_dev::bytes_per_block(format);
     }
 }
 size_t cuda_block_weights(int format) {
@@ -3104,9 +3111,16 @@ size_t cuda_block_weights(int format) {
         case DESIREEIA_CUDA_FMT_Q4_0:
         case DESIREEIA_CUDA_FMT_Q4_1:
         case DESIREEIA_CUDA_FMT_Q5_0:
+        case DESIREEIA_CUDA_FMT_IQ4_NL:
         case DESIREEIA_CUDA_FMT_Q5_1: return 32;
         case DESIREEIA_CUDA_FMT_Q4_K:
         case DESIREEIA_CUDA_FMT_Q5_K:
+        case DESIREEIA_CUDA_FMT_IQ2_XXS:
+        case DESIREEIA_CUDA_FMT_IQ2_XS:
+        case DESIREEIA_CUDA_FMT_IQ2_S:
+        case DESIREEIA_CUDA_FMT_IQ3_XXS:
+        case DESIREEIA_CUDA_FMT_IQ3_S:
+        case DESIREEIA_CUDA_FMT_IQ4_XS:
         case DESIREEIA_CUDA_FMT_Q6_K: return 256;
         default: return 0;
     }
@@ -3231,19 +3245,19 @@ void launch_matmul_kquant(int format, const uint8_t* d_w,
     const size_t n_super = cols / 256;
     switch (format) {
         case DESIREEIA_CUDA_FMT_Q4_0:
-            matmul_q4_0_kernel<kMatmulQ80Warps><<<grid, block, 0, stream>>>(
+            matmul_q4_0_kernel<kMatmulQ80Warps><<<grid4, block, 0, stream>>>(
                 d_w, d_xq, d_xscale, d_xsum, nb, rows, d_y, d_bias);
             break;
         case DESIREEIA_CUDA_FMT_Q4_1:
-            matmul_q4_1_kernel<kMatmulQ80Warps><<<grid, block, 0, stream>>>(
+            matmul_q4_1_kernel<kMatmulQ80Warps><<<grid4, block, 0, stream>>>(
                 d_w, d_xq, d_xscale, d_xsum, nb, rows, d_y, d_bias);
             break;
         case DESIREEIA_CUDA_FMT_Q5_0:
-            matmul_q5_0_kernel<kMatmulQ80Warps><<<grid, block, 0, stream>>>(
+            matmul_q5_0_kernel<kMatmulQ80Warps><<<grid4, block, 0, stream>>>(
                 d_w, d_xq, d_xscale, d_xsum, nb, rows, d_y, d_bias);
             break;
         case DESIREEIA_CUDA_FMT_Q5_1:
-            matmul_q5_1_kernel<kMatmulQ80Warps><<<grid, block, 0, stream>>>(
+            matmul_q5_1_kernel<kMatmulQ80Warps><<<grid4, block, 0, stream>>>(
                 d_w, d_xq, d_xscale, d_xsum, nb, rows, d_y, d_bias);
             break;
         case DESIREEIA_CUDA_FMT_Q4_K:
@@ -3251,7 +3265,7 @@ void launch_matmul_kquant(int format, const uint8_t* d_w,
                 d_w, d_xq, d_xscale, d_xsum, n_super, rows, d_y, d_bias);
             break;
         case DESIREEIA_CUDA_FMT_Q5_K:
-            matmul_q5_k_kernel<kMatmulQ80Warps><<<grid, block, 0, stream>>>(
+            matmul_q5_k_kernel<kMatmulQ80Warps><<<grid4, block, 0, stream>>>(
                 d_w, d_xq, d_xscale, d_xsum, n_super, rows, d_y, d_bias);
             break;
         case DESIREEIA_CUDA_FMT_Q6_K:
@@ -3259,6 +3273,7 @@ void launch_matmul_kquant(int format, const uint8_t* d_w,
                 d_w, d_xq, d_xscale, n_super, rows, d_y, d_bias);
             break;
         default:
+            iq_dev::launch_matmul(format, d_w, d_xq, d_xscale, nb, rows, d_y, d_bias, stream);
             break;
     }
 }
@@ -3285,6 +3300,9 @@ __global__ void matmul_kmixed_group_kernel(KQuantGroupDesc g,
     if (g.fmt[m] == DESIREEIA_CUDA_FMT_Q4_K) {
         q4k_row_group(g.w[m], x_qs, x_scale, x_sum, n_super, g.rows[m], g.y[m], g.bias[m],
                       (lb * nwarps + threadIdx.y) * 4);
+    } else if (g.fmt[m] == DESIREEIA_CUDA_FMT_Q5_K) {
+        q5k_row_group(g.w[m], x_qs, x_scale, x_sum, n_super, g.rows[m], g.y[m], g.bias[m],
+                      (lb * nwarps + threadIdx.y) * 4);
     } else {
         q6k_row_group(g.w[m], x_qs, x_scale, n_super, g.rows[m], g.y[m], g.bias[m],
                       (lb * nwarps + threadIdx.y) * 2);
@@ -3301,7 +3319,7 @@ bool launch_matmul_kquant_mixed_group(KQuantGroupDesc& g, const int8_t* d_xq, co
     unsigned total = 0;
     for (int i = 0; i < g.n; ++i) {
         size_t rpb;
-        if (g.fmt[i] == DESIREEIA_CUDA_FMT_Q4_K)      rpb = (size_t) kMatmulQ80Warps * 4;
+        if (g.fmt[i] == DESIREEIA_CUDA_FMT_Q4_K || g.fmt[i] == DESIREEIA_CUDA_FMT_Q5_K) rpb = (size_t) kMatmulQ80Warps * 4;
         else if (g.fmt[i] == DESIREEIA_CUDA_FMT_Q6_K) rpb = (size_t) kMatmulQ80Warps * 2;
         else return false;
         g.blk0[i] = total;
@@ -5077,7 +5095,9 @@ __global__ void dequant_f16_kernel(int fmt, const uint8_t* __restrict__ w, const
     const size_t row = e / cols;
     const size_t c = e % cols;
     float v = 0.0f;
-    if (fmt == 0) {                                   // Q8_0 (split layout on device)
+    if (fmt == DESIREEIA_CUDA_FMT_F32) {
+        v = reinterpret_cast<const float*>(w)[e];
+    } else if (fmt == 0) {                            // Q8_0 (split layout on device)
         const int8_t q = reinterpret_cast<const int8_t*>(w)[e];
         v = (float) q * __half2float(q8_scale[row * (cols / 32) + c / 32]);
     } else if (fmt == DESIREEIA_CUDA_FMT_Q4_0) {      // 18 bytes: d, qs[16]
@@ -6591,9 +6611,17 @@ static bool tc_supported(int fmt, size_t cols, size_t rows) {
         case DESIREEIA_CUDA_FMT_Q4_0:
         case DESIREEIA_CUDA_FMT_Q4_1:
         case DESIREEIA_CUDA_FMT_Q5_0:
+        case DESIREEIA_CUDA_FMT_F32:
+        case DESIREEIA_CUDA_FMT_IQ4_NL:
         case DESIREEIA_CUDA_FMT_Q5_1: return true;
         case DESIREEIA_CUDA_FMT_Q4_K:
         case DESIREEIA_CUDA_FMT_Q5_K:
+        case DESIREEIA_CUDA_FMT_IQ2_XXS:
+        case DESIREEIA_CUDA_FMT_IQ2_XS:
+        case DESIREEIA_CUDA_FMT_IQ2_S:
+        case DESIREEIA_CUDA_FMT_IQ3_XXS:
+        case DESIREEIA_CUDA_FMT_IQ3_S:
+        case DESIREEIA_CUDA_FMT_IQ4_XS:
         case DESIREEIA_CUDA_FMT_Q6_K: return cols % 256 == 0;
         default: return false;
     }
@@ -6602,6 +6630,22 @@ static bool tc_supported(int fmt, size_t cols, size_t rows) {
 // Expands a matrix into FP16 slot `slot` (once per layer). False when the
 // format/shape is not covered or memory is short: the slot stays unready
 // and the caller uses the dp4a path for that matrix.
+// Q4_0 and Q5_0 as Q8_0: the same integers, one per byte, and the scales apart. Nothing is rounded.
+__global__ void widen_to_q8_kernel(const uint8_t* __restrict__ w, bool five, size_t blocks, int8_t* __restrict__ q, __half* __restrict__ s) {
+    const size_t b = (size_t) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    const int l = threadIdx.x % 32, j = l % 16;
+    if (b >= blocks) return;
+    const uint8_t* in = w + b * (five ? 22 : 18);
+    const uint8_t v = in[(five ? 6 : 2) + j];
+    int n = l < 16 ? (v & 15) : (v >> 4);
+    if (five) n |= ((in[2 + l / 8] >> (l % 8)) & 1) << 4;
+    q[b * 32 + l] = (int8_t) (n - (five ? 16 : 8));
+    if (l == 0) s[b] = *reinterpret_cast<const __half*>(in);
+}
+
+// Set while the weights in use only pass through a buffer: nothing derived from them may be kept by its address.
+static bool g_tc_transient = false;
+
 static bool tc_prepare(int slot, int fmt, const void* w, const void* scale,
                        size_t rows, size_t cols, cudaStream_t stream) {
     g_tc.ready[slot] = false;
@@ -6618,10 +6662,47 @@ static bool tc_prepare(int slot, int fmt, const void* w, const void* scale,
         : (fmt == DESIREEIA_CUDA_FMT_Q5_K && cols % 256 == 0) ? 2
         : (fmt == DESIREEIA_CUDA_FMT_Q6_K && cols % 256 == 0 && hkq_q6) ? 4
         : (fmt == 0 && hkq_q8 && cols % 64 == 0) ? 3 : 0;
+    static const bool widen_on = std::getenv("DESIREEIA_CUDA_NO_PREP_CACHE") == nullptr && std::getenv("DESIREEIA_CUDA_NO_WIDEN") == nullptr;
+    if (hkq_on && hkq_q8 && widen_on && !g_tc_transient && (fmt == DESIREEIA_CUDA_FMT_Q4_0 || fmt == DESIREEIA_CUDA_FMT_Q5_0) && cols % 64 == 0) {
+        const size_t nb = cols / 32, rows_pad = (rows + 3) / 4 * 4, bytes = rows_pad * nb * sizeof(__half2) + rows * cols;
+        auto it = g_hkq_prep.find(w);
+        if (it == g_hkq_prep.end() || it->second.bytes != bytes) {
+            // Kept for the next prompts, so only while at least 1 GB stays free.
+            size_t free_b = 0, total_b = 0;
+            HkqPrep e;
+            e.bytes = bytes;
+            bool ok = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > bytes + ((size_t) 1 << 30) &&
+                      tc_grow((void**) &g_tc.ws[slot], g_tc.ws_cap[slot], rows * nb * sizeof(__half)) &&
+                      cudaMalloc(&e.scales, rows_pad * nb * sizeof(__half2)) == cudaSuccess;
+            ok = ok && cudaMalloc(&e.repack, rows * cols) == cudaSuccess;
+            if (ok) {
+                __half* halves = reinterpret_cast<__half*>(g_tc.ws[slot]);
+                widen_to_q8_kernel<<<(unsigned) ((rows * nb + 7) / 8), 256, 0, stream>>>(
+                    static_cast<const uint8_t*>(w), fmt == DESIREEIA_CUDA_FMT_Q5_0, rows * nb, (int8_t*) e.repack, halves);
+                kq_scales_h2_kernel<<<(unsigned) ((rows_pad * ((nb + 7) / 8) + 255) / 256), 256, 0, stream>>>(
+                    0, static_cast<const uint8_t*>(e.repack), halves, rows, nb, rows_pad, (__half2*) e.scales);
+                hkq_prep_erase(w);
+                g_hkq_prep[w] = e;
+                it = g_hkq_prep.find(w);
+            } else {
+                if (e.scales) cudaFree(e.scales);
+                it = g_hkq_prep.end();
+            }
+        }
+        if (it != g_hkq_prep.end()) {
+            g_tc.wsp[slot] = it->second.scales;
+            g_tc.w8p[slot] = static_cast<const int8_t*>(it->second.repack);
+            g_tc.rows_pad[slot] = rows_pad;
+            g_tc.w_hkq[slot] = 3;
+            g_tc.ready[slot] = true;
+            return true;
+        }
+    }
     if (hraw) {
         const size_t nb = cols / 32;
         const size_t rows_pad = (rows + 3) / 4 * 4;
-        static const bool cache_on = std::getenv("DESIREEIA_CUDA_NO_PREP_CACHE") == nullptr;
+        static const bool cache_allowed = std::getenv("DESIREEIA_CUDA_NO_PREP_CACHE") == nullptr;
+        const bool cache_on = cache_allowed && !g_tc_transient;
         const size_t sc_bytes = rows_pad * nb * sizeof(__half2);
         const size_t rp_bytes = hraw == 4 ? rows * (cols / 128) * 24 * 4 : 0;
         if (cache_on) {
@@ -6721,7 +6802,7 @@ static bool tc_prepare(int slot, int fmt, const void* w, const void* scale,
     if (!tc_supported(fmt, cols, rows)) return false;
     if (!tc_grow((void**) &g_tc.w[slot], g_tc.w_cap[slot], rows * cols * sizeof(__half))) return false;
     const size_t nw = rows * cols;
-    dequant_f16_kernel<<<(unsigned) ((nw + 255) / 256), 256, 0, stream>>>(
+    if (!iq_dev::launch_expand(fmt, static_cast<const uint8_t*>(w), nw, g_tc.w[slot], stream)) dequant_f16_kernel<<<(unsigned) ((nw + 255) / 256), 256, 0, stream>>>(
         fmt, static_cast<const uint8_t*>(w), static_cast<const __half*>(scale), rows, cols, g_tc.w[slot]);
     g_tc.ready[slot] = true;
     return true;
@@ -8412,7 +8493,8 @@ static bool attention_prefill_fa16_launch(const float* q, const __half* kh, cons
     {
         static const bool qreg = std::getenv("DESIREEIA_CUDA_NO_FA16Q") == nullptr &&
                                  (HD <= 128 || std::getenv("DESIREEIA_CUDA_NO_FA16Q_256") == nullptr);
-        if (qreg && 128 % hpk == 0) {
+        // Rows left over when hpk does not divide the block belong to no token: the kernels mask them.
+        if (qreg && hpk <= 128) {
             constexpr size_t smem3 = (size_t) 4 * fa16q_keys(HD) * (HD + 8) * sizeof(__half);
             static const bool granted3 = cudaFuncSetAttribute(attention_prefill_fa16q_kernel<HD>,
                                                               cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -8430,7 +8512,7 @@ static bool attention_prefill_fa16_launch(const float* q, const __half* kh, cons
     static const bool granted = cudaFuncSetAttribute(attention_prefill_fa16_kernel<HD, NW>,
                                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                      (int) smem) == cudaSuccess;
-    if (!granted || (NW * 16) % hpk != 0) return false;
+    if (!granted || hpk > (uint32_t) NW * 16) return false;
     const unsigned tpb = NW * 16 / hpk;
     attention_prefill_fa16_kernel<HD, NW><<<dim3(n_kv, (n_tok + tpb - 1) / tpb), NW * 32, smem, stream>>>(
         q, kh, vh, out, hpk, n_kv, q_dim, pos0, n_tok, n_swa, q_scale, out_h);
@@ -8460,7 +8542,7 @@ static bool attention_prefill_fa(const float* q, const uint8_t* kc, const uint8_
                                  size_t row_bytes, size_t pos_bytes, size_t layer_off,
                                  uint32_t pos0, uint32_t n_tok, uint32_t n_swa, float inv_d, cudaStream_t stream) {
     static const bool enabled = std::getenv("DESIREEIA_CUDA_NO_FA_ATTN") == nullptr;
-    if (!enabled || cuda_sm_major() < 8 || hpk == 0 || kFaRows % hpk != 0) return false;
+    if (!enabled || cuda_sm_major() < 8 || hpk == 0 || hpk > (uint32_t) kFaRows) return false;
     const float q_scale = inv_d * 1.4426950408889634f;       // scores in log2 units
     switch (hd) {
         case 64:  return attention_prefill_fa_launch<64>(q, kc, vc, out, hpk, n_head_kv, q_dim, row_bytes, pos_bytes, layer_off, pos0, n_tok, n_swa, q_scale, stream);
@@ -8848,7 +8930,7 @@ int cuda_layer_forward_batch(const CudaLayerBatchArgs& a) {
         // for this layer: all of them on its first chunk).
         static const bool fa16_on = std::getenv("DESIREEIA_CUDA_NO_FA16_KV") == nullptr;
         bool fa16_ready = false;
-        if (fa16_on && cuda_sm_major() >= 8 && hpk > 0 && kFaRows % hpk == 0 &&
+        if (fa16_on && cuda_sm_major() >= 8 && hpk > 0 && hpk <= (uint32_t) kFaRows &&
             (a.head_dim == 64 || a.head_dim == 128 || a.head_dim == 256)) {
             const uint32_t end = a.pos0 + n_tok;
             const uint32_t prompt_end = a.pos0 - (uint32_t) a.x_row0 + (uint32_t) a.n_total;
@@ -9346,5 +9428,10 @@ int g4_dev_token(const float* x_in, const float* ple_in, uint32_t pos, float* lo
     if (cudaStreamSynchronize(s) != cudaSuccess) return DESIREEIA_ERR_IO;
     return DESIREEIA_OK;
 }
+
+#include "hybrid_dev.inl"
+#include "expert_gemm.inl"
+#include "hybrid_streams.inl"
+#include "hybrid_open.inl"
 
 } // namespace desireeia

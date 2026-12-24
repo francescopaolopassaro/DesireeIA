@@ -835,6 +835,11 @@ desireeia_ctx* engine_create(const char* model_path, const desireeia_plan& plan,
         }
     }
 
+    // Why the model cannot run is also what the calls on this context report.
+    auto init_failed = [&](const std::string& why) {
+        ctx->st.last_error = why;
+        if (log) log(3, why.c_str());
+    };
     const ArchKind arch_kind = detect_arch(meta.arch);
     if (meta.format == DESIREEIA_FORMAT_GGUF && arch_kind == ArchKind::Bert) {
         BertForward* bf = new BertForward;
@@ -843,7 +848,7 @@ desireeia_ctx* engine_create(const char* model_path, const desireeia_plan& plan,
             if (log) log(5, "bert encoder ready");
         } else {
             delete bf;
-            if (log) log(3, "bert encoder init failed");
+            init_failed("bert encoder init failed");
         }
     } else if (meta.format == DESIREEIA_FORMAT_GGUF && arch_kind == ArchKind::Gemma4) {
         Gemma4Forward* g4 = new Gemma4Forward;
@@ -853,7 +858,7 @@ desireeia_ctx* engine_create(const char* model_path, const desireeia_plan& plan,
             ctx->gf->set_hooks(&ctx->hooks);
             if (log) log(5, "gemma4 forward ready");
         } else {
-            if (log) log(3, ("gemma4 forward init failed: " + g4->last_fail()).c_str());
+            init_failed(("gemma4 forward init failed: " + g4->last_fail()).c_str());
             delete g4;
         }
     } else if (meta.format == DESIREEIA_FORMAT_GGUF && arch_kind == ArchKind::Mamba2) {
@@ -869,7 +874,7 @@ desireeia_ctx* engine_create(const char* model_path, const desireeia_plan& plan,
             }
         } else {
             delete sf;
-            if (log) log(3, "ssm forward init failed");
+            init_failed("ssm forward init failed");
         }
     } else if (meta.format == DESIREEIA_FORMAT_GGUF && arch_kind == ArchKind::Qwen35) {
         HybridForward* hf = new HybridForward;
@@ -879,7 +884,7 @@ desireeia_ctx* engine_create(const char* model_path, const desireeia_plan& plan,
             ctx->gf->set_hooks(&ctx->hooks);
             if (log) log(5, "hybrid forward ready");
         } else {
-            if (log) log(3, ("hybrid forward init failed: " + hf->last_fail()).c_str());
+            init_failed(("hybrid forward init failed: " + hf->last_fail()).c_str());
             delete hf;
         }
     } else if (meta.format == DESIREEIA_FORMAT_GGUF && arch_kind == ArchKind::DeepSeek4) {
@@ -890,7 +895,7 @@ desireeia_ctx* engine_create(const char* model_path, const desireeia_plan& plan,
             ctx->gf->set_hooks(&ctx->hooks);
             if (log) log(5, "deepseek4 forward ready");
         } else {
-            if (log) log(3, ("deepseek4 forward init failed: " + v4->last_fail()).c_str());
+            init_failed(("deepseek4 forward init failed: " + v4->last_fail()).c_str());
             delete v4;
         }
     } else if (meta.format == DESIREEIA_FORMAT_GGUF && arch_kind != ArchKind::Unknown) {
@@ -907,10 +912,10 @@ desireeia_ctx* engine_create(const char* model_path, const desireeia_plan& plan,
             }
         } else {
             delete df;
-            if (log) log(3, "dense forward init failed");
+            init_failed("dense forward init failed");
         }
-    } else if (log) {
-        log(3, "model architecture not supported by forward path");
+    } else {
+        init_failed("model architecture not supported by forward path");
     }
 
     if (log) {
@@ -1376,7 +1381,8 @@ bool engine_score_tokens(desireeia_ctx* ctx, const int32_t* tokens, size_t n, si
     std::lock_guard<std::mutex> lk(c->mtx);
     drain_pipeline(c);
     DenseForward* df = c->gf ? dynamic_cast<DenseForward*>(c->gf) : nullptr;
-    if (!df || !c->st.reader || from < 1 || from >= n) return false;
+    HybridForward* hf = c->gf ? dynamic_cast<HybridForward*>(c->gf) : nullptr;
+    if ((!df && !hf) || !c->st.reader || from < 1 || from >= n) return false;
     c->cancel.store(false, std::memory_order_relaxed);
     // A scoring pass is not part of a generation: whatever was in flight is over, and the cache is about to hold
     // this text (kept in kv_tokens at the end, so a following predict can reuse its head).
@@ -1384,7 +1390,8 @@ bool engine_score_tokens(desireeia_ctx* ctx, const int32_t* tokens, size_t n, si
     c->pending.clear();
     c->spec_out.clear();
     const size_t reuse = reusable_prefix(c, tokens, from);      // context positions [0, from - 1)
-    if (reuse > 0) df->truncate_cache(reuse);
+    if (reuse > 0 && df) df->truncate_cache(reuse);
+    else if (reuse > 0) hf->truncate_cache(reuse);
     else c->gf->reset_cache();
     invalidate_session(c);
 

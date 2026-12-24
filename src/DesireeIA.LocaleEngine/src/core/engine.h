@@ -516,6 +516,32 @@ DESIREEIA_INTERNAL int matmul_q4_0(const uint8_t* q4_data, size_t rows, size_t c
 DESIREEIA_INTERNAL int matmul_q8_0(const uint8_t* q8_data, size_t rows, size_t cols,
                                  const float* x, float* y);
 
+constexpr size_t kHyStreamBlock = 1024;    // tokens of a prompt block when experts pass through the device
+// Who enters and who leaves the slots of a layer.
+struct HySwap { uint32_t layer, in, out; };
+// The experts as the device engine sees them: their bytes, which of them have a slot in VRAM, and the CPU for the others.
+struct HyExpertHost {
+    virtual ~HyExpertHost() = default;
+    // part: 0 gate, 1 up, 2 down
+    virtual int code(uint32_t layer, int part) const = 0;          // device format, 0 when it has none
+    virtual const uint8_t* bytes(uint32_t layer, uint32_t e, int part, size_t& n) const = 0;
+    virtual void set_slots(uint64_t total) = 0;
+    // Touches every expert in the background, if they all fit in memory: the first prompts would pay for it otherwise.
+    virtual void warm() = 0;
+    virtual uint32_t quota(uint32_t layer) const = 0;
+    virtual bool used(uint32_t layer, uint32_t e, uint32_t times) = 0;   // true: it gets a slot from now on
+    virtual void forget(uint32_t layer, uint32_t e) = 0;                 // it did not get there
+    virtual std::vector<HySwap> tick() = 0;                              // once per step
+    virtual void want(uint32_t layer, const uint32_t* experts, size_t n) = 0;
+    // After a block of n tokens, `counts` of them for each expert: who should be resident now, already so in the table.
+    virtual std::vector<HySwap> settle(uint32_t layer, const uint32_t* counts, size_t n) = 0;
+    // Experts on the CPU, y [tokens][n_embd] += weight * expert(x [tokens][n_embd]). The same threads first run
+    // before(0) to before(n_before - 1): work somebody else is waiting for.
+    struct Job { uint32_t expert; const uint32_t* tokens; const float* weights; uint32_t n; };
+    virtual void host_sum(uint32_t layer, const float* x, const Job* jobs, size_t n_jobs, float* y,
+                          const std::function<void(size_t)>& before = {}, size_t n_before = 0) = 0;
+};
+
 #ifdef DESIREEIA_CUDA_ENABLED
 // CUDA backend (see docs/CUDAPiano.md and src/cuda/backend_cuda.cu).
 // matmul_q8_0_cuda: same contract/same math as matmul_q8_0, executed on
@@ -543,6 +569,14 @@ DESIREEIA_INTERNAL bool matmul_q8_0_cuda_upload_weights(const uint8_t* q8_data, 
 #define DESIREEIA_CUDA_FMT_Q4_K 5
 #define DESIREEIA_CUDA_FMT_Q5_K 6
 #define DESIREEIA_CUDA_FMT_Q6_K 7
+#define DESIREEIA_CUDA_FMT_IQ2_XXS 8
+#define DESIREEIA_CUDA_FMT_IQ2_XS 9
+#define DESIREEIA_CUDA_FMT_IQ2_S 10
+#define DESIREEIA_CUDA_FMT_IQ3_XXS 11
+#define DESIREEIA_CUDA_FMT_IQ3_S 12
+#define DESIREEIA_CUDA_FMT_IQ4_XS 13
+#define DESIREEIA_CUDA_FMT_IQ4_NL 14
+#define DESIREEIA_CUDA_FMT_F32 15
 
 // Uploads a weight matrix in whatever representation its format wants:
 // K-quants keep their native packed blocks (out_d_scale stays null), Q8_0
@@ -687,6 +721,46 @@ DESIREEIA_INTERNAL bool g4_dev_set_layer(uint32_t l, const G4DevLayer& in, const
                                          const float* ple_post);
 DESIREEIA_INTERNAL int g4_dev_token(const float* x_in, const float* ple_in, uint32_t pos, float* logits_out);
 DESIREEIA_INTERNAL void g4_dev_free();
+// Hybrid engine on the device (cuda/hybrid_dev.inl, models/hybrid_forward.cpp). format 0 is Q8_0, with its scales apart.
+// format -1: w is a float matrix in host memory, copied by hy_dev_open.
+struct HyMat { int format = 0; const void* w = nullptr; const void* scale = nullptr; uint32_t rows = 0, cols = 0; };
+struct HyConfig {
+    uint32_t n_vocab = 0, n_embd = 0, n_ff = 0, n_head = 0, n_head_kv = 0, head_dim = 0, n_rot = 0;
+    uint32_t conv_kernel = 0, state_size = 0, k_heads = 0, v_heads = 0, inner = 0;
+    float eps = 0.0f, rope_base = 0.0f;
+    // several streams per token (0: one), experts, selective attention, n-gram embedding
+    uint32_t streams = 0, mix_rank = 0, n_expert = 0, n_used = 0, n_ff_expert = 0;
+    uint32_t idx_heads = 0, idx_dim = 0, pool = 0, top_k = 0, ngram = 0, ngram_taps = 0, ngram_cols = 0;
+    float weight_scale = 0.0f;
+};
+struct HyMix { HyMat down, inject, up; const float* norm = nullptr; bool joined = false; };
+struct HyLayer {                       // the vectors are host memory, copied by hy_dev_open
+    bool recurrent = false;
+    HyMat gate, up, down, out, qkv, z, beta, alpha, q, k, v;
+    const float *attn_norm = nullptr, *ffn_norm = nullptr, *conv = nullptr, *dt = nullptr, *a = nullptr, *ssm_norm = nullptr,
+                *q_norm = nullptr, *k_norm = nullptr;
+    bool joined = false;               // qkv holds qkv and z, beta holds beta and alpha
+    HyMix attn_mix, ffn_mix;
+    HyMat router, shared_gate, index_q, index_k, ngram_key, ngram_value;
+    const float *index_q_norm = nullptr, *index_k_norm = nullptr, *ngram_norm_key = nullptr, *ngram_norm_query = nullptr,
+                *ngram_norm_conv = nullptr, *ngram_conv = nullptr;
+};
+struct HyDev;
+DESIREEIA_INTERNAL HyDev* hy_dev_open(const HyConfig& c, const std::vector<HyLayer>& layers, const HyMat& head, const float* out_norm,
+                                      const HyMix* head_mix = nullptr, HyExpertHost* experts = nullptr);
+// The n-gram rows of the tokens of the next call.
+DESIREEIA_INTERNAL void hy_dev_embedded(HyDev* d, const float* rows);
+// Whether hy_dev_candidates can answer for kk tokens.
+DESIREEIA_INTERNAL bool hy_dev_short_head(const HyDev* d, uint32_t kk);
+DESIREEIA_INTERNAL void hy_dev_close(HyDev* d);
+DESIREEIA_INTERNAL void hy_dev_reset(HyDev* d);
+DESIREEIA_INTERNAL bool hy_dev_save(HyDev* d, size_t slot);
+DESIREEIA_INTERNAL bool hy_dev_load(HyDev* d, size_t slot);
+DESIREEIA_INTERNAL int hy_dev_block(HyDev* d, const float* x, size_t n, size_t past, bool all, float* logits,
+                                    size_t cut, size_t slot);
+DESIREEIA_INTERNAL int hy_dev_candidates(HyDev* d, const float* x, size_t past, uint32_t kk, std::vector<int32_t>& ids,
+                                         std::vector<float>& values, std::vector<float>& full);
+DESIREEIA_INTERNAL uint64_t hy_dev_bytes(const HyDev* d);
 // Drops every captured graph (another model is taking over the device).
 DESIREEIA_INTERNAL void cuda_drop_graphs();
 // Tells the decode attention which kernel to use for the next step: grouped (long contexts) or per head (short ones).
@@ -873,6 +947,10 @@ DESIREEIA_INTERNAL int matmul_q2_k_batch(const uint8_t* data, size_t rows, size_
 // bytes -> 16 6-bit values) was verified against dequantize_row_q3_K in
 // quant.cpp, not reinvented.
 DESIREEIA_INTERNAL int matmul_q3_k(const uint8_t* data, size_t rows, size_t cols, const float* x, float* y);
+// The table-based formats (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL), by their code in the file.
+// Rows r0 to r1 of one of them times an activation already in int8, on the calling thread. y[0] is row r0.
+DESIREEIA_INTERNAL void matmul_iq_rows(int qtype, const uint8_t* data, size_t r0, size_t r1, size_t cols, const int8_t* xq, const float* xs, float* y);
+DESIREEIA_INTERNAL int matmul_iq_batch(int qtype, const uint8_t* data, size_t rows, size_t cols, const float* x, size_t n_tok, float* y);
 DESIREEIA_INTERNAL int matmul_q3_k_batch(const uint8_t* data, size_t rows, size_t cols, const float* x, size_t n_tok, float* y);
 
 // Like matmul_q4_0 but for the Q4_K super-block format (256-weight

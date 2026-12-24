@@ -7,7 +7,9 @@
 
 #include <stdint.h>
 
+#ifndef DESIREEIA_TABLE_BEGIN
 #define DESIREEIA_TABLE_BEGIN(type, name, size) static const type name[size] = {
+#endif
 #define DESIREEIA_TABLE_END(t) };
 
 DESIREEIA_TABLE_BEGIN(uint8_t, kmask_iq2xs, 8)

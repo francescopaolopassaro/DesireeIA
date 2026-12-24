@@ -29,10 +29,13 @@ namespace desireeia {
 // one layer an embedding hashed from the last few tokens.
 class HybridForward : public IForwardEngine {
 public:
+    ~HybridForward() override;
     bool open(ModelReader& rd, const ModelMeta& meta, int32_t backend);
     void reset_cache() override;
     bool step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
               std::vector<float>& last_logits, std::vector<float>* all_logits = nullptr) override;
+    int step_candidates(ModelReader& rd, const int32_t* tokens, size_t n_tokens, uint32_t kk, std::vector<int32_t>& ids,
+                        std::vector<float>& vals, std::vector<float>& logits) override;
     uint64_t kv_bytes() const override;
     bool weight_cache_enabled() const override { return true; }
     uint32_t trained_context_length() const override { return n_ctx_train_; }
@@ -85,17 +88,23 @@ private:
         std::vector<float> key_cache, value_cache; // [positions, kv_heads * head_dim]
     };
 
+    static constexpr size_t kCheckpoints = 4;
     struct Checkpoint {
         size_t pos = 0;
         std::vector<std::vector<float>> conv_state, state, ngram; // one entry per layer
+        size_t slot = 0;                                          // or the device copy holding them
     };
 
     void linear_attention(Layer& l, const float* x, size_t n, float* y);
     void full_attention(Layer& l, const float* x, size_t n, float* y);
     void block(const int32_t* ids, size_t n, bool all, std::vector<float>& logits);
     void save_checkpoint();
+    size_t free_slot();
+    void open_device();
+    void close_device();
     bool open_qwen4(ModelReader& rd, const ModelMeta& meta);
     void feed_forward(Layer& l, const float* normed, size_t n, float* y);
+    std::vector<float> ngram_rows(size_t n);
     void stream_block(const int32_t* ids, size_t n, bool all, std::vector<float>& logits);
     void mix(const Mix& m, const float* streams, size_t n, float* x, float* share);
     void ngram_add(Layer& l, const float* embedded, size_t n, float* streams);
@@ -114,15 +123,19 @@ private:
     uint32_t pool_ = 0, idx_heads_ = 0, idx_dim_ = 0, top_k_ = 0;
     uint32_t ngram_ = 0, heads_per_ngram_ = 0, ngram_kernel_ = 0, ngram_dim_ = 0, ngram_eos_ = 0;
     std::vector<uint64_t> multipliers_, head_offsets_, head_sizes_;
-    MatVec ngram_table_;
+    RowTable ngram_table_;
     uint32_t ngram_rows_ = 0;
     std::vector<int32_t> tokens_;
     Mix head_mix_;
     float weight_scale_ = 0.0f;
-    MatVec embd_, head_;
+    MatVec embd_, head_;       // embd_ stays empty when the head is a matrix of its own: rows come from embd_rows_
+    RowTable embd_rows_;
+    void embed(uint32_t token, float* out) const;
     std::vector<float> out_norm_;
     std::vector<Layer> layers_;
     std::vector<Checkpoint> checkpoints_; // ascending positions
+    struct HyDev* dev_ = nullptr;         // set: every layer runs on the device, which then owns all the state
+    bool on_cuda_ = false;
     std::string fail_;
     const StepHooks* hooks_ = nullptr;
     bool cancelled_ = false;

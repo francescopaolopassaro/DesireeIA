@@ -28,6 +28,8 @@ public:
     uint64_t size() const { return size_; }
     // Asks for these {offset, length} ranges to be read in now, together,
     // instead of one page fault at a time. Only a hint.
+    // Bytes of memory that can be had without pushing anything out to disk, 0 when unknown.
+    static uint64_t free_memory();
     void prefetch(const std::vector<std::pair<uint64_t, uint64_t>>& ranges) const;
 
 private:

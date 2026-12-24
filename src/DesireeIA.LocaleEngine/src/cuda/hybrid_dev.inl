@@ -1,0 +1,977 @@
+// DesireeIA
+// Copyright (c) 2026 Passaro Francesco Paolo
+// Licensed under the MIT License - see LICENSE.
+//
+// Hybrid model (linear attention + full attention) entirely on the device: see models/hybrid_forward.cpp for the maths of
+// record. Included by backend_cuda.cu, inside namespace desireeia, after the tensor-core products it uses.
+
+namespace {
+
+constexpr int kHyTok = 16;      // tokens folded into one pass over a head's state
+constexpr int kHyQ = 16;        // queries per attention block
+constexpr int kHyChunk = 32;    // cached positions loaded at a time
+
+__device__ __forceinline__ float hy_silu(float v) { return v / (1.0f + expf(-v)); }
+__device__ __forceinline__ float hy_sigmoid(float v) { return 1.0f / (1.0f + expf(-v)); }
+__device__ __forceinline__ float hy_softplus(float v) { return fmaxf(v, 0.0f) + log1pf(expf(-fabsf(v))); }
+
+// Depthwise causal convolution over the block, SiLU on the result.
+__global__ void hy_conv_kernel(const float* __restrict__ in, const float* __restrict__ past, const float* __restrict__ w,
+                               float* __restrict__ out, uint32_t channels, uint32_t kernel, uint32_t n) {
+    const size_t e = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= (size_t) n * channels) return;
+    const uint32_t t = (uint32_t) (e / channels), ch = (uint32_t) (e % channels), hist = kernel - 1;
+    float acc = 0.0f;
+    for (uint32_t j = 0; j <= hist; ++j) {
+        const int at = (int) t - (int) hist + (int) j;
+        acc += w[(size_t) ch * kernel + j] * (at >= 0 ? in[(size_t) at * channels + ch] : past[(size_t) ch * hist + (hist + at)]);
+    }
+    out[e] = hy_silu(acc);
+}
+
+// The last kernel-1 inputs become the history. One thread per channel, oldest first: a short block shifts in place.
+__global__ void hy_conv_past_kernel(const float* __restrict__ in, float* past, uint32_t channels, uint32_t kernel, uint32_t n) {
+    const uint32_t ch = blockIdx.x * blockDim.x + threadIdx.x, hist = kernel - 1;
+    if (ch >= channels) return;
+    float* p = past + (size_t) ch * hist;
+    for (uint32_t j = 0; j < hist; ++j) {
+        const int at = (int) n - (int) hist + (int) j;
+        p[j] = at >= 0 ? in[(size_t) at * channels + ch] : p[hist + at];
+    }
+}
+
+// One block per value head, one thread per column of its state S. Token by token the rule is
+//     S = decay S;  d = rate (v - k'S);  S += k d';  y = q'S
+// Unrolled over T tokens it only needs k'S and q'S of the state at the start of the group, plus the products between
+// the keys and queries of the group: the state is read once and written once per T tokens, with the same result.
+// INSIDE keeps the state in the block's own memory for the whole launch, where it fits.
+template <int T, bool INSIDE>
+__global__ void hy_state_kernel(const float* __restrict__ mixed, const float* __restrict__ alpha, const float* __restrict__ beta,
+                                const float* __restrict__ dt, const float* __restrict__ a, const float* __restrict__ gate,
+                                const float* __restrict__ norm, float* __restrict__ states, float* __restrict__ core,
+                                uint32_t channels, uint32_t v_heads, uint32_t k_heads, uint32_t n, float eps, bool plain_gate) {
+    static_assert(T % 4 == 0, "four tokens per load");
+    extern __shared__ __align__(16) float sh[];
+    const int s = (int) blockDim.x, h = (int) blockIdx.x, j = (int) threadIdx.x;
+    const uint32_t kh = (uint32_t) h % k_heads;
+    float* KQ = sh;                       // [s][2 T]: row i holds element i of the T keys, then of the T queries
+    float* GK = KQ + 2 * T * s;           // [T][T]    k_later . k_earlier, by earlier token
+    float* GQ = GK + T * T;               // [T][T]    q_later . k_earlier (and same token), by earlier token
+    float* dec = GQ + T * T;              // [T]
+    float* rate = dec + T;                // [T]
+    float* red = rate + T;                // [2 T][8]
+    float* const home = states + (size_t) h * s * s;
+    float* S = INSIDE ? red + 16 * T : home;
+    const float q_scale = rsqrtf((float) s), ridge = (float) s * eps;
+    const int warps = s / 32, wid = j / 32, lane = j % 32;
+
+    if (INSIDE) {
+        #pragma unroll 8
+        for (int i = 0; i < s; ++i) S[i * s + j] = home[i * s + j];
+        __syncthreads();
+    }
+    for (uint32_t t0 = 0; t0 < n; t0 += T) {
+        const int live = (int) min((uint32_t) T, n - t0);
+        float v[T], k[T], q[T];
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float* row = mixed + (size_t) (t0 + (t < live ? t : 0)) * channels;
+            q[t] = row[kh * s + j];
+            k[t] = row[(k_heads + kh) * s + j];
+            v[t] = row[2 * k_heads * s + (size_t) h * s + j];
+        }
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if (t >= live) q[t] = k[t] = v[t] = 0.0f;
+            float qq = q[t] * q[t], kk = k[t] * k[t];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) { qq += __shfl_xor_sync(0xffffffffu, qq, o); kk += __shfl_xor_sync(0xffffffffu, kk, o); }
+            if (lane == 0) { red[t * 8 + wid] = kk; red[(T + t) * 8 + wid] = qq; }
+        }
+        __syncthreads();
+        if (j < T) {
+            const size_t at = (size_t) (t0 + j) * v_heads + h;
+            dec[j] = j < live ? expf(hy_softplus(alpha[at] + dt[h]) * a[h]) : 1.0f;
+            rate[j] = j < live ? hy_sigmoid(beta[at]) : 0.0f;
+        }
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float qq = 0.0f, kk = 0.0f;
+            for (int w = 0; w < warps; ++w) { kk += red[t * 8 + w]; qq += red[(T + t) * 8 + w]; }
+            KQ[j * 2 * T + t] = k[t] * rsqrtf(kk + ridge);
+            KQ[j * 2 * T + T + t] = q[t] * rsqrtf(qq + ridge);
+        }
+        __syncthreads();
+        // Products between tokens: a thread owns an earlier token and four later ones.
+        for (int p = j; p < T * T / 4; p += s) {
+            const int earlier = p / (T / 4), later = p % (T / 4) * 4;
+            float gk[4] = {}, gq[4] = {};
+            #pragma unroll 8
+            for (int i = 0; i < s; ++i) {
+                const float* row = KQ + i * 2 * T;
+                const float ke = row[earlier];
+                const float4 kl = *reinterpret_cast<const float4*>(row + later), ql = *reinterpret_cast<const float4*>(row + T + later);
+                gk[0] += kl.x * ke; gk[1] += kl.y * ke; gk[2] += kl.z * ke; gk[3] += kl.w * ke;
+                gq[0] += ql.x * ke; gq[1] += ql.y * ke; gq[2] += ql.z * ke; gq[3] += ql.w * ke;
+            }
+            *reinterpret_cast<float4*>(GK + earlier * T + later) = make_float4(gk[0], gk[1], gk[2], gk[3]);
+            *reinterpret_cast<float4*>(GQ + earlier * T + later) = make_float4(gq[0], gq[1], gq[2], gq[3]);
+        }
+        __syncthreads();
+
+        float ks[T], qs[T];
+        #pragma unroll
+        for (int t = 0; t < T; ++t) ks[t] = qs[t] = 0.0f;
+        // Eight rows are requested together, so their memory waits overlap.
+        for (int i0 = 0; i0 < s; i0 += 8) {
+            float x[8];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) x[r] = S[(size_t) (i0 + r) * s + j];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const float4* row = reinterpret_cast<const float4*>(KQ + (i0 + r) * 2 * T);
+                #pragma unroll
+                for (int g = 0; g < T / 4; ++g) {
+                    const float4 kr = row[g], qr = row[T / 4 + g];
+                    ks[4 * g] += kr.x * x[r]; ks[4 * g + 1] += kr.y * x[r]; ks[4 * g + 2] += kr.z * x[r]; ks[4 * g + 3] += kr.w * x[r];
+                    qs[4 * g] += qr.x * x[r]; qs[4 * g + 1] += qr.y * x[r]; qs[4 * g + 2] += qr.z * x[r]; qs[4 * g + 3] += qr.w * x[r];
+                }
+            }
+        }
+        // v[] turns into the update of each token, qs[] into its output
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float dc = dec[t];
+            const float d = rate[t] * (v[t] - dc * ks[t]);
+            v[t] = d;
+            qs[t] = dc * qs[t] + GQ[t * T + t] * d;
+            #pragma unroll
+            for (int u = t + 1; u < T; ++u) {
+                ks[u] = dc * ks[u] + GK[t * T + u] * d;
+                qs[u] = dc * qs[u] + GQ[t * T + u] * d;
+            }
+        }
+        float keep = 1.0f;
+        #pragma unroll
+        for (int t = T - 1; t >= 0; --t) { v[t] *= keep; keep *= dec[t]; }
+        for (int i0 = 0; i0 < s; i0 += 8) {
+            float x[8];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) x[r] = S[(size_t) (i0 + r) * s + j];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                x[r] *= keep;
+                const float4* row = reinterpret_cast<const float4*>(KQ + (i0 + r) * 2 * T);
+                #pragma unroll
+                for (int g = 0; g < T / 4; ++g) {
+                    const float4 kr = row[g];
+                    x[r] += kr.x * v[4 * g] + kr.y * v[4 * g + 1] + kr.z * v[4 * g + 2] + kr.w * v[4 * g + 3];
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) S[(size_t) (i0 + r) * s + j] = x[r];
+        }
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float ss = qs[t] * q_scale;
+            ss *= ss;
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+            if (lane == 0) red[t * 8 + wid] = ss;
+        }
+        __syncthreads();
+        for (int t = 0; t < live; ++t) {
+            float ss = 0.0f;
+            for (int w = 0; w < warps; ++w) ss += red[t * 8 + w];
+            const size_t at = ((size_t) (t0 + t) * v_heads + h) * s + j;
+            core[at] = qs[t] * q_scale * rsqrtf(ss / (float) s + eps) * norm[j] * (plain_gate ? hy_sigmoid(gate[at]) : hy_silu(gate[at]));
+        }
+        __syncthreads();
+    }
+    if (INSIDE) {
+        #pragma unroll 8
+        for (int i = 0; i < s; ++i) home[i * s + j] = S[i * s + j];
+    }
+}
+constexpr size_t hy_state_smem(int T, int s, bool inside) {
+    return (size_t) (2 * T * s + 2 * T * T + 18 * T + (inside ? s * s : 0)) * sizeof(float);
+}
+
+// Full attention inputs: one block per (token, head). Queries are normalised, rotated and scaled; the second half of
+// each head of `qg` stays where it is (the output gate).
+__global__ void hy_query_kernel(const float* __restrict__ qg, const float* __restrict__ norm, const float* __restrict__ freq,
+                                float* __restrict__ q, int d, int half, uint32_t pos0, uint32_t heads, float eps, const uint32_t* at_pos) {
+    __shared__ float sh[32];
+    if (at_pos) pos0 = *at_pos;
+    const float* x = qg + (size_t) blockIdx.x * d * 2;
+    float* y = q + (size_t) blockIdx.x * d;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) ss += x[i] * x[i];
+    ss = g4_block_sum(ss, sh);
+    const float m = rsqrtf(ss / (float) d + eps), scale = rsqrtf((float) d), pos = (float) (pos0 + blockIdx.x / heads);
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        float v = x[i] * m * norm[i];
+        if (i < 2 * half) {
+            const int f = i % half, o = i < half ? i + half : i - half;
+            float sn, cs;
+            sincosf(pos * freq[f], &sn, &cs);
+            const float other = x[o] * m * norm[o];
+            v = i < half ? v * cs - other * sn : v * cs + other * sn;
+        }
+        y[i] = v * scale;
+    }
+}
+
+__global__ void hy_store_kernel(const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ norm,
+                                const float* __restrict__ freq, __half* __restrict__ kc, __half* __restrict__ vc, int d, int half,
+                                uint32_t pos0, uint32_t heads, float eps, const uint32_t* at_pos) {
+    __shared__ float sh[32];
+    if (at_pos) pos0 = *at_pos;
+    const size_t at = (size_t) blockIdx.x * d;
+    const float* x = k + at;
+    __half* kd = kc + (size_t) pos0 * heads * d + at;
+    __half* vd = vc + (size_t) pos0 * heads * d + at;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) ss += x[i] * x[i];
+    ss = g4_block_sum(ss, sh);
+    const float m = rsqrtf(ss / (float) d + eps), pos = (float) (pos0 + blockIdx.x / heads);
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        float r = x[i] * m * norm[i];
+        if (i < 2 * half) {
+            const int f = i % half, o = i < half ? i + half : i - half;
+            float sn, cs;
+            sincosf(pos * freq[f], &sn, &cs);
+            const float other = x[o] * m * norm[o];
+            r = i < half ? r * cs - other * sn : r * cs + other * sn;
+        }
+        kd[i] = __float2half(r);
+        vd[i] = __float2half(v[at + i]);
+    }
+}
+
+// kHyQ consecutive queries of one head against every position up to their own. The softmax is kept running: the
+// largest score so far, the sum of weights and the weighted values are rescaled whenever the maximum moves.
+__global__ void __launch_bounds__(256) hy_attn_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
+                                const __half* __restrict__ vc, const float* __restrict__ qg, float* __restrict__ out, int d,
+                                uint32_t heads, uint32_t kv_heads, uint32_t pos0, uint32_t n, const uint8_t* mask,
+                                uint32_t stride, uint32_t pool) {
+    extern __shared__ float sh[];
+    float* Q = sh;                                    // [kHyQ][d]
+    float* sc = Q + kHyQ * d;                         // [kHyQ][kHyChunk]
+    float* top = sc + kHyQ * kHyChunk;                // [kHyQ]
+    float* sum = top + kHyQ;                          // [kHyQ]
+    float* fac = sum + kHyQ;                          // [kHyQ]
+    __half* KV = reinterpret_cast<__half*>(fac + kHyQ); // [kHyChunk][d]
+    const uint32_t h = blockIdx.x, t0 = blockIdx.y * kHyQ, kvh = h / (heads / kv_heads);
+    const int id = (int) threadIdx.x, cells = kHyQ * d;
+    float acc[16];                                    // the outputs this thread owns (d <= 256)
+    const int own = (cells + 255) / 256;
+    for (int c = 0; c < own; ++c) acc[c] = 0.0f;
+    for (int i = id; i < cells; i += 256) {
+        const uint32_t t = t0 + i / d;
+        Q[i] = t < n ? q[((size_t) t * heads + h) * d + i % d] : 0.0f;
+    }
+    if (id < kHyQ) { top[id] = -3.0e38f; sum[id] = 0.0f; }
+    __syncthreads();
+    const uint32_t last = min(t0 + kHyQ, n) + pos0;   // one past the last position any of them reads
+    for (uint32_t p0 = 0; p0 < last; p0 += kHyChunk) {
+        for (int i = id; i < kHyChunk * d; i += 256) {
+            const uint32_t p = p0 + i / d;
+            KV[i] = p < last ? kc[((size_t) p * kv_heads + kvh) * d + i % d] : __half{};
+        }
+        __syncthreads();
+        for (int i = id; i < kHyQ * kHyChunk; i += 256) {
+            const int t = i / kHyChunk, p = i % kHyChunk;
+            float dot = 0.0f;
+            const float* qt = Q + t * d;
+            const __half2* kp = reinterpret_cast<const __half2*>(KV + p * d);
+            #pragma unroll 8
+            for (int e = 0; e < d / 2; ++e) {
+                const float2 k2 = __half22float2(kp[e]);
+                dot += qt[2 * e] * k2.x + qt[2 * e + 1] * k2.y;
+            }
+            bool seen = p0 + p <= pos0 + t0 + t && t0 + t < n;
+            if (mask && seen) seen = mask[(size_t) (t0 + t) * stride + (p0 + p) / pool] != 0;
+            sc[i] = seen ? dot : -3.0e38f;
+        }
+        __syncthreads();
+        if (id < kHyQ) {
+            float m = top[id];
+            for (int p = 0; p < kHyChunk; ++p) m = fmaxf(m, sc[id * kHyChunk + p]);
+            const float f = top[id] < -1.0e38f ? 0.0f : expf(top[id] - m);   // nothing read yet: nothing to rescale
+            float s = sum[id] * f;
+            for (int p = 0; p < kHyChunk; ++p) {
+                const float w = sc[id * kHyChunk + p] < -1.0e38f ? 0.0f : expf(sc[id * kHyChunk + p] - m);
+                sc[id * kHyChunk + p] = w;
+                s += w;
+            }
+            top[id] = m;
+            sum[id] = s;
+            fac[id] = f;
+        }
+        for (int i = id; i < kHyChunk * d; i += 256) {
+            const uint32_t p = p0 + i / d;
+            KV[i] = p < last ? vc[((size_t) p * kv_heads + kvh) * d + i % d] : __half{};
+        }
+        __syncthreads();
+        for (int c = 0, i = id; i < cells; i += 256, ++c) {
+            const int t = i / d, e = i % d;
+            float v = acc[c] * fac[t];
+            #pragma unroll 8
+            for (int p = 0; p < kHyChunk; ++p) v += sc[t * kHyChunk + p] * __half2float(KV[p * d + e]);
+            acc[c] = v;
+        }
+        __syncthreads();
+    }
+    for (int c = 0, i = id; i < cells; i += 256, ++c) {
+        const uint32_t t = t0 + i / d;
+        if (t >= n) continue;
+        const size_t head = (size_t) t * heads + h;
+        out[head * d + i % d] = acc[c] / sum[i / d] * hy_sigmoid(qg[head * d * 2 + d + i % d]);
+    }
+}
+constexpr size_t hy_attn_smem(int d) {
+    return (size_t) (kHyQ * d + kHyQ * kHyChunk + 3 * kHyQ) * sizeof(float) + (size_t) kHyChunk * d * sizeof(__half);
+}
+
+// One query: the cached positions are split in parts of kHyPart, each with its own softmax, joined by the kernel after it.
+constexpr int kHyPart = 128;
+__global__ void __launch_bounds__(256) hy_part_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
+                                const __half* __restrict__ vc, float* __restrict__ part, float* __restrict__ part_max, int d,
+                                uint32_t group, uint32_t kv_heads, const uint32_t* at_pos, const uint8_t* mask, uint32_t pool) {
+    __shared__ float qs[256], sc[2][kHyPart], top[8];
+    const uint32_t h = blockIdx.x, p = blockIdx.y, first = p * kHyPart, span = *at_pos + 1;
+    if (first >= span) return;
+    const int count = (int) min((uint32_t) kHyPart, span - first), id = (int) threadIdx.x, at = id % kHyPart, side = id / kHyPart;
+    const size_t row = (size_t) kv_heads * d, base = first * row + (size_t) (h / group) * d;
+    if (id < d) qs[id] = q[(size_t) h * d + id];
+    __syncthreads();
+    float dot = 0.0f;
+    if (at < count) {
+        const __half2* k = reinterpret_cast<const __half2*>(kc + base + at * row + side * (d / 2));
+        const float* qh = qs + side * (d / 2);
+        #pragma unroll 8
+        for (int e = 0; e < d / 4; ++e) {
+            const float2 v = __half22float2(k[e]);
+            dot += v.x * qh[2 * e] + v.y * qh[2 * e + 1];
+        }
+    }
+    sc[side][at] = dot;
+    __syncthreads();
+    const bool seen = at < count && (!mask || mask[(first + at) / pool]);
+    float score = seen ? sc[0][at] + sc[1][at] : -3.0e38f, best = score;
+    for (int o = 16; o > 0; o >>= 1) best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, o));
+    if (id % 32 == 0) top[id / 32] = best;
+    __syncthreads();
+    best = fmaxf(fmaxf(top[0], top[1]), fmaxf(top[2], top[3]));
+    __syncthreads();
+    score = seen ? expf(score - best) : 0.0f;
+    if (side == 0) sc[0][at] = score;
+    float sum = score;
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (id % 32 == 0) top[id / 32] = sum;
+    __syncthreads();
+    const size_t slot = (size_t) p * (gridDim.x) + h;
+    if (id == 0) { part_max[2 * slot] = best; part_max[2 * slot + 1] = top[0] + top[1] + top[2] + top[3]; }
+    if (id >= d) return;
+    float acc = 0.0f;
+    #pragma unroll 8
+    for (int i = 0; i < kHyPart; ++i) if (i < count) acc += sc[0][i] * __half2float(vc[base + i * row + id]);
+    part[slot * d + id] = acc;
+}
+__global__ void hy_join_kernel(const float* __restrict__ part, const float* __restrict__ part_max, const float* __restrict__ qg,
+                               float* __restrict__ out, int d, const uint32_t* at_pos) {
+    const int e = (int) threadIdx.x, parts = (int) (*at_pos / kHyPart) + 1;
+    const size_t h = blockIdx.x, heads = gridDim.x;
+    if (e >= d) return;
+    float best = -3.0e38f, acc = 0.0f, sum = 0.0f;
+    for (int p = 0; p < parts; ++p) best = fmaxf(best, part_max[2 * (p * heads + h)]);
+    for (int p = 0; p < parts; ++p) {
+        const size_t slot = p * heads + h;
+        const float w = expf(part_max[2 * slot] - best);
+        acc += w * part[slot * d + e];
+        sum += w * part_max[2 * slot + 1];
+    }
+    out[h * d + e] = acc / sum * hy_sigmoid(qg[h * d * 2 + d + e]);
+}
+
+__global__ void hy_gate_kernel(float* __restrict__ out, const float* __restrict__ qg, int d, int cells) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < cells; i += gridDim.x * blockDim.x)
+        out[i] *= hy_sigmoid(qg[(size_t) (i / d) * d * 2 + d + i % d]);
+}
+__global__ void hy_silu_mul_kernel(float* __restrict__ up, const float* __restrict__ gate, size_t cells) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < cells) up[i] *= hy_silu(gate[i]);
+}
+__global__ void hy_add_kernel(float* __restrict__ x, const float* __restrict__ y, size_t cells) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < cells) x[i] += y[i];
+}
+
+// The last matrix in two steps, when only the largest logits matter. Step one reads the top two bits of every weight and
+// bounds each logit: what the other four bits add is a sum of many small terms, whose spread is computed row by row.
+// Step two runs the exact product on the rows whose upper bound reaches the k-th best lower bound. Everything else
+// is out by more than kHySigmas standard deviations.
+constexpr float kHySigmas = 7.0f;
+constexpr uint32_t kHyCandidates = 16384;
+constexpr int kHyBins = 256;            // of 1/8 of a logit
+
+__global__ void hy_head_split_kernel(const uint8_t* __restrict__ w, uint8_t* __restrict__ bits, uint8_t* __restrict__ scales,
+                                     __half* __restrict__ d, size_t blocks) {
+    const size_t b = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= blocks) return;
+    const uint8_t* in = w + b * 210;
+    for (int i = 0; i < 64; ++i) bits[b * 64 + i] = in[128 + i];
+    for (int i = 0; i < 16; ++i) scales[b * 16 + i] = in[192 + i];
+    d[b] = *reinterpret_cast<const __half*>(in + 208);
+}
+
+__global__ void hy_head_guess_kernel(const uint8_t* __restrict__ bits, const int8_t* __restrict__ scales, const __half* __restrict__ d,
+                                     const int8_t* __restrict__ xq, const float* __restrict__ xs, uint32_t n_super, uint32_t rows,
+                                     float* __restrict__ low, float* __restrict__ high) {
+    constexpr int R = 4;
+    const uint32_t row0 = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * R, lane = threadIdx.x % 32;
+    if (row0 >= rows) return;
+    float acc[R] = {}, var[R] = {};
+    for (uint32_t b = lane; b < n_super * 8; b += 32) {
+        const uint32_t sup = b >> 3, half = (b & 7) >> 2, g = b & 3;
+        const int4* a4 = reinterpret_cast<const int4*>(xq + b * 32);
+        const int4 a0 = a4[0], a1 = a4[1];
+        const int a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+        int sum[2] = {}, energy[2] = {};
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            sum[k >> 2] = desireeia_dp4a(0x01010101, a[k], sum[k >> 2]);
+            energy[k >> 2] = desireeia_dp4a(a[k], a[k], energy[k >> 2]);
+        }
+        #pragma unroll
+        for (int q = 0; q < R; ++q) {
+            const uint32_t row = min(row0 + q, rows - 1);
+            const size_t at = (size_t) row * n_super + sup;
+            const int4* h4 = reinterpret_cast<const int4*>(bits + at * 64 + half * 32);
+            const int4 h0 = h4[0], h1 = h4[1];
+            const int hs[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+            int dot[2] = {};
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) dot[k >> 2] = desireeia_dp4a((hs[k] >> (2 * g)) & 0x03030303, a[k], dot[k >> 2]);
+            const char2 sc = *reinterpret_cast<const char2*>(scales + at * 16 + half * 8 + g * 2);
+            const float m = xs[b] * __half2float(d[at]), s0 = m * (float) sc.x, s1 = m * (float) sc.y;
+            // weight = 16 high + low - 32, low taken as its mean 7.5 (variance 21.25)
+            acc[q] += s0 * (16.0f * (float) dot[0] - 24.5f * (float) sum[0]) + s1 * (16.0f * (float) dot[1] - 24.5f * (float) sum[1]);
+            var[q] += s0 * s0 * (float) energy[0] + s1 * s1 * (float) energy[1];
+        }
+    }
+    #pragma unroll
+    for (int q = 0; q < R; ++q) {
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            acc[q] += __shfl_xor_sync(0xffffffffu, acc[q], o);
+            var[q] += __shfl_xor_sync(0xffffffffu, var[q], o);
+        }
+        if (lane == 0 && row0 + q < rows) {
+            const float spread = kHySigmas * sqrtf(21.25f * var[q]);
+            low[row0 + q] = acc[q] - spread;
+            high[row0 + q] = acc[q] + spread;
+        }
+    }
+}
+
+// work: [0] candidates found, [1..kHyBins] histogram of the lower bounds below the best one. tops: [grid] and the bar.
+__global__ void hy_head_top_kernel(const float* __restrict__ low, uint32_t rows, float* __restrict__ tops) {
+    float best = -3.0e38f;
+    __shared__ float sh[8];
+    for (uint32_t i = blockIdx.x * 256 + threadIdx.x; i < rows; i += gridDim.x * 256) best = fmaxf(best, low[i]);
+    for (int o = 16; o > 0; o >>= 1) best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, o));
+    if (threadIdx.x % 32 == 0) sh[threadIdx.x / 32] = best;
+    __syncthreads();
+    if (threadIdx.x) return;
+    for (int i = 1; i < 8; ++i) best = fmaxf(best, sh[i]);
+    tops[1 + blockIdx.x] = best;
+}
+__global__ void hy_head_clear_kernel(float* tops, int blocks, uint32_t* work) {
+    __shared__ float sh[256];
+    sh[threadIdx.x] = (int) threadIdx.x < blocks ? tops[1 + threadIdx.x] : -3.0e38f;
+    work[1 + threadIdx.x] = 0;
+    __syncthreads();
+    if (threadIdx.x) return;
+    float best = sh[0];
+    for (int i = 1; i < blocks; ++i) best = fmaxf(best, sh[i]);
+    tops[0] = best;
+    work[0] = 0;
+}
+__global__ void hy_head_count_kernel(const float* __restrict__ low, uint32_t rows, const float* __restrict__ tops, uint32_t* work) {
+    const float best = tops[0];
+    for (uint32_t i = blockIdx.x * 256 + threadIdx.x; i < rows; i += gridDim.x * 256) {
+        const float gap = (best - low[i]) * 8.0f;
+        if (gap < (float) kHyBins) atomicAdd(&work[1 + (int) gap], 1u);
+    }
+}
+__global__ void hy_head_bar_kernel(float* tops, const uint32_t* work, const uint32_t* wanted) {
+    __shared__ uint32_t sh[256];
+    sh[threadIdx.x] = work[1 + threadIdx.x];
+    __syncthreads();
+    if (threadIdx.x) return;
+    uint32_t seen = 0;
+    int b = 0;
+    while (b < kHyBins && (seen += sh[b]) < *wanted) ++b;
+    tops[0] = b < kHyBins ? tops[0] - (float) (b + 1) / 8.0f : -3.0e38f;
+}
+__global__ void hy_head_pick_kernel(const float* __restrict__ high, uint32_t rows, const float* __restrict__ tops, uint32_t* work,
+                                    uint32_t* __restrict__ ids) {
+    const float bar = tops[0];
+    for (uint32_t i = blockIdx.x * 256 + threadIdx.x; i < rows; i += gridDim.x * 256) {
+        if (high[i] < bar) continue;
+        const uint32_t at = atomicAdd(&work[0], 1u);
+        if (at < kHyCandidates) ids[at] = i;
+    }
+}
+__global__ void hy_head_exact_kernel(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xs,
+                                     uint32_t n_super, const uint32_t* __restrict__ work, const uint32_t* __restrict__ ids,
+                                     float* __restrict__ values) {
+    const uint32_t at = blockIdx.x * blockDim.y + threadIdx.y;
+    if (at >= min(work[0], kHyCandidates)) return;
+    q6k_row_group(w + (size_t) ids[at] * n_super * 210, xq, xs, n_super, 1, values + at, nullptr, 0);
+}
+
+// Two matrices the file joined, side by side in every row of `in`.
+__global__ void hy_split_kernel(const float* __restrict__ in, float* __restrict__ a, float* __restrict__ b, uint32_t na, uint32_t nb, size_t cells) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cells) return;
+    const size_t t = i / (na + nb), j = i % (na + nb);
+    if (j < na) a[t * na + j] = in[i];
+    else b[t * nb + j - na] = in[i];
+}
+// Float matrices are small: one block per output.
+__global__ void hy_float_kernel(const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, uint32_t rows, uint32_t cols) {
+    __shared__ float sh[32];
+    const float *wr = w + (size_t) blockIdx.x * cols, *xt = x + (size_t) blockIdx.y * cols;
+    float v = 0.0f;
+    for (uint32_t i = threadIdx.x; i < cols; i += blockDim.x) v += wr[i] * xt[i];
+    v = g4_block_sum(v, sh);
+    if (threadIdx.x == 0) y[(size_t) blockIdx.y * rows + blockIdx.x] = v;
+}
+
+inline unsigned hy_grid(size_t cells) { return (unsigned) ((cells + 255) / 256); }
+
+struct HyDevMix { HyMix m; float* norm = nullptr; };
+struct HyDevLayer {
+    HyLayer m;
+    HyDevMix attn_mix, ffn_mix;
+    float *index_q_norm = nullptr, *index_k_norm = nullptr, *ngram_norm_key = nullptr, *ngram_norm_query = nullptr,
+          *ngram_norm_conv = nullptr, *ngram_conv = nullptr;
+    float *index_raw = nullptr, *index_pooled = nullptr;    // grow with the cache
+    size_t ngram_at = 0;                              // offset in the state arena
+    float *attn_norm = nullptr, *ffn_norm = nullptr, *conv = nullptr, *dt = nullptr, *a = nullptr, *ssm_norm = nullptr,
+          *q_norm = nullptr, *k_norm = nullptr;
+    size_t past_at = 0, state_at = 0;                 // offsets in the state arena
+    __half *kc = nullptr, *vc = nullptr;
+};
+
+} // namespace
+
+struct HyDev {
+    HyConfig c;
+    std::vector<HyDevLayer> layers;
+    std::vector<void*> owned;
+    HyMat head;
+    float *out_norm = nullptr, *freq = nullptr;
+    float* arena = nullptr;                           // recurrent state of every layer
+    size_t arena_floats = 0;
+    std::vector<float*> saved;                        // copies of the arena, by slot
+    size_t kv_cap = 0;
+    // activations of a block
+    size_t cap = 0;
+    float *x = nullptr, *h = nullptr, *y = nullptr, *w1 = nullptr, *w2 = nullptr, *w3 = nullptr, *w4 = nullptr, *w5 = nullptr,
+          *logits = nullptr, *part = nullptr, *part_max = nullptr;
+    uint32_t* at_pos = nullptr;                       // position of the token being decoded
+    cudaGraphExec_t one[2] = {};                      // the whole pass for one token, recorded once; [1] with the short head
+    // short head (see hy_head_guess_kernel)
+    uint8_t *head_bits = nullptr, *head_scales = nullptr;
+    __half* head_d = nullptr;
+    float *low = nullptr, *high = nullptr, *tops = nullptr, *values = nullptr;
+    uint32_t *work = nullptr, *ids = nullptr;
+    std::vector<uint32_t> host_ids;
+    std::vector<float> host_values;
+    bool state_inside = false;
+    // Where to copy the recurrent state on the way through a block: after its first `cut` tokens, into `copy`.
+    size_t cut = 0;
+    float* copy = nullptr;
+    int8_t* xq = nullptr;
+    float* xs = nullptr;
+    int32_t* xsum = nullptr;
+    size_t max_cols = 0;
+    bool quantized = false;                           // xq holds the current input
+    bool converted = false;                           // so does the tensor-core input
+
+    // Frees something that is only there for speed. False when nothing is left.
+    virtual bool give_memory() { return false; }
+    template <typename T>
+    bool claim_memory(T** p, size_t bytes) {
+        while (cudaMalloc((void**) p, bytes) != cudaSuccess) {
+            *p = nullptr;
+            cudaGetLastError();
+            if (!give_memory()) return false;
+        }
+        return true;
+    }
+
+    virtual void drop_graph() { for (auto& g : one) { if (g) cudaGraphExecDestroy(g); g = nullptr; } }
+    void free_block() {
+        drop_graph();
+        for (float** p : {&x, &h, &y, &w1, &w2, &w3, &w4, &w5, &xs}) { if (*p) cudaFree(*p); *p = nullptr; }
+        if (xq) cudaFree(xq);
+        if (xsum) cudaFree(xsum);
+        xq = nullptr; xsum = nullptr; cap = 0;
+    }
+    virtual ~HyDev() {
+        slot_use(0);
+        cudaDeviceSynchronize();
+        free_block();
+        for (void* p : owned) cudaFree(p);
+        for (float* p : saved) if (p) cudaFree(p);
+        for (HyDevLayer& l : layers) for (void* p : {(void*) l.kc, (void*) l.vc, (void*) l.index_raw, (void*) l.index_pooled}) if (p) cudaFree(p);
+        if (arena) cudaFree(arena);
+        if (logits) cudaFree(logits);
+        for (float* p : {part, part_max}) if (p) cudaFree(p);
+        if (at_pos) cudaFree(at_pos);
+    }
+    size_t channels() const { return (size_t) c.state_size * c.k_heads * 2 + c.inner; }
+
+    // positions attention may read: one byte per block of c.pool positions, a row of mask_stride per token. null: all.
+    const uint8_t* mask = nullptr;
+    uint32_t mask_stride = 0;
+
+    virtual bool reserve(size_t n) {
+        n = (n + 127) / 128 * 128;                    // the products write whole tiles
+        if (n <= cap) return true;
+        free_block();
+        const size_t flat = (size_t) c.streams * c.n_embd;
+        const size_t wide = std::max({(size_t) c.n_ff, channels() + (c.streams ? c.inner : 0), (size_t) c.n_head * c.head_dim * 2, flat,
+                                      (size_t) c.n_expert});
+        max_cols = std::max({(size_t) c.n_ff, (size_t) c.inner, (size_t) c.n_head * c.head_dim, (size_t) c.n_embd, flat, (size_t) c.mix_rank});
+        auto al = [&](float** p, size_t cells) { return cudaMalloc(p, cells * sizeof(float)) == cudaSuccess; };
+        const bool ok = al(&x, n * c.n_embd) && al(&h, n * c.n_embd) && al(&y, n * c.n_embd) && al(&w1, n * wide) &&
+                        al(&w2, n * wide) && al(&w3, n * wide) && al(&w4, n * wide) && al(&w5, n * wide) &&
+                        al(&xs, n * (max_cols / 32)) && cudaMalloc(&xq, n * max_cols) == cudaSuccess &&
+                        cudaMalloc(&xsum, n * (max_cols / 32) * sizeof(int32_t)) == cudaSuccess;
+        if (!ok) { free_block(); return false; }
+        cap = n;
+        wide_cells = n * wide;
+        return true;
+    }
+    size_t wide_cells = 0;                            // floats in each of w1 to w5
+
+    bool reserve_kv(size_t positions, size_t used, cudaStream_t s) {
+        if (positions <= kv_cap) return true;
+        const size_t want = std::max<size_t>({positions, kv_cap * 2, 1024}), row = (size_t) c.n_head_kv * c.head_dim;
+        for (HyDevLayer& l : layers) {
+            if (l.m.recurrent) continue;
+            for (__half** p : {&l.kc, &l.vc}) {
+                __half* bigger = nullptr;
+                if (!claim_memory(&bigger, want * row * sizeof(__half))) return false;
+                if (*p && used) cudaMemcpyAsync(bigger, *p, used * row * sizeof(__half), cudaMemcpyDeviceToDevice, s);
+                cudaStreamSynchronize(s);
+                if (*p) cudaFree(*p);
+                *p = bigger;
+            }
+            if (!l.m.index_k_norm) continue;
+            for (float** p : {&l.index_raw, &l.index_pooled}) {
+                const size_t each = p == &l.index_raw ? 1 : c.pool;
+                float* bigger = nullptr;
+                if (!claim_memory(&bigger, (want / each + 1) * c.idx_dim * sizeof(float))) return false;
+                if (*p && used) cudaMemcpyAsync(bigger, *p, used / each * c.idx_dim * sizeof(float), cudaMemcpyDeviceToDevice, s);
+                cudaStreamSynchronize(s);
+                if (*p) cudaFree(*p);
+                *p = bigger;
+            }
+        }
+        kv_cap = want;
+        drop_graph();
+        for (float** p : {&part, &part_max}) { if (*p) cudaFree(*p); *p = nullptr; }
+        const size_t cells = (size_t) c.n_head * (want / kHyPart + 1);
+        return claim_memory(&part, cells * c.head_dim * sizeof(float)) && claim_memory(&part_max, cells * 2 * sizeof(float));
+    }
+
+    void input() { quantized = converted = false; }   // the next product reads a new activation
+
+    // y [n][rows] = in [n][cols] x m
+    bool mm(const HyMat& m, const float* in, size_t n, float* out, cudaStream_t s) {
+        if (n >= 8 && tc_supported(m.format, m.cols, m.rows) &&
+            tc_prepare(kTcBatchSlot, m.format, m.w, m.scale, m.rows, m.cols, s) &&
+            tc_gemm(kTcBatchSlot, in, m.cols, m.rows, (uint32_t) n, out, converted, s)) {
+            converted = true;
+            return true;
+        }
+        if (m.format == DESIREEIA_CUDA_FMT_F32) {
+            hy_float_kernel<<<dim3(m.rows, (unsigned) n), 256, 0, s>>>(static_cast<const float*>(m.w), in, out, m.rows, m.cols);
+            return true;
+        }
+        const size_t nb = m.cols / 32;
+        if (!quantized) {
+            quantize_q8_0_kernel<<<(unsigned) (n * nb), 32, 0, s>>>(in, n * m.cols, xq, xs, xsum);
+            quantized = true;
+        }
+        if (m.format == 0 && n > 1) {
+            const dim3 grid((unsigned) ((m.rows + kMatmulQ80Warps - 1) / kMatmulQ80Warps), (unsigned) ((n + 7) / 8));
+            matmul_q8_0_batch_kernel<kMatmulQ80Warps, 8><<<grid, dim3(DESIREEIA_CUDA_WARP, kMatmulQ80Warps), 0, s>>>(
+                static_cast<const int8_t*>(m.w), static_cast<const __half*>(m.scale), xq, xs, nb, m.rows, (uint32_t) n, out);
+            return true;
+        }
+        for (size_t t = 0; t < n; ++t) {
+            if (m.format == 0) {
+                launch_matmul_q8_0(static_cast<const int8_t*>(m.w), static_cast<const __half*>(m.scale), xq + t * m.cols,
+                                   xs + t * nb, nb, m.rows, out + t * m.rows, s);
+            } else {
+                launch_matmul_kquant(m.format, static_cast<const uint8_t*>(m.w), xq + t * m.cols, xs + t * nb, xsum + t * nb,
+                                     m.cols, m.rows, out + t * m.rows, nullptr, s);
+            }
+        }
+        return true;
+    }
+
+    // Products of the same input; one token at a time they share a launch when their formats allow it.
+    bool mm_group(const HyMat* const* ms, float* const* outs, int count, size_t n, cudaStream_t s) {
+        KQuantGroupDesc g{};
+        bool same = n == 1 && count <= 4;
+        for (int i = 0; i < count && same; ++i) {
+            g.w[i] = static_cast<const uint8_t*>(ms[i]->w);
+            g.y[i] = outs[i];
+            g.rows[i] = ms[i]->rows;
+            g.fmt[i] = ms[i]->format;
+            same = ms[i]->cols % 256 == 0 && ms[i]->format != DESIREEIA_CUDA_FMT_F32;
+        }
+        g.n = count;
+        if (same) {
+        // group
+            if (!quantized) {
+                quantize_q8_0_kernel<<<ms[0]->cols / 32, 32, 0, s>>>(h, ms[0]->cols, xq, xs, xsum);
+                quantized = true;
+            }
+            if (launch_matmul_kquant_mixed_group(g, xq, xs, xsum, ms[0]->cols, s)) return true;
+        }
+        for (int i = 0; i < count; ++i) if (!mm(*ms[i], h, n, outs[i], s)) return false;
+        return true;
+    }
+
+    bool recurrent(HyDevLayer& l, size_t n, cudaStream_t s) {
+        const size_t ch = channels();
+        if (l.m.joined) {
+            const size_t gates = n * c.v_heads * 2;
+            if (!mm(l.m.qkv, h, n, w3, s) || !mm(l.m.beta, h, n, y, s)) return false;
+            hy_split_kernel<<<hy_grid(n * (ch + c.inner)), 256, 0, s>>>(w3, w1, w2, (uint32_t) ch, c.inner, n * (ch + c.inner));
+            hy_split_kernel<<<hy_grid(gates), 256, 0, s>>>(y, w4, w5, c.v_heads, c.v_heads, gates);
+        } else {
+            const HyMat* const ms[2] = {&l.m.qkv, &l.m.z};
+            float* const outs[2] = {w1, w2};
+            if (!mm_group(ms, outs, 2, n, s) || !mm(l.m.beta, h, n, w4, s) || !mm(l.m.alpha, h, n, w5, s)) return false;
+        }
+        float* past = arena + l.past_at;
+        // conv
+        hy_conv_kernel<<<hy_grid(n * ch), 256, 0, s>>>(w1, past, l.conv, w3, (uint32_t) ch, c.conv_kernel, (uint32_t) n);
+        if (copy) {
+            cudaMemcpyAsync(copy + l.past_at, past, ch * (c.conv_kernel - 1) * sizeof(float), cudaMemcpyDeviceToDevice, s);
+            hy_conv_past_kernel<<<hy_grid(ch), 256, 0, s>>>(w1, copy + l.past_at, (uint32_t) ch, c.conv_kernel, (uint32_t) cut);
+        }
+        hy_conv_past_kernel<<<hy_grid(ch), 256, 0, s>>>(w1, past, (uint32_t) ch, c.conv_kernel, (uint32_t) n);
+        // state
+        const int st = (int) c.state_size;
+        float* state = arena + l.state_at;
+        auto tokens = [&](size_t from, size_t count) {
+            auto run = [&](auto kern, int T, bool inside) {
+                kern<<<c.v_heads, st, hy_state_smem(T, st, inside), s>>>(
+                    w3 + from * ch, w5 + from * c.v_heads, w4 + from * c.v_heads, l.dt, l.a, w2 + from * c.inner, l.ssm_norm, state,
+                    w1 + from * c.inner, (uint32_t) ch, c.v_heads, c.k_heads, (uint32_t) count, c.eps, c.streams > 0);
+            };
+            if (count <= 4) run(hy_state_kernel<4, false>, 4, false);
+            else if (state_inside && count > kHyTok) run(hy_state_kernel<kHyTok, true>, kHyTok, true);
+            else run(hy_state_kernel<kHyTok, false>, kHyTok, false);
+        };
+        if (copy) {
+            tokens(0, cut);
+            cudaMemcpyAsync(copy + l.state_at, state, (size_t) c.v_heads * st * st * sizeof(float), cudaMemcpyDeviceToDevice, s);
+            tokens(cut, n - cut);
+        } else {
+            tokens(0, n);
+        }
+        // state end
+        input();
+        return mm(l.m.out, w1, n, y, s);
+    }
+
+    // The tensor-core attention of the dense models. It works in powers of two, hence the factor.
+    bool attention_tc(HyDevLayer& l, size_t n, size_t past, cudaStream_t s) {
+        static const bool on = std::getenv("DESIREEIA_CUDA_NO_TENSOR_CORES") == nullptr && cuda_sm_major() >= 8;
+        const uint32_t hpk = c.n_head / c.n_head_kv, q_dim = c.n_head * c.head_dim;
+        if (!on) return false;
+        auto run = [&](auto launch) {
+            return launch(w4, l.kc, l.vc, w5, hpk, c.n_head_kv, q_dim, (uint32_t) past, (uint32_t) n, 0u, 1.4426950408889634f, s, nullptr);
+        };
+        if (c.head_dim == 64) return run(attention_prefill_fa16_launch<64>);
+        if (c.head_dim == 128) return run(attention_prefill_fa16_launch<128>);
+        if (c.head_dim == 256) return run(attention_prefill_fa16_launch<256>);
+        return false;
+    }
+
+    bool attention(HyDevLayer& l, size_t n, size_t past, cudaStream_t s) {
+        const int d = (int) c.head_dim, half = (int) c.n_rot / 2;
+        const HyMat* const ms[3] = {&l.m.q, &l.m.k, &l.m.v};
+        float* const outs[3] = {w1, w2, w3};
+        if (!mm_group(ms, outs, 3, n, s)) return false;
+        // attn
+        hy_query_kernel<<<(unsigned) (n * c.n_head), 128, 0, s>>>(w1, l.q_norm, freq, w4, d, half, (uint32_t) past, c.n_head, c.eps, n == 1 ? at_pos : nullptr);
+        hy_store_kernel<<<(unsigned) (n * c.n_head_kv), 128, 0, s>>>(w2, w3, l.k_norm, freq, l.kc, l.vc, d, half, (uint32_t) past,
+                                                                     c.n_head_kv, c.eps, n == 1 ? at_pos : nullptr);
+        if (n == 1) {
+            hy_part_kernel<<<dim3(c.n_head, (unsigned) ((kv_cap + kHyPart - 1) / kHyPart)), 256, 0, s>>>(
+                w4, l.kc, l.vc, part, part_max, d, c.n_head / c.n_head_kv, c.n_head_kv, at_pos, mask, c.pool);
+            hy_join_kernel<<<c.n_head, 256, 0, s>>>(part, part_max, w1, w5, d, at_pos);
+        } else if (!mask && attention_tc(l, n, past, s)) {
+            hy_gate_kernel<<<hy_grid(n * c.n_head * d), 256, 0, s>>>(w5, w1, d, (int) (n * c.n_head * d));
+        } else {
+            hy_attn_kernel<<<dim3(c.n_head, (unsigned) ((n + kHyQ - 1) / kHyQ)), 256, hy_attn_smem(d), s>>>(
+                w4, l.kc, l.vc, w1, w5, d, c.n_head, c.n_head_kv, (uint32_t) past, (uint32_t) n, mask, mask_stride, c.pool);
+        }
+        // attn end
+        input();
+        return mm(l.m.out, w5, n, y, s);
+    }
+
+    // Only for heads in Q6_K, and only while memory is plentiful: it duplicates a third of the matrix.
+    void prepare_short_head(cudaStream_t s) {
+        size_t free_b = 0, total_b = 0;
+        const size_t blocks = (size_t) head.rows * (head.cols / 256);
+        if (std::getenv("DESIREEIA_CUDA_FULL_HEAD") || head.format != DESIREEIA_CUDA_FMT_Q6_K || head.rows < 32768 ||
+            cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < blocks * 82 + ((size_t) 1 << 30)) return;
+        auto al = [&](auto** p, size_t bytes) {
+            if (cudaMalloc((void**) p, bytes) != cudaSuccess) { *p = nullptr; return false; }
+            owned.push_back(*p);
+            return true;
+        };
+        if (!al(&head_scales, blocks * 16) || !al(&head_d, blocks * 2) || !al(&low, head.rows * 4) || !al(&high, head.rows * 4) ||
+            !al(&tops, 257 * 4) || !al(&values, kHyCandidates * 4) || !al(&work, (kHyBins + 1) * 4) || !al(&ids, kHyCandidates * 4) ||
+            !al(&head_bits, blocks * 64)) {
+            head_bits = nullptr;
+            cudaGetLastError();
+            return;
+        }
+        hy_head_split_kernel<<<hy_grid(blocks), 256, 0, s>>>(static_cast<const uint8_t*>(head.w), head_bits, head_scales, head_d, blocks);
+        host_ids.resize(kHyCandidates);
+        host_values.resize(kHyCandidates);
+    }
+
+    void short_head(cudaStream_t s) {                 // reads xq, the quantized output of the last norm
+        const uint32_t ns = head.cols / 256;
+        const unsigned scan = 64;
+        hy_head_guess_kernel<<<(head.rows + 31) / 32, 256, 0, s>>>(head_bits, reinterpret_cast<const int8_t*>(head_scales), head_d,
+                                                                   xq, xs, ns, head.rows, low, high);
+        hy_head_top_kernel<<<scan, 256, 0, s>>>(low, head.rows, tops);
+        hy_head_clear_kernel<<<1, 256, 0, s>>>(tops, (int) scan, work);
+        hy_head_count_kernel<<<scan, 256, 0, s>>>(low, head.rows, tops, work);
+        hy_head_bar_kernel<<<1, 256, 0, s>>>(tops, work, at_pos + 1);
+        hy_head_pick_kernel<<<scan, 256, 0, s>>>(high, head.rows, tops, work, ids);
+        hy_head_exact_kernel<<<kHyCandidates / 8, dim3(32, 8), 0, s>>>(static_cast<const uint8_t*>(head.w), xq, xs, ns, work, ids, values);
+    }
+
+    virtual bool layers_and_head(size_t n, size_t past, bool all, float* logits_out, cudaStream_t s, bool brief = false) {
+        const size_t e = c.n_embd;
+        for (HyDevLayer& l : layers) {
+            rms_norm_kernel<<<(unsigned) n, 256, 256 * sizeof(float), s>>>(x, l.attn_norm, h, (uint32_t) e, c.eps);
+            input();
+            if (!(l.m.recurrent ? recurrent(l, n, s) : attention(l, n, past, s))) return false;
+            hy_add_kernel<<<hy_grid(n * e), 256, 0, s>>>(x, y, n * e);
+            rms_norm_kernel<<<(unsigned) n, 256, 256 * sizeof(float), s>>>(x, l.ffn_norm, h, (uint32_t) e, c.eps);
+            input();
+            const HyMat* const ms[2] = {&l.m.gate, &l.m.up};
+            float* const outs[2] = {w1, w2};
+            if (!mm_group(ms, outs, 2, n, s)) return false;
+            hy_silu_mul_kernel<<<hy_grid(n * c.n_ff), 256, 0, s>>>(w2, w1, n * c.n_ff);
+            input();
+            if (!mm(l.m.down, w2, n, y, s)) return false;
+            hy_add_kernel<<<hy_grid(n * e), 256, 0, s>>>(x, y, n * e);
+        }
+        for (size_t t = all ? 0 : n - 1; t < n; ++t) {
+            rms_norm_kernel<<<1, 256, 256 * sizeof(float), s>>>(x + t * e, out_norm, h, (uint32_t) e, c.eps);
+            input();
+            if (brief) {
+                quantize_q8_0_kernel<<<head.cols / 32, 32, 0, s>>>(h, head.cols, xq, xs, xsum);
+                short_head(s);
+                break;
+            }
+            if (!mm(head, h, 1, logits, s)) return false;
+            if (logits_out)
+                cudaMemcpyAsync(logits_out + (all ? t : 0) * c.n_vocab, logits, (size_t) c.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, s);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
+    int block(const float* x_in, size_t n, size_t past, bool all, float* logits_out) {
+        slot_use(0);
+        cudaStream_t s = scratch_stream();
+        if (!reserve(n) || !reserve_kv(past + n, past, s)) return DESIREEIA_ERR_IO;
+        cudaMemcpyAsync(x, x_in, n * c.n_embd * sizeof(float), cudaMemcpyHostToDevice, s);
+        static const bool graphs = std::getenv("DESIREEIA_CUDA_NO_GRAPH") == nullptr;
+        if (n > 1 || !graphs) {
+            if (n == 1) { const uint32_t p = (uint32_t) past; cudaMemcpyAsync(at_pos, &p, sizeof(p), cudaMemcpyHostToDevice, s); }
+            if (!layers_and_head(n, past, all, logits_out, s)) return DESIREEIA_ERR_IO;
+            return cudaStreamSynchronize(s) == cudaSuccess ? DESIREEIA_OK : DESIREEIA_ERR_IO;
+        }
+        if (!launch_one(past, 0, s)) return DESIREEIA_ERR_IO;
+        cudaMemcpyAsync(logits_out, logits, (size_t) c.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, s);
+        return cudaStreamSynchronize(s) == cudaSuccess ? DESIREEIA_OK : DESIREEIA_ERR_IO;
+    }
+
+    // One token through a recorded pass; nothing in it depends on the position but what at_pos holds.
+    virtual bool launch_one(size_t past, uint32_t wanted, cudaStream_t s) {
+        const uint32_t vars[2] = {(uint32_t) past, wanted};
+        cudaMemcpyAsync(at_pos, vars, sizeof(vars), cudaMemcpyHostToDevice, s);
+        cudaGraphExec_t& exec = one[wanted ? 1 : 0];
+        if (!exec) {
+            cudaGraph_t graph = nullptr;
+            if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
+            const bool ok = layers_and_head(1, 0, false, nullptr, s, wanted > 0);
+            const bool ended = cudaStreamEndCapture(s, &graph) == cudaSuccess;
+            const bool made = ok && ended && cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess;
+            if (graph) cudaGraphDestroy(graph);
+            if (!made) { exec = nullptr; return false; }
+        }
+        return cudaGraphLaunch(exec, s) == cudaSuccess;
+    }
+
+    // The kk largest logits of one token, largest first and lower id first on ties: 1. All of them in `full`: 2.
+    int candidates(const float* x_in, size_t past, uint32_t kk, std::vector<int32_t>& out_ids, std::vector<float>& out_values,
+                   std::vector<float>& full) {
+        constexpr size_t kFirst = 1024;
+        slot_use(0);
+        cudaStream_t s = scratch_stream();
+        if (!reserve(1) || !reserve_kv(past + 1, past, s)) return -1;
+        cudaMemcpyAsync(x, x_in, c.n_embd * sizeof(float), cudaMemcpyHostToDevice, s);
+        if (!launch_one(past, kk, s)) return -1;
+        uint32_t found = 0;
+        cudaMemcpyAsync(&found, work, sizeof(found), cudaMemcpyDeviceToHost, s);
+        cudaMemcpyAsync(host_ids.data(), ids, kFirst * 4, cudaMemcpyDeviceToHost, s);
+        cudaMemcpyAsync(host_values.data(), values, kFirst * 4, cudaMemcpyDeviceToHost, s);
+        if (cudaStreamSynchronize(s) != cudaSuccess) return -1;
+        if (found > kHyCandidates || found < kk) {    // no useful bound this time: the whole product, on the same input
+            launch_matmul_kquant(head.format, static_cast<const uint8_t*>(head.w), xq, xs, xsum, head.cols, head.rows, logits, nullptr, s);
+            full.resize(c.n_vocab);
+            cudaMemcpyAsync(full.data(), logits, (size_t) c.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, s);
+            return cudaStreamSynchronize(s) == cudaSuccess && cudaGetLastError() == cudaSuccess ? 2 : -1;
+        }
+        if (found > kFirst) {
+            cudaMemcpyAsync(host_ids.data() + kFirst, ids + kFirst, (found - kFirst) * 4, cudaMemcpyDeviceToHost, s);
+            cudaMemcpyAsync(host_values.data() + kFirst, values + kFirst, (found - kFirst) * 4, cudaMemcpyDeviceToHost, s);
+            if (cudaStreamSynchronize(s) != cudaSuccess) return -1;
+        }
+        order.resize(found);
+        for (uint32_t i = 0; i < found; ++i) order[i] = i;
+        std::partial_sort(order.begin(), order.begin() + kk, order.end(), [&](uint32_t a, uint32_t b) {
+            return host_values[a] != host_values[b] ? host_values[a] > host_values[b] : host_ids[a] < host_ids[b];
+        });
+        out_ids.resize(kk);
+        out_values.resize(kk);
+        for (uint32_t i = 0; i < kk; ++i) { out_ids[i] = (int32_t) host_ids[order[i]]; out_values[i] = host_values[order[i]]; }
+        return 1;
+    }
+    std::vector<uint32_t> order;
+};
+

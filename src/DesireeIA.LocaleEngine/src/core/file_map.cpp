@@ -3,6 +3,7 @@
 // Licensed under the MIT License - see LICENSE.
 
 #include "file_map.h"
+#include <cstdio>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -51,6 +52,24 @@ std::shared_ptr<FileMap> FileMap::open(const std::string& path) {
     m->size_ = (uint64_t) st.st_size;
 #endif
     return m;
+}
+
+uint64_t FileMap::free_memory() {
+#ifdef _WIN32
+    MEMORYSTATUSEX m{};
+    m.dwLength = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? (uint64_t) m.ullAvailPhys : 0;
+#elif defined(__linux__)
+    unsigned long long kb = 0;
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[128];
+        while (std::fgets(line, sizeof(line), f) && std::sscanf(line, "MemAvailable: %llu", &kb) != 1) {}
+        std::fclose(f);
+    }
+    return (uint64_t) kb << 10;
+#else
+    return 0;
+#endif
 }
 
 FileMap::~FileMap() {

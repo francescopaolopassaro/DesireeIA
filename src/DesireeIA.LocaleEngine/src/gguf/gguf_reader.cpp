@@ -68,7 +68,8 @@ struct TensorInfo {
     std::string name;
     uint32_t type = 0;
     std::vector<uint64_t> dims;
-    uint64_t offset = 0;
+    uint64_t offset = 0;      // from the start of the file it is in, once open() is done
+    uint32_t file = 0;
 };
 
 bool read_tensor_info(std::istream& f, TensorInfo& t) {
@@ -89,6 +90,19 @@ bool read_tensor_info(std::istream& f, TensorInfo& t) {
 // array that has no business being cached here.
 constexpr uint64_t kMetaArrayMax = 4096;
 
+// A model split into several files is named <model>-00001-of-00003.gguf, and so on.
+std::string split_path(const std::string& path, uint32_t part) {
+    constexpr size_t kTail = sizeof("-00001-of-00001.gguf") - 1;
+    if (path.size() < kTail) return {};
+    const size_t at = path.size() - kTail;
+    if (path[at] != '-' || path.compare(at + 6, 4, "-of-") != 0 || path.compare(at + 15, 5, ".gguf") != 0) return {};
+    for (size_t i : {1, 2, 3, 4, 5, 10, 11, 12, 13, 14})
+        if (path[at + i] < '0' || path[at + i] > '9') return {};
+    char number[16];
+    std::snprintf(number, sizeof(number), "%05u", part);
+    return path.substr(0, at + 1) + number + path.substr(at + 6);
+}
+
 uint64_t tensor_count(const std::vector<uint64_t>& dims) {
     uint64_t n = 1;
     for (uint64_t d : dims) n *= d;
@@ -98,7 +112,10 @@ uint64_t tensor_count(const std::vector<uint64_t>& dims) {
 
 class GgufReader final : public ModelReader {
 public:
-    bool open(const std::string& path, ModelMeta& meta) override {
+    bool open(const std::string& given, ModelMeta& meta) override {
+        // Any part of a split model names the whole of it: the metadata is in the first.
+        const std::string first = split_path(given, 1);
+        const std::string path = first.empty() ? given : first;
         std::ifstream f(path, std::ios::binary);
         if (!f) return false;
 
@@ -108,7 +125,7 @@ public:
 
         meta.format = DESIREEIA_FORMAT_GGUF;
         meta.path = path;
-        path_ = path;
+        paths_.assign(1, path);
 
         uint32_t version = 0;
         if (!read_at(f, version)) return false;
@@ -227,6 +244,17 @@ public:
                 kv_int_[key] = static_cast<uint64_t>(v);
                 continue;
             }
+            if (type == 0 || type == 2) {
+                uint16_t v = 0;
+                if (type == 2 && !read_at(f, v)) return false;
+                if (type == 0) {
+                    uint8_t b = 0;
+                    if (!read_at(f, b)) return false;
+                    v = b;
+                }
+                kv_int_[key] = v;
+                continue;
+            }
             if (type == 4 || type == 5) {
                 uint32_t v = 0;
                 if (!read_at(f, v)) return false;
@@ -287,7 +315,11 @@ public:
         const uint64_t pos = static_cast<uint64_t>(f.tellg());
         // GGUF v2+ stores tensor offsets relative to the data section start,
         // which is the position after the tensor infos padded to the alignment
-        data_start_ = version_ >= 2 ? ((pos + alignment - 1) / alignment) * alignment : 0;
+        const uint64_t data_start = version_ >= 2 ? ((pos + alignment - 1) / alignment) * alignment : 0;
+        for (TensorInfo& t : tensors_) t.offset += data_start;
+        auto parts = kv_int_.find("split.count");
+        for (uint32_t i = 2; parts != kv_int_.end() && i <= parts->second; ++i)
+            if (!open_part(split_path(path, i), alignment)) return false;
 
         meta.expert_model = meta.n_experts > 0;
         if (!arch.empty()) {
@@ -311,9 +343,9 @@ public:
         ne0 = t.dims[0];
         quant_type = (int) t.type;
 
-        std::ifstream f(path_, std::ios::binary);
+        std::ifstream f(paths_[t.file], std::ios::binary);
         if (!f) return false;
-        f.seekg(static_cast<std::streamoff>(data_start_ + t.offset), std::ios::beg);
+        f.seekg(static_cast<std::streamoff>(t.offset), std::ios::beg);
 
         raw.resize(row_bytes * rows);
         return (bool) f.read(reinterpret_cast<char*>(raw.data()), (std::streamsize) raw.size());
@@ -326,8 +358,8 @@ public:
         if (t.dims.empty()) return false;
         const size_t row_bytes = desireeia_row_size((int) t.type, (int64_t) t.dims[0]);
         if (row_bytes == 0) return false;
-        out.path = path_;
-        out.offset = data_start_ + t.offset;
+        out.path = paths_[t.file];
+        out.offset = t.offset;
         out.rows = t.dims.size() > 1 ? tensor_count(std::vector<uint64_t>(t.dims.begin() + 1, t.dims.end())) : 1;
         out.bytes = row_bytes * out.rows;
         out.ne0 = t.dims[0];
@@ -345,9 +377,9 @@ public:
         size_t row = desireeia_row_size((int)t.type, (int64_t)t.dims[0]);
         if (row == 0) return false;
 
-        std::ifstream f(path_, std::ios::binary);
+        std::ifstream f(paths_[t.file], std::ios::binary);
         if (!f) return false;
-        f.seekg(static_cast<std::streamoff>(data_start_ + t.offset), std::ios::beg);
+        f.seekg(static_cast<std::streamoff>(t.offset), std::ios::beg);
 
         uint64_t rows = t.dims.size() > 1 ? tensor_count(std::vector<uint64_t>(t.dims.begin() + 1, t.dims.end())) : 1;
         std::vector<unsigned char> raw(row * rows);
@@ -396,10 +428,10 @@ public:
         const size_t row = desireeia_row_size((int) t.type, (int64_t) t.dims[0]);
         if (row == 0) return false;
 
-        std::ifstream f(path_, std::ios::binary);
+        std::ifstream f(paths_[t.file], std::ios::binary);
         if (!f) return false;
         const uint64_t row_start = idx * rows_per_expert;
-        f.seekg(static_cast<std::streamoff>(data_start_ + t.offset + row_start * row), std::ios::beg);
+        f.seekg(static_cast<std::streamoff>(t.offset + row_start * row), std::ios::beg);
 
         std::vector<unsigned char> raw(row * rows_per_expert);
         if (!f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()))) {
@@ -461,9 +493,35 @@ public:
     }
 
 private:
-    std::string path_;
+    // The tensors of a further file of a split model.
+    bool open_part(const std::string& path, uint64_t alignment) {
+        std::ifstream f(path, std::ios::binary);
+        uint32_t magic = 0, version = 0;
+        uint64_t n_tensors = 0, n_kv = 0;
+        if (path.empty() || !f || !read_at(f, magic) || magic != GGUF_MAGIC || !read_at(f, version) || !read_at(f, n_tensors) ||
+            !read_at(f, n_kv)) return false;
+        for (uint64_t i = 0; i < n_kv; ++i) {
+            std::string key;
+            uint32_t type = 0;
+            if (!read_string(f, key) || !read_at(f, type) || !skip_gguf_value(f, type)) return false;
+        }
+        const size_t from = tensors_.size();
+        for (uint64_t i = 0; i < n_tensors; ++i) {
+            TensorInfo t;
+            if (!read_tensor_info(f, t)) return false;
+            t.file = (uint32_t) paths_.size();
+            name_to_idx_[t.name] = tensors_.size();
+            tensors_.push_back(std::move(t));
+        }
+        const uint64_t pos = static_cast<uint64_t>(f.tellg());
+        const uint64_t data_start = version >= 2 ? ((pos + alignment - 1) / alignment) * alignment : 0;
+        for (size_t i = from; i < tensors_.size(); ++i) tensors_[i].offset += data_start;
+        paths_.push_back(path);
+        return true;
+    }
+
+    std::vector<std::string> paths_;
     uint32_t version_ = 1;
-    uint64_t data_start_ = 0;
     std::vector<TensorInfo> tensors_;
     std::unordered_map<std::string, size_t> name_to_idx_;
     std::unordered_map<std::string, uint64_t> kv_int_;

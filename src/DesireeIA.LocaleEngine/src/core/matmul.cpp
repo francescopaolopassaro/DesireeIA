@@ -4,6 +4,7 @@
 
 #include "engine.h"
 #include "i8gemm.h"
+#include "iq_dot.h"
 #include "profile.h"
 #include "../quant/quant.h"
 #include <algorithm>
@@ -442,7 +443,10 @@ int matmul_q8_0(const uint8_t* q8_data, size_t rows, size_t cols, const float* x
 // Integer products are exact; only the float summation order differs from
 // dequantize-then-dot.
 namespace {
-enum class I8Src { Q8_0, Q4_0, Q4_K, Q5_K, Q6_K };
+// The table-based formats keep their file code, which is above the others.
+enum class I8Src { Q8_0, Q4_0, Q4_K, Q5_K, Q6_K, IQ2_XXS = 100 + DESIREEIA_QTYPE_IQ2_XXS, IQ2_XS = 100 + DESIREEIA_QTYPE_IQ2_XS, IQ2_S = 100 + DESIREEIA_QTYPE_IQ2_S, IQ3_XXS = 100 + DESIREEIA_QTYPE_IQ3_XXS, IQ3_S = 100 + DESIREEIA_QTYPE_IQ3_S, IQ4_XS = 100 + DESIREEIA_QTYPE_IQ4_XS, IQ4_NL = 100 + DESIREEIA_QTYPE_IQ4_NL };
+constexpr int kIqBase = 100;
+int i8_iq(I8Src src) { return (int) src >= kIqBase ? (int) src - kIqBase : 0; }   // 0: not one of them
 
 struct I8Acts {
     std::vector<int8_t> q;     // [n_tok][cols]
@@ -459,7 +463,7 @@ struct I8Rows {
 // Signed formats keep their values centred (the sign trick handles them):
 // shifting Q4_0/Q6_K up to unsigned was measured to cost precision - the
 // activation's rounding error then multiplies q + shift instead of q.
-bool i8_signed(I8Src src) { return src == I8Src::Q8_0 || src == I8Src::Q4_0 || src == I8Src::Q6_K; }
+bool i8_signed(I8Src src) { return i8_iq(src) || src == I8Src::Q8_0 || src == I8Src::Q4_0 || src == I8Src::Q6_K; }
 
 void quantize_acts(const float* x, size_t cols, size_t n_tok, bool want_sums, I8Acts& a) {
     const size_t nb = cols / 32;
@@ -487,12 +491,14 @@ void quantize_acts(const float* x, size_t cols, size_t n_tok, bool want_sums, I8
 }
 
 size_t i8_row_bytes(I8Src src, size_t cols) {
+    if (const int iq = i8_iq(src)) return desireeia_row_size(iq, (int64_t) cols);
     switch (src) {
         case I8Src::Q8_0: return cols / 32 * sizeof(block_q8_0);
         case I8Src::Q4_0: return cols / 32 * sizeof(block_q4_0);
         case I8Src::Q4_K: return cols / QK_K * sizeof(block_q4_K);
         case I8Src::Q5_K: return cols / QK_K * sizeof(block_q5_K);
         case I8Src::Q6_K: return cols / QK_K * sizeof(block_q6_K);
+        default: break;
     }
     return 0;
 }
@@ -500,6 +506,7 @@ size_t i8_row_bytes(I8Src src, size_t cols) {
 // One row into (q, a, m) - m is nullptr for the signed formats. Same bit layouts
 // dequantize_row_* read.
 void unpack_row(I8Src src, const uint8_t* row, size_t cols, int8_t* q, float* a, float* m) {
+    if (const int iq = i8_iq(src)) { iq_unpack_row(iq, row, cols, q, a); return; }
     switch (src) {
     case I8Src::Q8_0: {
         const block_q8_0* x = reinterpret_cast<const block_q8_0*>(row);
@@ -591,6 +598,7 @@ void unpack_row(I8Src src, const uint8_t* row, size_t cols, int8_t* q, float* a,
         }
         break;
     }
+    default: break;
     case I8Src::Q6_K: {
         const size_t nsb = cols / QK_K;
         for (size_t i = 0; i < nsb; ++i) {
@@ -815,8 +823,8 @@ int i8_gemm(I8Src src, const uint8_t* data, size_t rows, size_t cols,
     };
     job.src = static_cast<int>(src);
     job.has_m = !sgn;
-    job.split = src == I8Src::Q6_K;
-    job.wide = src == I8Src::Q8_0;
+    job.split = src == I8Src::Q6_K || src == I8Src::IQ2_XS || src == I8Src::IQ2_S;
+    job.wide = src == I8Src::Q8_0 || src == I8Src::IQ4_XS || src == I8Src::IQ4_NL;
     job.x = x; job.n_tok = n_tok; job.y = y;
     if (i8_gemm_interleaved(job)) return DESIREEIA_OK;
 
@@ -845,6 +853,38 @@ int i8_gemm(I8Src src, const uint8_t* data, size_t rows, size_t cols,
 // one pass over the weights, which a handful of tokens can't amortize.
 constexpr size_t kI8MinTokens = 4;
 } // namespace
+
+void matmul_iq_rows(int qtype, const uint8_t* data, size_t r0, size_t r1, size_t cols, const int8_t* xq, const float* xs, float* y) {
+    const size_t row_bytes = desireeia_row_size(qtype, (int64_t) cols);
+    if (const IqDot dot = iq_dot(qtype)) {
+        for (size_t r = r0; r < r1; ++r) y[r - r0] = dot(data + r * row_bytes, cols, xq, xs);
+        return;
+    }
+    thread_local std::vector<int8_t> q;
+    thread_local std::vector<float> a;
+    q.resize(cols);
+    a.resize(cols / 16);
+    for (size_t r = r0; r < r1; ++r) {
+        iq_unpack_row(qtype, data + r * row_bytes, cols, q.data(), a.data());
+        I8Acc acc = i8_zero();
+        for (size_t b = 0; b < cols / 32; ++b) acc = i8_fma(acc, I8W<true>(q.data() + b * 32, a.data() + 2 * b), xq + b * 32, xs[b]);
+        y[r - r0] = i8_sum(acc);
+    }
+}
+
+int matmul_iq_batch(int qtype, const uint8_t* data, size_t rows, size_t cols, const float* x, size_t n_tok, float* y) {
+    if (n_tok == 0) return DESIREEIA_OK;
+    if (!iq_is(qtype) || cols == 0 || cols % (qtype == DESIREEIA_QTYPE_IQ4_NL ? 32 : QK_K) != 0) return DESIREEIA_ERR_NOT_SUPPORTED;
+    const I8Src src = static_cast<I8Src>(kIqBase + qtype);
+    if (n_tok >= kI8MinTokens) return i8_gemm(src, data, rows, cols, x, n_tok, y);
+    I8Acts acts;
+    quantize_acts(x, cols, n_tok, false, acts);
+    parallel_rows(rows, [&](size_t r0, size_t r1) {
+        for (size_t t = 0; t < n_tok; ++t)
+            matmul_iq_rows(qtype, data, r0, r1, cols, acts.q.data() + t * cols, acts.d.data() + t * (cols / 32), y + t * rows + r0);
+    });
+    return DESIREEIA_OK;
+}
 
 int matmul_q8_0_batch(const uint8_t* q8_data, size_t rows, size_t cols,
                        const float* x, size_t n_tok, float* y) {

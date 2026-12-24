@@ -185,7 +185,8 @@ struct DenseConfig {
 // The choice is automatic per tensor based on its actual on-disk format
 // (see DenseForward::load_matrix): not every tensor in a model is
 // necessarily in the same format.
-enum class MatVecFormat { Float, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, Q8_K };
+enum class MatVecFormat { Float, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, Q8_K,
+                          IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL };
 
 // One loaded LoRA delta targeting a single weight tensor (Recover-LoRA
 // style: the quantized base is frozen, a trained low-rank adapter recovers
@@ -328,8 +329,26 @@ void lora_apply_delta_for_test(const MatVec& m, size_t r, size_t c, const float*
 // Matrix helpers shared with the forward engines in their own files.
 void mv_set_backend(int32_t backend);
 int mv_cuda_format(const MatVec& m, const void** d_w);
+// The same for any resident format; Q8_0 is format 0 with its scales apart. False when not on the device.
+bool mv_device_matrix(const MatVec& m, int& format, const void** d_w, const void** d_scale);
 // The kernel format for a tensor of this file type and row width, if there is one.
 bool mv_format(int quant_type, uint32_t cols, MatVecFormat& fmt);
+
+// A table read one row at a time, as it is in the file: only the pages of the rows in use are ever in memory.
+class RowTable {
+public:
+    bool open(ModelReader& rd, const std::string& name, uint32_t rows, uint32_t cols);
+    bool empty() const { return !data_; }
+    bool row(uint32_t idx, float* out) const;
+    // Asks for these rows to be read in together. Only a hint.
+    void prefetch(const std::vector<uint32_t>& rows) const;
+private:
+    std::shared_ptr<class FileMap> map_;
+    const uint8_t* data_ = nullptr;
+    uint32_t rows_ = 0, cols_ = 0;
+    size_t row_bytes_ = 0;
+    int type_ = 0;
+};
 bool mv_load(ModelReader& rd, const std::string& name, uint32_t rows, uint32_t cols, MatVec& out, bool resident);
 void mv_apply(const MatVec& m, size_t r, size_t c, const float* x, float* y);
 void mv_apply_group(const MatVec* const* ms, const size_t* rows, float* const* ys, size_t n, size_t c, const float* x);
@@ -339,6 +358,8 @@ void mv_apply_batch(const MatVec& m, size_t r, size_t c, const float* x, size_t 
 void mv_apply_raw(MatVecFormat fmt, const uint8_t* data, size_t r, size_t c, const float* x, size_t n_tok, float* y);
 // Device format code of weights the GPU reads as stored, 0 when there is none (or no GPU backend).
 int mv_device_code(MatVecFormat fmt);
+// File code of the table-based formats, 0 for any other.
+int mv_iq_type(MatVecFormat fmt);
 bool mv_apply_device(int code, const void* d_w, size_t r, size_t c, const float* x, size_t n_tok, float* y);
 
 class ExpertTier;

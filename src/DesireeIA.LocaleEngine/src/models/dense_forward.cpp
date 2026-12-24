@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include "dense_forward.h"
+#include "core/file_map.h"
 #include "moe_route.h"
 #include "expert_tier.h"
 #include "../core/profile.h"
@@ -273,6 +274,20 @@ static void apply_lora_batch(const MatVec& m, size_t r, size_t c, const float* x
 }
 
 
+// File code of a table-based format, 0 for the others.
+static int iq_type_of(MatVecFormat f) {
+    switch (f) {
+        case MatVecFormat::IQ2_XXS: return DESIREEIA_QTYPE_IQ2_XXS;
+        case MatVecFormat::IQ2_XS: return DESIREEIA_QTYPE_IQ2_XS;
+        case MatVecFormat::IQ2_S: return DESIREEIA_QTYPE_IQ2_S;
+        case MatVecFormat::IQ3_XXS: return DESIREEIA_QTYPE_IQ3_XXS;
+        case MatVecFormat::IQ3_S: return DESIREEIA_QTYPE_IQ3_S;
+        case MatVecFormat::IQ4_XS: return DESIREEIA_QTYPE_IQ4_XS;
+        case MatVecFormat::IQ4_NL: return DESIREEIA_QTYPE_IQ4_NL;
+        default: return 0;
+    }
+}
+
 #ifdef DESIREEIA_CUDA_ENABLED
 // Maps a weight format onto the CUDA backend's format id, or 0 when the
 // device has no kernel for it (in which case the CPU path handles it).
@@ -285,6 +300,13 @@ static int cuda_fmt_of(MatVecFormat f) {
         case MatVecFormat::Q4_K: return DESIREEIA_CUDA_FMT_Q4_K;
         case MatVecFormat::Q5_K: return DESIREEIA_CUDA_FMT_Q5_K;
         case MatVecFormat::Q6_K: return DESIREEIA_CUDA_FMT_Q6_K;
+        case MatVecFormat::IQ2_XXS: return DESIREEIA_CUDA_FMT_IQ2_XXS;
+        case MatVecFormat::IQ2_XS: return DESIREEIA_CUDA_FMT_IQ2_XS;
+        case MatVecFormat::IQ2_S: return DESIREEIA_CUDA_FMT_IQ2_S;
+        case MatVecFormat::IQ3_XXS: return DESIREEIA_CUDA_FMT_IQ3_XXS;
+        case MatVecFormat::IQ3_S: return DESIREEIA_CUDA_FMT_IQ3_S;
+        case MatVecFormat::IQ4_XS: return DESIREEIA_CUDA_FMT_IQ4_XS;
+        case MatVecFormat::IQ4_NL: return DESIREEIA_CUDA_FMT_IQ4_NL;
         default: return 0;
     }
 }
@@ -361,7 +383,10 @@ static void matvec(const MatVec& m, size_t r, size_t c, const float* x, float* y
         case MatVecFormat::Q6_K: matmul_q6_k(host_raw(m), r, c, x, y); break;
         case MatVecFormat::Q8_0: matmul_q8_0(host_raw(m), r, c, x, y); break;
         case MatVecFormat::Q8_K: matmul_q8_k(host_raw(m), r, c, x, y); break;
-        default:                 matmul_f32(m.f.data(), r, c, x, y);   break;
+        default:
+            if (const int iq = iq_type_of(m.format)) matmul_iq_batch(iq, host_raw(m), r, c, x, 1, y);
+            else matmul_f32(m.f.data(), r, c, x, y);
+            break;
     }
     apply_lora(m, r, c, x, y);
 }
@@ -386,7 +411,9 @@ static void matvec_raw(MatVecFormat fmt, const uint8_t* data, size_t r, size_t c
         case MatVecFormat::Q6_K: matmul_q6_k(data, r, c, x, y); break;
         case MatVecFormat::Q8_0: matmul_q8_0(data, r, c, x, y); break;
         case MatVecFormat::Q8_K: matmul_q8_k(data, r, c, x, y); break;
-        default: break;   // Float has no raw form; callers check first.
+        default:          // Float has no raw form; callers check first.
+            if (const int iq = iq_type_of(fmt)) matmul_iq_batch(iq, data, r, c, x, 1, y);
+            break;
     }
 }
 
@@ -477,6 +504,7 @@ static void matvec_batch(const MatVec& m, size_t r, size_t c, const float* x, si
         case MatVecFormat::Q8_0: matmul_q8_0_batch(host_raw(m), r, c, x, n_tok, y); break;
         case MatVecFormat::Q8_K: matmul_q8_k_batch(host_raw(m), r, c, x, n_tok, y); break;
         default:
+            if (const int iq = iq_type_of(m.format)) { matmul_iq_batch(iq, host_raw(m), r, c, x, n_tok, y); break; }
             for (size_t tk = 0; tk < n_tok; ++tk) {
                 matmul_f32(m.f.data(), r, c, x + tk * c, y + tk * r);
             }
@@ -1480,7 +1508,7 @@ int matvec_quant_type(MatVecFormat f) {
         case MatVecFormat::Q5_K: return DESIREEIA_QTYPE_Q5_K;
         case MatVecFormat::Q6_K: return DESIREEIA_QTYPE_Q6_K;
         case MatVecFormat::Q8_0: return DESIREEIA_QTYPE_Q8_0;
-        default: return -1;
+        default: return iq_type_of(f) ? iq_type_of(f) : -1;
     }
 }
 }
@@ -1535,6 +1563,8 @@ static bool quant_format_for(int quant_type, uint32_t cols, MatVecFormat& fmt) {
     if (cols % 256 == 0 && quant_type == DESIREEIA_QTYPE_Q2_K) { fmt = MatVecFormat::Q2_K; return true; }
     if (cols % 256 == 0 && quant_type == DESIREEIA_QTYPE_Q3_K) { fmt = MatVecFormat::Q3_K; return true; }
     if (cols % 256 == 0 && quant_type == DESIREEIA_QTYPE_Q8_K) { fmt = MatVecFormat::Q8_K; return true; }
+    for (MatVecFormat f : {MatVecFormat::IQ2_XXS, MatVecFormat::IQ2_XS, MatVecFormat::IQ2_S, MatVecFormat::IQ3_XXS, MatVecFormat::IQ3_S, MatVecFormat::IQ4_XS, MatVecFormat::IQ4_NL})
+        if (iq_type_of(f) == quant_type && cols % (f == MatVecFormat::IQ4_NL ? 32 : 256) == 0) { fmt = f; return true; }
     return false;
 }
 
@@ -3128,7 +3158,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
     last_fail_.clear();
     if (n_tokens == 0 || tokens == nullptr) { last_fail_ = "bad args to step"; return false; }
     if (tok_embd_.empty()) { last_fail_ = "tok_embd_ empty"; return false; }
-    if (tier_) tier_->tick();
+    if (tier_) tier_->step_done();
 
     // Windowed cache: a local layer holds a bounded number of positions, so a long prompt goes through in blocks, each
     // one through every layer before the next starts (the tail of a block is what the next block's window needs).
@@ -4707,8 +4737,51 @@ int mv_cuda_format(const MatVec& m, const void** d_w) {
     return 0;
 }
 
+bool mv_device_matrix(const MatVec& m, int& format, const void** d_w, const void** d_scale) {
+#ifdef DESIREEIA_CUDA_ENABLED
+    if (g_active_backend != DESIREEIA_BACKEND_CUDA || !m.cuda_qs || !m.lora.empty()) return false;
+    format = cuda_fmt_of(m.format);
+    *d_w = m.cuda_qs.get();
+    *d_scale = m.cuda_scale.get();
+    return m.format == MatVecFormat::Q8_0 ? *d_scale != nullptr : format != 0;
+#else
+    (void) m; (void) format; (void) d_w; (void) d_scale;
+    return false;
+#endif
+}
+
 bool mv_format(int quant_type, uint32_t cols, MatVecFormat& fmt) {
     return quant_format_for(quant_type, cols, fmt);
+}
+
+bool RowTable::open(ModelReader& rd, const std::string& name, uint32_t rows, uint32_t cols) {
+    TensorLocation at;
+    if (!rd.locate_tensor(name, at) || at.ne0 != cols || at.rows != rows || rows == 0) return false;
+    const size_t row_bytes = desireeia_row_size(at.quant_type, (int64_t) cols);
+    std::vector<float> probe(cols);
+    if (row_bytes == 0 || at.bytes != row_bytes * rows) return false;
+    std::shared_ptr<FileMap> map = FileMap::open(at.path);
+    if (!map || at.offset + at.bytes > map->size() ||
+        desireeia_dequantize_row(at.quant_type, map->data() + at.offset, probe.data(), (int64_t) cols) != DESIREEIA_OK) return false;
+    map_ = std::move(map);
+    data_ = map_->data() + at.offset;
+    rows_ = rows;
+    cols_ = cols;
+    row_bytes_ = row_bytes;
+    type_ = at.quant_type;
+    return true;
+}
+
+bool RowTable::row(uint32_t idx, float* out) const {
+    return data_ && idx < rows_ && desireeia_dequantize_row(type_, data_ + (size_t) idx * row_bytes_, out, (int64_t) cols_) == DESIREEIA_OK;
+}
+
+void RowTable::prefetch(const std::vector<uint32_t>& rows) const {
+    if (!data_) return;
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    for (uint32_t r : rows)
+        if (r < rows_) ranges.emplace_back((uint64_t) (data_ - map_->data()) + (uint64_t) r * row_bytes_, (uint64_t) row_bytes_);
+    map_->prefetch(ranges);
 }
 
 bool mv_load(ModelReader& rd, const std::string& name, uint32_t rows, uint32_t cols, MatVec& out, bool resident) {
@@ -4796,7 +4869,9 @@ void mv_apply_raw(MatVecFormat fmt, const uint8_t* data, size_t r, size_t c, con
             case MatVecFormat::Q5_K: matmul_q5_k_batch(data, r, c, x, n_tok, y); return;
             case MatVecFormat::Q6_K: matmul_q6_k_batch(data, r, c, x, n_tok, y); return;
             case MatVecFormat::Q8_0: matmul_q8_0_batch(data, r, c, x, n_tok, y); return;
-            default: break;
+            default:
+                if (const int iq = iq_type_of(fmt)) { matmul_iq_batch(iq, data, r, c, x, n_tok, y); return; }
+                break;
         }
     }
     for (size_t t = 0; t < n_tok; ++t) {
@@ -4804,6 +4879,8 @@ void mv_apply_raw(MatVecFormat fmt, const uint8_t* data, size_t r, size_t c, con
         else matvec_raw(fmt, data, r, c, x + t * c, y + t * r);
     }
 }
+
+int mv_iq_type(MatVecFormat fmt) { return iq_type_of(fmt); }
 
 int mv_device_code(MatVecFormat fmt) {
 #ifdef DESIREEIA_CUDA_ENABLED
