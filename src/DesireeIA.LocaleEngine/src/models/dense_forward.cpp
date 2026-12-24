@@ -952,6 +952,8 @@ bool DenseForward::open(ModelReader& rd, const ModelMeta& meta, ArchKind arch, u
         if (rd.meta_u32(kp + "expert_used_count", v32)) cfg_.n_expert_used = v32;
         cfg_.n_ff_expert = cfg_.n_ff;
         if (rd.meta_u32(kp + "expert_feed_forward_length", v32)) cfg_.n_ff_expert = v32;
+        if (!quirks_.mla && cfg_.n_ff_shexp == 0 && rd.meta_u32(kp + "expert_shared_count", v32))
+            cfg_.n_ff_shexp = cfg_.n_ff_expert * v32;
         // Whether the top-k routing weights get renormalized to sum to 1.
         //
         // Wrong either way is not a crash, it is a silent scale error on the
@@ -966,7 +968,8 @@ bool DenseForward::open(ModelReader& rd, const ModelMeta& meta, ArchKind arch, u
         // first generation does NOT renormalize (and neither does one other
         // family here); the later generation does, and those files are
         // exactly the ones that ship the key.
-        cfg_.moe_norm_w = (arch_tag != "qwen2moe") && (arch_tag != "olmoe") && !quirks_.mla;
+        cfg_.moe_norm_w = (arch_tag != "qwen2moe") && (arch_tag != "olmoe") && !quirks_.mla &&
+                          (arch_tag != "deepseek") && (arch_tag != "dots1") && (arch_tag != "bailingmoe2");
         uint32_t norm_w_meta = 0;
         if (rd.meta_u32(kp + "expert_weights_norm", norm_w_meta)) {
             cfg_.moe_norm_w = (norm_w_meta != 0);
@@ -1006,6 +1009,12 @@ bool DenseForward::open(ModelReader& rd, const ModelMeta& meta, ArchKind arch, u
         if (rd.meta_u32(kp + "expert_shared_count", v32)) cfg_.n_expert_shared = v32;
         if (rd.meta_u32(kp + "expert_gating_func", v32)) cfg_.moe_sigmoid_gate = (v32 == 2);
 
+    }
+    // Mixtures outside MLA may also start with dense layers and gate with a sigmoid.
+    if (!quirks_.mla && meta.n_experts > 0) {
+        uint32_t v = 0;
+        if (rd.meta_u32(kp + "leading_dense_block_count", v)) cfg_.n_layer_dense_lead = v;
+        if (rd.meta_u32(kp + "expert_gating_func", v)) cfg_.moe_sigmoid_gate = (v == 2);
     }
     {
         // YaRN, for EVERY architecture that declares it (it used to be read
@@ -1588,6 +1597,15 @@ void DenseForward::finish_logits(std::vector<float>& logits) const {
     if (cfg_.logit_scale != 0.0f) for (float& v : logits) v *= cfg_.logit_scale;
 }
 
+std::vector<std::pair<uint32_t, float>> DenseForward::route(const LayerWeights& lw,
+                                                            const std::vector<float>& logits) const {
+    if (!cfg_.moe_sigmoid_gate && lw.router_bias.empty())
+        return moe_route(logits, cfg_.n_expert_used, cfg_.moe_norm_w, cfg_.moe_w_scale);
+    return moe_route_ex(logits, cfg_.n_expert_used, cfg_.moe_norm_w, cfg_.moe_w_scale,
+                        cfg_.moe_sigmoid_gate ? MoeGatingFunc::Sigmoid : MoeGatingFunc::Softmax,
+                        lw.router_bias.empty() ? nullptr : &lw.router_bias);
+}
+
 void DenseForward::tier_mix(const LayerWeights& lw, uint32_t layer, const float* x, size_t n, float* y) {
     const uint32_t n_embd = cfg_.n_embd;
     std::vector<float> logits(cfg_.n_expert), weights;
@@ -1595,7 +1613,7 @@ void DenseForward::tier_mix(const LayerWeights& lw, uint32_t layer, const float*
     size_t k = 0;
     for (size_t t = 0; t < n; ++t) {
         matvec(lw.router, cfg_.n_expert, n_embd, x + t * n_embd, logits.data());
-        const auto selected = moe_route(logits, cfg_.n_expert_used, cfg_.moe_norm_w, cfg_.moe_w_scale);
+        const auto selected = route(lw, logits);
         k = selected.size();
         for (const auto& sel : selected) { chosen.push_back(sel.first); weights.push_back(sel.second); }
     }
@@ -2485,10 +2503,8 @@ bool DenseForward::load_layer_data(ModelReader& rd, uint32_t il, LayerWeights& w
             }
         }
         w.router_bias.clear();
-        if (quirks_.mla) {
-            rd.read_tensor(p + "exp_probs_b.bias", w.router_bias);
-            if (w.router_bias.size() != cfg_.n_expert) w.router_bias.clear();
-        }
+        rd.read_tensor(p + "exp_probs_b.bias", w.router_bias);   // selection bias, few families have it
+        if (w.router_bias.size() != cfg_.n_expert) w.router_bias.clear();
         w.ffn_gate_shexp = MatVec{}; w.ffn_up_shexp = MatVec{}; w.ffn_down_shexp = MatVec{};
         const uint32_t n_ff_sh = quirks_.mla ? cfg_.n_ff_expert * cfg_.n_expert_shared : cfg_.n_ff_shexp;
         if (n_ff_sh > 0) {
@@ -2915,7 +2931,7 @@ bool DenseForward::prefill_cuda_layers(ModelReader& rd, std::vector<float>& x,
     static const bool kv_mirror = std::getenv("DESIREEIA_CUDA_KV_MIRROR") != nullptr;
     // Same model-level shape as the single-token device layer.
     if (!quirks_.ffn_gated || cfg_.n_expert != 0 || quirks_.alibi || quirks_.mla ||
-        (quirks_.qk_norm && quirks_.qk_norm_full_width) || quirks_.no_pre_norm ||
+        (quirks_.qk_norm && quirks_.qk_norm_full_width) || quirks_.qk_norm_after_rope || quirks_.no_pre_norm ||
         quirks_.layer_norm || quirks_.parallel_residual || cfg_.clamp_kqv > 0.0f ||
         cfg_.q_scale != 1.0f || cfg_.residual_scale != 1.0f) {
         return false;
@@ -3339,7 +3355,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
         attn_out_all.resize((size_t) n_tokens * q_dim);
         proj_all.resize((size_t) n_tokens * n_embd);
         ffn_xn_all.resize((size_t) n_tokens * n_embd);
-        if (cfg_.n_expert == 0) {
+        if (cfg_.n_expert == 0 || cfg_.n_layer_dense_lead > 0) {   // some layers may be plain
             ffn_all.resize((size_t) n_tokens * cfg_.n_ff);
             ffn_gate_all.resize((size_t) n_tokens * cfg_.n_ff);
             fout_all.resize((size_t) n_tokens * n_embd);
@@ -3526,7 +3542,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                     for (uint32_t i = 0; i < kv_dim; ++i) kp[i] = std::max(-cfg_.clamp_kqv, std::min(cfg_.clamp_kqv, kp[i]));
                     for (uint32_t i = 0; i < kv_dim; ++i) vp[i] = std::max(-cfg_.clamp_kqv, std::min(cfg_.clamp_kqv, vp[i]));
                 }
-                if (quirks_.qk_norm) {
+                if (quirks_.qk_norm && !quirks_.qk_norm_after_rope) {
                     if (quirks_.qk_norm_full_width) {
                         rms_norm_vec(qp, lw->q_norm.data(), qp, q_dim, rms_eps);
                         rms_norm_vec(kp, lw->k_norm.data(), kp, kv_dim, rms_eps);
@@ -3554,6 +3570,12 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                     for (uint32_t h = 0; h < cfg_.n_head_kv; ++h) {
                         rope_neox_cached(kp + (size_t) h * cfg_.head_dim, n_rot_l, rope_local.data());
                     }
+                }
+                if (quirks_.qk_norm && quirks_.qk_norm_after_rope) {
+                    for (uint32_t h = 0; h < n_head; ++h)
+                        rms_norm_vec(qp + (size_t) h * cfg_.head_dim, lw->q_norm.data(), qp + (size_t) h * cfg_.head_dim, cfg_.head_dim, rms_eps);
+                    for (uint32_t h = 0; h < cfg_.n_head_kv; ++h)
+                        rms_norm_vec(kp + (size_t) h * cfg_.head_dim, lw->k_norm.data(), kp + (size_t) h * cfg_.head_dim, cfg_.head_dim, rms_eps);
                 }
 
                 write_kv_cache(l, pos, kp, vp);
@@ -3764,7 +3786,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                 }
             } });
 
-            if (cfg_.n_expert > 0) {
+            if (cfg_.n_expert > 0 && l >= cfg_.n_layer_dense_lead) {
                 // MoE branch. With an ExpertTier the experts of the whole block are
                 // computed at once; otherwise token by token.
                 std::vector<float> mixed;
@@ -3779,7 +3801,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                         std::copy_n(mixed.data() + p * n_embd, n_embd, expert_out.data());
                     } else {
                         matvec(lw->router, cfg_.n_expert, n_embd, xnp, router_logits.data());
-                        auto selected = moe_route(router_logits, cfg_.n_expert_used, cfg_.moe_norm_w, cfg_.moe_w_scale);
+                        auto selected = route(*lw, router_logits);
                         maybe_prefetch_experts(*lw, l, selected);
                         maybe_predict_next_layer(l, xnp, selected);
                         std::fill(expert_out.begin(), expert_out.end(), 0.0f);
@@ -3896,7 +3918,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                 g_active_backend == DESIREEIA_BACKEND_CUDA && cuda_kv_ready_ &&
                 kv_quantized_ && quirks_.ffn_gated && cfg_.n_expert == 0 &&
                 !quirks_.alibi && !quirks_.mla &&
-                !(quirks_.qk_norm && quirks_.qk_norm_full_width) &&
+                !(quirks_.qk_norm && quirks_.qk_norm_full_width) && !quirks_.qk_norm_after_rope &&
                 !quirks_.no_pre_norm && !quirks_.layer_norm &&
                 !quirks_.parallel_residual &&
                 (!quirks_.attn_gate || cuda_layer_ready(lw->attn_gate)) &&
@@ -4136,7 +4158,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                 for (uint32_t i = 0; i < kv_dim; ++i) v[i] = std::max(-cfg_.clamp_kqv, std::min(cfg_.clamp_kqv, v[i]));
             }
 
-            if (quirks_.qk_norm) {
+            if (quirks_.qk_norm && !quirks_.qk_norm_after_rope) {
               ScopedTimer t(profile_counters().ns_ser_norm);
                 if (quirks_.qk_norm_full_width) {
                     rms_norm_vec(q.data(), lw->q_norm.data(), q.data(), q_dim, rms_eps);
@@ -4166,6 +4188,12 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                 for (uint32_t h = 0; h < cfg_.n_head_kv; ++h) {
                     rope_neox_cached(k.data() + (size_t) h * cfg_.head_dim, n_rot_l, rope_cache.data());
                 }
+            }
+            if (quirks_.qk_norm && quirks_.qk_norm_after_rope) {
+                for (uint32_t h = 0; h < n_head; ++h)
+                    rms_norm_vec(q.data() + (size_t) h * cfg_.head_dim, lw->q_norm.data(), q.data() + (size_t) h * cfg_.head_dim, cfg_.head_dim, rms_eps);
+                for (uint32_t h = 0; h < cfg_.n_head_kv; ++h)
+                    rms_norm_vec(k.data() + (size_t) h * cfg_.head_dim, lw->k_norm.data(), k.data() + (size_t) h * cfg_.head_dim, cfg_.head_dim, rms_eps);
             }
 
             write_kv_cache(l, pos, k.data(), v.data());
@@ -4382,7 +4410,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                 }
             } }
 
-            if (cfg_.n_expert > 0) {
+            if (cfg_.n_expert > 0 && l >= cfg_.n_layer_dense_lead) {
                 // Router: one logit per expert, then softmax + top-k (see
                 // models/moe_route.h). Weighted combination of the FFN
                 // outputs of only the selected experts, fetched from
@@ -4392,7 +4420,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                     tier_mix(*lw, l, xnp, 1, expert_out.data());
                 } else {
                     matvec(lw->router, cfg_.n_expert, n_embd, xnp, router_logits.data());
-                    auto selected = moe_route(router_logits, cfg_.n_expert_used, cfg_.moe_norm_w, cfg_.moe_w_scale);
+                    auto selected = route(*lw, router_logits);
                     maybe_prefetch_experts(*lw, l, selected);
                     maybe_predict_next_layer(l, xnp, selected);
 
@@ -4611,7 +4639,7 @@ bool DenseForward::pipeline_supported() const {
     // The model-level shape of the fused device layer (per-layer checks
     // are made at every step; a layer that falls off fails the step).
     const bool layer_ok = quirks_.ffn_gated && cfg_.n_expert == 0 && !quirks_.alibi && !quirks_.mla &&
-        !(quirks_.qk_norm && quirks_.qk_norm_full_width) && !quirks_.no_pre_norm && !quirks_.layer_norm &&
+        !(quirks_.qk_norm && quirks_.qk_norm_full_width) && !quirks_.qk_norm_after_rope && !quirks_.no_pre_norm && !quirks_.layer_norm &&
         !quirks_.parallel_residual && cfg_.clamp_kqv <= 0.0f;
     return head_ok && embd_ok && layer_ok;
 }

@@ -42,8 +42,15 @@ ArchKind detect_arch(const std::string& tag) {
     }
 
     // --- qwen family ---
-    if (tag == "qwen2" || tag == "qwen2moe") return ArchKind::Qwen2;
-    if (tag == "qwen3" || tag == "qwen3moe") return ArchKind::Qwen3;
+    if (tag == "qwen2" || tag == "qwen2moe" || tag == "qwen2vl") return ArchKind::Qwen2;   // text part
+    if (tag == "qwen3" || tag == "qwen3moe" || tag == "qwen3vl" || tag == "qwen3vlmoe") return ArchKind::Qwen3;
+    if (tag == "dots1") return ArchKind::Qwen3;
+    if (tag == "bailingmoe2") return ArchKind::BailingMoe2;
+    if (tag == "hunyuan-moe" || tag == "hunyuan_vl" || tag == "maincoder") return ArchKind::QkAfterRope;
+    if (tag == "chatglm") return ArchKind::ChatGlm;
+    if (tag == "deepseek") return ArchKind::DenseGqa;
+    // QK-norm over the whole Q and K, like olmoe.
+    if (tag == "minimax-m2") return ArchKind::Olmoe;
     if (tag == "qwen35" || tag == "qwen35moe" || tag == "qwen4exp") return ArchKind::Qwen35;
     if (tag == "deepseek4") return ArchKind::DeepSeek4;
     // qwen v1: no quirks beyond SiLU + gated FFN, same shape as DenseGqa.
@@ -169,7 +176,8 @@ bool arch_rope_adjacent_pairs(const std::string& tag) {
            tag == "smollm3"   || tag == "nanbeige" || tag == "mistral" ||
            tag == "arcee"     || tag == "cohere2"  || tag == "command-r" ||
            tag == "ernie4_5"  || tag == "mistral3" || tag == "glm4"     ||
-           tag == "olmo"      || tag == "granite"  || tag == "granitemoe";
+           tag == "olmo"      || tag == "granite"  || tag == "granitemoe" ||
+           tag == "chatglm"   || tag == "deepseek" || tag == "maincoder";
 }
 
 DenseQuirks quirks_for(ArchKind kind) {
@@ -307,6 +315,18 @@ DenseQuirks quirks_for(ArchKind kind) {
             break;
         case ArchKind::Granite:
             q.qkv_bias = true; // read if present
+            break;
+        case ArchKind::ChatGlm:
+            q.qkv_bias = true;
+            q.fused_gate_up = true;
+            break;
+        case ArchKind::BailingMoe2:
+            q.fused_qkv = true;
+            q.qk_norm = true;
+            break;
+        case ArchKind::QkAfterRope:
+            q.qk_norm = true;
+            q.qk_norm_after_rope = true;
             break;
         case ArchKind::Phi3:
             q.gelu_tanh = false; // SiLU, gated FFN

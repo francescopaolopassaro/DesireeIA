@@ -11,7 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <chrono>
+#include <cstring>
 
 namespace desireeia {
 
@@ -179,12 +179,20 @@ bool ExpertTier::open(ModelReader& rd, const std::vector<uint32_t>& layers, uint
                                         (uint64_t) n_embd * l.down.row_bytes);
     }
     uint64_t slots = blob ? vram_bytes / blob : 0;
-    min_batch_ = 0;
-    if (slots) {
-        if (const char* v = std::getenv("DESIREEIA_EXPERT_MIN_BATCH")) min_batch_ = (size_t) std::max(1, std::atoi(v));
-        else min_batch_ = measure(layers.front());
-        if (!min_batch_) slots = 0;
-    }
+    // A resident expert runs on the device from this many tokens on. Fixed, not
+    // timed: CPU and device round differently, so a choice that changes between
+    // runs changes the text. DESIREEIA_EXPERT_MIN_BATCH raises it.
+    min_batch_ = 1;
+    if (const char* v = std::getenv("DESIREEIA_EXPERT_MIN_BATCH")) min_batch_ = (size_t) std::max(1, std::atoi(v));
+    if (std::getenv("DESIREEIA_EXPERT_LOG"))
+        std::fprintf(stderr, "expert slots: %llu in VRAM, device used from %zu tokens per expert\n",
+                     (unsigned long long) slots, min_batch_);
+    // With room for only some experts, which ones are on the device follows the
+    // requests served so far, and CPU and device round differently: the same
+    // prompt can then be answered differently. DESIREEIA_DETERMINISTIC=1 keeps
+    // every expert on the CPU in that case.
+    const char* fixed = std::getenv("DESIREEIA_DETERMINISTIC");
+    if (fixed && std::strcmp(fixed, "0") != 0 && slots / layers_.size() < n_expert) slots = 0;
     // The policy counts mixture layers only; map them in order.
     policy_.init((uint32_t) layers_.size(), n_expert, slots);
     return true;
@@ -248,32 +256,6 @@ bool ExpertTier::product(uint32_t layer, uint32_t e, bool on_device, const float
     activate();
     host(l.down, (size_t) e * n_embd_, n_embd_, n_ff_, up.data(), out);
     return true;
-}
-
-size_t ExpertTier::measure(uint32_t layer) {
-    if (!upload(layer, 0)) return 0;
-    static constexpr size_t kSizes[] = {1, 8, 64};
-    std::vector<float> x(kSizes[2] * n_embd_), out(x.size());
-    for (size_t i = 0; i < x.size(); ++i) x[i] = (float) ((int) (i * 2654435761u % 201) - 100) / 100.0f;
-    auto best_of = [&](bool on_device, size_t n) {
-        double best = 1e30;
-        for (int rep = 0; rep < 4; ++rep) { // the first one only warms up
-            const auto t0 = std::chrono::steady_clock::now();
-            if (!product(layer, 0, on_device, x.data(), n, out.data())) return 1e30;
-            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            if (rep) best = std::min(best, s);
-        }
-        return best;
-    };
-    size_t from = 0;
-    for (int i = 2; i >= 0; --i) { // the device has to win from that size upwards
-        if (best_of(true, kSizes[i]) >= 0.85 * best_of(false, kSizes[i])) break;
-        from = kSizes[i];
-    }
-    layers_[layer].slots[0] = Slot{};
-    if (std::getenv("DESIREEIA_EXPERT_LOG"))
-        std::fprintf(stderr, "expert slots: device used from %zu tokens per expert (0 = never)\n", from);
-    return from;
 }
 
 void ExpertTier::run(uint32_t layer, const float* x, size_t n, size_t k, const uint32_t* chosen,

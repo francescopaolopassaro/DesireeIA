@@ -6,6 +6,10 @@
   on by default when more than one GPU is visible. Tested with logical slots on one card only.
 - New architectures: DeepSeek V4 and Qwen4 (`qwen4exp`), verified on synthetic models only.
 - Fixed: Qwen2 / Qwen3.5 tokenization differed from the reference on code, repeated spaces and punctuation.
+- New architectures on the dense engine: Qwen2-VL and Qwen3-VL (text only), Qwen3-VL MoE, MiniMax-M2, ChatGLM,
+  DeepSeek, dots1, Bailing MoE 2, Hunyuan MoE and VL (text only), Maincoder. Verified on synthetic models only.
+- Fixed: MoE answers could differ from one run to the next, because the GPU threshold was timed at load. Where only
+  part of the experts fits in VRAM, `DESIREEIA_DETERMINISTIC=1` makes answers repeatable.
 
 ## `DesireeIA` 0.4.9 · engine 0.4.7 (ABI 6)
 

@@ -82,10 +82,6 @@ private:
     bool upload(uint32_t layer, uint32_t e);
     // One expert over n inputs, on the CPU or with its VRAM copy.
     bool product(uint32_t layer, uint32_t e, bool on_device, const float* x, size_t n, float* out);
-    // Smallest group of tokens for which the device beats the CPU on this
-    // machine, timed on one expert; 0 when it never does.
-    size_t measure(uint32_t layer);
-
     uint32_t n_embd_ = 0, n_ff_ = 0, n_expert_ = 0;
     float clamp_ = 0.0f;
     std::vector<Layer> layers_; // indexed by model layer

@@ -80,6 +80,9 @@ enum class ArchKind {
     Phi2,      // one LayerNorm feeds attention and FFN (parallel), fused QKV, GELU FFN, output bias
     GptNeoX,   // fused QKV, LayerNorm, GELU; parallel or sequential as the file declares
     Granite,   // embedding, attention, residual and logit scales; dense or experts
+    ChatGlm,   // biased QKV, fused gate+up FFN, plain pre-norm
+    BailingMoe2, // fused QKV without bias, per-head QK-norm
+    QkAfterRope, // per-head QK-norm applied after the rotation (hunyuan, maincoder)
     Phi3,      // RMSNorm before attention and FFN; QKV fused, gate+up fused
     Falcon,    // parallel topology like Cohere2, but with QKV fused into
                // one tensor (DenseQuirks::fused_qkv) and LayerNorm WITH
@@ -249,6 +252,9 @@ struct DenseQuirks {
     // instead of per head, both produce plausible-looking values and
     // degenerate text, so the source and the broadcast shape both matter.
     bool attn_gate = false;
+
+    // The per-head QK-norm comes after RoPE instead of before it.
+    bool qk_norm_after_rope = false;
 };
 
 DESIREEIA_INTERNAL DenseQuirks quirks_for(ArchKind kind);

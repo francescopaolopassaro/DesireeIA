@@ -633,6 +633,12 @@ Backends are probed and the strongest available one is selected automatically, i
 4. Metal (Apple Silicon)
 5. CPU (always available — scalar fallback if AVX2 isn't present)
 
+### Repeatable answers from MoE models
+
+When only part of the experts fits in VRAM, which ones are there follows the requests served so far, and CPU and GPU
+round differently: the same prompt can get a different answer. `DESIREEIA_DETERMINISTIC=1` keeps the experts on the CPU
+in that case (slower when the GPU is faster than the CPU).
+
 ### Several GPUs
 
 With more than one NVIDIA GPU the model is split by layers, as llama.cpp does: each GPU holds a run of consecutive
