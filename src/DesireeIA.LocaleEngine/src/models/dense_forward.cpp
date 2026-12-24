@@ -424,7 +424,15 @@ static void matvec_batch(const MatVec& m, size_t r, size_t c, const float* x, si
     // ran on the GPU. Measured on gemma-2b: prefill was 30 tok/s against
     // 58 tok/s decode, slower per token than decode despite prefill being
     // the part that can actually be batched.
-    if (g_active_backend == DESIREEIA_BACKEND_CUDA) {
+    // A tiny matrix (a gate of a few rows) costs less on the CPU than a device round trip per token.
+    if (g_active_backend == DESIREEIA_BACKEND_CUDA && !(n_tok >= 8 && r * c <= ((size_t) 1 << 16))) {
+        const bool q8 = m.format == MatVecFormat::Q8_0;
+        if (n_tok >= 8 && m.cuda_qs && (q8 ? m.cuda_scale != nullptr : cuda_fmt_of(m.format) != 0) &&
+            matmul_gemm_cuda_batch(cuda_fmt_of(m.format), m.cuda_qs.get(), q8 ? m.cuda_scale.get() : nullptr,
+                                   r, c, x, n_tok, y) == DESIREEIA_OK) {
+            apply_lora_batch(m, r, c, x, n_tok, y);
+            return;
+        }
         if (m.format == MatVecFormat::Q8_0 && m.cuda_qs && m.cuda_scale) {
             for (size_t tk = 0; tk < n_tok; ++tk) {
                 matmul_q8_0_cuda_resident(m.cuda_qs.get(), m.cuda_scale.get(), r, c, x + tk * c, y + tk * r);

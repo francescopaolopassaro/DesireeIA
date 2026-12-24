@@ -5086,6 +5086,26 @@ __global__ void dequant_f16_kernel(int fmt, const uint8_t* __restrict__ w, const
         const uint8_t q = b[2 + (j % 16)];
         const int n = (j < 16 ? (q & 0xF) : (q >> 4)) - 8;
         v = (float) n * __half2float(*reinterpret_cast<const __half*>(b));
+    } else if (fmt == DESIREEIA_CUDA_FMT_Q4_1) {      // 20 bytes: d, min, qs[16]
+        const uint8_t* b = w + (row * (cols / 32) + c / 32) * 20;
+        const int j = (int) (c % 32);
+        const uint8_t q = b[4 + (j % 16)];
+        const int n = j < 16 ? (q & 0xF) : (q >> 4);
+        v = (float) n * __half2float(*reinterpret_cast<const __half*>(b))
+            + __half2float(*reinterpret_cast<const __half*>(b + 2));
+    } else if (fmt == DESIREEIA_CUDA_FMT_Q5_0 || fmt == DESIREEIA_CUDA_FMT_Q5_1) {
+        // 22 bytes: d, qh, qs[16]; Q5_1 is 24 with a minimum after d. qh bit j is the fifth bit of value j.
+        const bool q51 = fmt == DESIREEIA_CUDA_FMT_Q5_1;
+        const size_t bsz = q51 ? 24 : 22, hb = q51 ? 4 : 2;
+        const uint8_t* b = w + (row * (cols / 32) + c / 32) * bsz;
+        const int j = (int) (c % 32);
+        const uint32_t qh = (uint32_t) b[hb] | ((uint32_t) b[hb + 1] << 8) |
+                            ((uint32_t) b[hb + 2] << 16) | ((uint32_t) b[hb + 3] << 24);
+        const uint8_t q = b[hb + 4 + (j % 16)];
+        const int n = (j < 16 ? (q & 0xF) : (q >> 4)) | ((int) ((qh >> j) & 1) << 4);
+        const float d = __half2float(*reinterpret_cast<const __half*>(b));
+        v = q51 ? d * (float) n + __half2float(*reinterpret_cast<const __half*>(b + 2))
+                : d * (float) (n - 16);
     } else if (fmt == DESIREEIA_CUDA_FMT_Q4_K || fmt == DESIREEIA_CUDA_FMT_Q5_K) {
         const bool q5 = fmt == DESIREEIA_CUDA_FMT_Q5_K;
         const size_t bsz = q5 ? 176 : 144;
@@ -5273,7 +5293,8 @@ __global__ void __launch_bounds__(256) wmma_gemm_kernel(const __half* __restrict
 // FP16 copies of the matrices of ONE layer. The prefill runs layer by layer
 // (every chunk of the prompt through layer l before layer l+1), so each
 // matrix is expanded once per prompt and reused by every chunk.
-constexpr int kTcSlots = 8;   // q, k, v, o, gate, up, down, attention gate
+constexpr int kTcSlots = 9;   // q, k, v, o, gate, up, down, attention gate, one-off batch
+constexpr int kTcBatchSlot = 8;
 struct TensorCoreScratch {
     __half* w[kTcSlots] = {};  size_t w_cap[kTcSlots] = {};
     bool ready[kTcSlots] = {};
@@ -6567,7 +6588,10 @@ static bool tc_supported(int fmt, size_t cols, size_t rows) {
     if (!enabled || rows % 16 != 0 || cols % 32 != 0 || rows < 64) return false;
     switch (fmt) {
         case 0:
-        case DESIREEIA_CUDA_FMT_Q4_0: return true;
+        case DESIREEIA_CUDA_FMT_Q4_0:
+        case DESIREEIA_CUDA_FMT_Q4_1:
+        case DESIREEIA_CUDA_FMT_Q5_0:
+        case DESIREEIA_CUDA_FMT_Q5_1: return true;
         case DESIREEIA_CUDA_FMT_Q4_K:
         case DESIREEIA_CUDA_FMT_Q5_K:
         case DESIREEIA_CUDA_FMT_Q6_K: return cols % 256 == 0;
@@ -7038,6 +7062,31 @@ void tensor_core_release() {
     g_tc = TensorCoreScratch{};
 }
 } // namespace
+
+// A whole block of activations through one matrix on the tensor cores, for any format
+// tc_prepare covers. The matrix is expanded per call: far cheaper than one launch per token.
+int matmul_gemm_cuda_batch(int format, const void* d_w, const void* d_scale, size_t rows, size_t cols,
+                           const float* x, size_t n_tok, float* y) {
+    constexpr size_t kMaxWeights = (size_t) 48 << 20;    // the head of a large vocabulary stays on the other paths
+    if (!d_w || !x || !y || n_tok == 0 || n_tok > 4096 || rows * cols > kMaxWeights || !tc_supported(format, cols, rows)) {
+        return DESIREEIA_ERR_NOT_SUPPORTED;
+    }
+    slot_of(d_w);
+    cudaStream_t stream = scratch_stream();
+    const size_t m_pad = (n_tok + kGemmBM - 1) / kGemmBM * kGemmBM;
+    if (!tc_grow((void**) &g_scratch.d_bat_x, g_scratch.bat_x_cap, n_tok * cols * sizeof(float)) ||
+        !tc_grow((void**) &g_scratch.d_bat_y, g_scratch.bat_y_cap, m_pad * rows * sizeof(float))) {
+        return DESIREEIA_ERR_IO;
+    }
+    if (!tc_prepare(kTcBatchSlot, format, d_w, d_scale, rows, cols, stream)) return DESIREEIA_ERR_NOT_SUPPORTED;
+    cudaMemcpyAsync(g_scratch.d_bat_x, x, n_tok * cols * sizeof(float), cudaMemcpyHostToDevice, stream);
+    if (!tc_gemm(kTcBatchSlot, g_scratch.d_bat_x, cols, rows, (uint32_t) n_tok, g_scratch.d_bat_y, false, stream) ||
+        cudaGetLastError() != cudaSuccess) {
+        return DESIREEIA_ERR_IO;
+    }
+    cudaMemcpyAsync(y, g_scratch.d_bat_y, n_tok * rows * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    return cudaStreamSynchronize(stream) == cudaSuccess ? DESIREEIA_OK : DESIREEIA_ERR_IO;
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  Batched whole-layer prefill.

@@ -558,6 +558,9 @@ DESIREEIA_INTERNAL int matmul_kquant_cuda_resident_same_x(const CudaKQuantJob* j
 // weight read once for all of them instead of once per column. y is
 // [token][row]. Returns NOT_SUPPORTED for formats without a batched
 // kernel, so the caller falls back to its per-column path.
+// Same result for any format the tensor-core path covers (d_scale: Q8_0 only, else null).
+DESIREEIA_INTERNAL int matmul_gemm_cuda_batch(int format, const void* d_w, const void* d_scale, size_t rows,
+                                             size_t cols, const float* x, size_t n_tok, float* y);
 DESIREEIA_INTERNAL int matmul_kquant_cuda_batch(int format, const void* d_w, size_t rows, size_t cols,
                                                const float* x, size_t n_tok, float* y);
 // Prefill attention for a whole batch: one block per (token, head) pair,
