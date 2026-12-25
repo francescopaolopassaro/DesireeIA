@@ -577,7 +577,8 @@ struct HyDev {
     float *out_norm = nullptr, *freq = nullptr;
     float* arena = nullptr;                           // recurrent state of every layer
     size_t arena_floats = 0;
-    std::vector<float*> saved;                        // copies of the arena, by slot
+    std::vector<float*> saved;                        // copies of the arena by slot, in pinned memory: the device has better uses for its own
+    float* spare = nullptr;                           // one on the device: the state before a guess, or on its way to a slot
     size_t kv_cap = 0;
     // activations of a block
     size_t cap = 0;
@@ -596,6 +597,40 @@ struct HyDev {
     // Where to copy the recurrent state on the way through a block: after its first `cut` tokens, into `copy`.
     size_t cut = 0;
     float* copy = nullptr;
+    // A block of guessed tokens notes, for every layer, what its recurrent state was updated with. When only the first few
+    // guesses hold, the state from before the block is brought forward again with those: no pass through the layers, and
+    // one copy of the state instead of one per token.
+    float* notes = nullptr;
+    bool noting = false;
+    float* logits_few = nullptr;                      // [kHyGuess][n_vocab]
+    size_t note_cells() const { return (size_t) kHyGuess * std::max<size_t>(2 * channels() + 2 * c.v_heads, (size_t) c.streams * c.n_embd); }
+    float* note(size_t il, int part) const {          // 0: before the convolution, 1: after it, 2: alpha, 3: beta
+        const size_t ch = channels(), at[4] = {0, ch, 2 * ch, 2 * ch + c.v_heads};
+        return notes + il * note_cells() + kHyGuess * at[part];
+    }
+    void take_note(const HyDevLayer& l, int part, const float* from, size_t cells, cudaStream_t s) {
+        if (noting) cudaMemcpyAsync(note((size_t) (&l - layers.data()), part), from, cells * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    }
+    bool open_notes() { return notes || claim_memory(&notes, (layers.size() + 1) * note_cells() * sizeof(float)); }
+    // `arena` holds the state from before the block again: the first n tokens of the block go into it.
+    virtual bool replay(size_t n, cudaStream_t s) {
+        const size_t ch = channels();
+        const int st = (int) c.state_size;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            HyDevLayer& l = layers[il];
+            if (!l.m.recurrent) continue;
+            hy_conv_past_kernel<<<hy_grid(ch), 256, 0, s>>>(note(il, 0), arena + l.past_at, (uint32_t) ch, c.conv_kernel, (uint32_t) n);
+            // The outputs are not needed: they go where the activations of a block do.
+            auto run = [&](auto kern, int T) {
+                kern<<<c.v_heads, st, hy_state_smem(T, st, false), s>>>(note(il, 1), note(il, 2), note(il, 3), l.dt, l.a, w2, l.ssm_norm,
+                                                                        arena + l.state_at, w1, (uint32_t) ch, c.v_heads, c.k_heads,
+                                                                        (uint32_t) n, c.eps, c.streams > 0);
+            };
+            if (n <= 4) run(hy_state_kernel<4, false>, 4);
+            else run(hy_state_kernel<kHyTok, false>, kHyTok);
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
     int8_t* xq = nullptr;
     float* xs = nullptr;
     int32_t* xsum = nullptr;
@@ -628,9 +663,12 @@ struct HyDev {
         cudaDeviceSynchronize();
         free_block();
         for (void* p : owned) cudaFree(p);
-        for (float* p : saved) if (p) cudaFree(p);
+        for (float* p : saved) if (p) cudaFreeHost(p);
+        if (spare) cudaFree(spare);
         for (HyDevLayer& l : layers) for (void* p : {(void*) l.kc, (void*) l.vc, (void*) l.index_raw, (void*) l.index_pooled}) if (p) cudaFree(p);
         if (arena) cudaFree(arena);
+        if (notes) cudaFree(notes);
+        if (logits_few) cudaFree(logits_few);
         if (logits) cudaFree(logits);
         for (float* p : {part, part_max}) if (p) cudaFree(p);
         if (at_pos) cudaFree(at_pos);
@@ -695,8 +733,10 @@ struct HyDev {
     void input() { quantized = converted = false; }   // the next product reads a new activation
 
     // y [n][rows] = in [n][cols] x m
+    // Tokens in a block from which the tensor cores pay for preparing the weights.
+    static constexpr size_t kFew = kHyGuess + 1;
     bool mm(const HyMat& m, const float* in, size_t n, float* out, cudaStream_t s) {
-        if (n >= 8 && tc_supported(m.format, m.cols, m.rows) &&
+        if (n >= kFew && tc_supported(m.format, m.cols, m.rows) &&
             tc_prepare(kTcBatchSlot, m.format, m.w, m.scale, m.rows, m.cols, s) &&
             tc_gemm(kTcBatchSlot, in, m.cols, m.rows, (uint32_t) n, out, converted, s)) {
             converted = true;
@@ -715,6 +755,16 @@ struct HyDev {
             const dim3 grid((unsigned) ((m.rows + kMatmulQ80Warps - 1) / kMatmulQ80Warps), (unsigned) ((n + 7) / 8));
             matmul_q8_0_batch_kernel<kMatmulQ80Warps, 8><<<grid, dim3(DESIREEIA_CUDA_WARP, kMatmulQ80Warps), 0, s>>>(
                 static_cast<const int8_t*>(m.w), static_cast<const __half*>(m.scale), xq, xs, nb, m.rows, (uint32_t) n, out);
+            return true;
+        }
+        // The weights are read once for up to eight tokens.
+        if (n > 1 && m.cols % 256 == 0 && (m.format == DESIREEIA_CUDA_FMT_Q4_K || m.format == DESIREEIA_CUDA_FMT_Q6_K)) {
+            const dim3 grid((unsigned) ((m.rows + kMatmulQ80Warps - 1) / kMatmulQ80Warps), (unsigned) ((n + 7) / 8)), block(DESIREEIA_CUDA_WARP, kMatmulQ80Warps);
+            const uint8_t* w = static_cast<const uint8_t*>(m.w);
+            if (m.format == DESIREEIA_CUDA_FMT_Q4_K)
+                matmul_q4_k_batch_kernel<kMatmulQ80Warps, 8><<<grid, block, 0, s>>>(w, xq, xs, xsum, m.cols / 256, m.rows, (uint32_t) n, out);
+            else
+                matmul_q6_k_batch_kernel<kMatmulQ80Warps, 8><<<grid, block, 0, s>>>(w, xq, xs, m.cols / 256, m.rows, (uint32_t) n, out);
             return true;
         }
         for (size_t t = 0; t < n; ++t) {
@@ -766,6 +816,7 @@ struct HyDev {
             if (!mm_group(ms, outs, 2, n, s) || !mm(l.m.beta, h, n, w4, s) || !mm(l.m.alpha, h, n, w5, s)) return false;
         }
         float* past = arena + l.past_at;
+        take_note(l, 0, w1, n * ch, s);
         // conv
         hy_conv_kernel<<<hy_grid(n * ch), 256, 0, s>>>(w1, past, l.conv, w3, (uint32_t) ch, c.conv_kernel, (uint32_t) n);
         if (copy) {
@@ -773,6 +824,9 @@ struct HyDev {
             hy_conv_past_kernel<<<hy_grid(ch), 256, 0, s>>>(w1, copy + l.past_at, (uint32_t) ch, c.conv_kernel, (uint32_t) cut);
         }
         hy_conv_past_kernel<<<hy_grid(ch), 256, 0, s>>>(w1, past, (uint32_t) ch, c.conv_kernel, (uint32_t) n);
+        take_note(l, 1, w3, n * ch, s);
+        take_note(l, 2, w5, n * c.v_heads, s);
+        take_note(l, 3, w4, n * c.v_heads, s);
         // state
         const int st = (int) c.state_size;
         float* state = arena + l.state_at;

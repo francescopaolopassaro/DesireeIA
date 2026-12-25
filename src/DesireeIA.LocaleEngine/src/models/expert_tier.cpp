@@ -26,6 +26,7 @@ void ExpertResidency::init(uint32_t n_layers, uint32_t n_expert, uint64_t total_
     use_.assign(in_.size(), 0.0f);
     held_.assign(n_layers, 0);
     quota_.assign(n_layers, 0);
+    withheld_.assign(n_layers, 0);
     for (uint32_t l = 0; l < n_layers; ++l) {
         const uint64_t q = total_slots / n_layers + (l < total_slots % n_layers ? 1 : 0);
         quota_[l] = (uint32_t) std::min<uint64_t>(q, n_expert);
@@ -35,7 +36,7 @@ void ExpertResidency::init(uint32_t n_layers, uint32_t n_expert, uint64_t total_
 bool ExpertResidency::record(uint32_t layer, uint32_t e) {
     const size_t at = (size_t) layer * n_expert_ + e;
     use_[at] += 1.0f;
-    if (in_[at] || held_[layer] >= quota_[layer]) return false;
+    if (in_[at] || held_[layer] >= quota_[layer] - withheld_[layer]) return false;
     in_[at] = 1;
     ++held_[layer];
     return true;
@@ -75,10 +76,37 @@ std::vector<ExpertSwap> ExpertResidency::tick() {
     return swaps;
 }
 
+uint32_t ExpertResidency::replace(uint32_t layer, uint32_t e) {
+    const size_t base = (size_t) layer * n_expert_;
+    if (in_[base + e] || use_[base + e] < rule_.min_use) return kNone;
+    uint32_t least = kNone;
+    for (uint32_t i = 0; i < n_expert_; ++i)
+        if (in_[base + i] && (least == kNone || use_[base + i] < use_[base + least])) least = i;
+    if (least == kNone || use_[base + e] < use_[base + least] + rule_.gain) return kNone;
+    in_[base + least] = 0;
+    in_[base + e] = 1;
+    return least;
+}
+
+void ExpertResidency::fade() {
+    for (float& u : use_) u *= rule_.decay;
+}
+
+std::vector<uint32_t> ExpertResidency::likely(uint32_t layer, size_t most) const {
+    const size_t base = (size_t) layer * n_expert_;
+    std::vector<uint32_t> out;
+    for (uint32_t e = 0; e < n_expert_; ++e) if (!in_[base + e] && use_[base + e] > 0.0f) out.push_back(e);
+    std::sort(out.begin(), out.end(), [&](uint32_t a, uint32_t b) {
+        return use_[base + a] != use_[base + b] ? use_[base + a] > use_[base + b] : a < b;
+    });
+    if (out.size() > most) out.resize(most);
+    return out;
+}
+
 std::vector<ExpertSwap> ExpertResidency::settle(uint32_t layer, const uint32_t* counts, size_t n) {
     std::vector<ExpertSwap> swaps;
     const size_t base = (size_t) layer * n_expert_;
-    const uint32_t quota = std::min(quota_[layer], n_expert_);
+    const uint32_t quota = std::min(quota_[layer] - withheld_[layer], n_expert_);
     // The counts are worth as much as those of the last few dozen single tokens.
     const float fade = std::pow(rule_.decay, (float) n / (float) rule_.every), worth = std::min(1.0f, 32.0f / (float) n);
     std::vector<uint32_t> order(n_expert_), gone;
@@ -372,26 +400,28 @@ bool ExpertTier::used(uint32_t layer, uint32_t e, uint32_t times) {
     return took;
 }
 
-std::vector<HySwap> ExpertTier::tick() {
-    ++steps_;
-    std::vector<HySwap> out;
-    for (const ExpertSwap& s : policy_.tick()) out.push_back({s.layer, s.in, s.out});
-    return out;
-}
-
 void ExpertTier::warm() {
     uint64_t total = 0;
     size_t n = 0;
     for (const Layer& l : layers_)
         if (l.gate.mapped) for (int part = 0; part < 3; ++part) { bytes((uint32_t) (&l - layers_.data()), 0, part, n); total += (uint64_t) n * n_expert_; }
-    if (!total || !warmers_.empty() || FileMap::free_memory() < total + (4ull << 30)) return;
+    // Clean pages of the file, which the system takes back when it needs them: a small margin is enough. Where they do
+    // not all fit, as many of each layer as there is room for.
+    constexpr uint64_t kMargin = 2ull << 30;
+    const uint64_t room = FileMap::free_memory();
+    if (!total || !warmers_.empty() || room <= kMargin) return;
+    const uint32_t each = (uint32_t) std::min<uint64_t>(n_expert_, (uint64_t) ((double) n_expert_ * (double) (room - kMargin) / (double) total));
+    warm_all_ = each == n_expert_;
+    if (std::getenv("DESIREEIA_EXPERT_LOG"))
+        std::fprintf(stderr, "experts read ahead: %u of %u per layer (%.1f GB in all, %.1f GB free)\n", each, n_expert_, total / 1073741824.0, room / 1073741824.0);
     static constexpr uint32_t kThreads = 4;
+    warming_ = kThreads;
     for (uint32_t i = 0; i < kThreads; ++i)
-        warmers_.emplace_back([this, i] {
+        warmers_.emplace_back([this, i, each] {
             volatile uint8_t sink = 0;
             for (uint32_t layer = i; layer < layers_.size(); layer += kThreads) {
                 if (!layers_[layer].gate.mapped) continue;
-                for (uint32_t e = 0; e < n_expert_; ++e)
+                for (uint32_t e = 0; e < each; ++e)
                     for (int part = 0; part < 3; ++part) {
                         if (stop_.load(std::memory_order_relaxed)) return;
                         size_t count = 0;
@@ -400,6 +430,7 @@ void ExpertTier::warm() {
                     }
             }
             (void) sink;
+            --warming_;
         });
 }
 
@@ -418,10 +449,11 @@ void ExpertTier::want(uint32_t layer, const uint32_t* experts, size_t n) {
     if (!map_) return;
     std::unordered_map<const FileMap*, std::vector<std::pair<uint64_t, uint64_t>>> ranges;
     const Layer& l = layers_[layer];
+    const bool warm = warm_all_ && warming_.load(std::memory_order_relaxed) == 0;
     for (size_t i = 0; i < n; ++i) {
         // An expert read recently is still in memory, and asking for it again costs more than the reading it would save.
         uint32_t& seen = last_read_[(size_t) layer * n_expert_ + experts[i]];
-        const bool recent = seen && steps_ - seen < kStillResident;
+        const bool recent = warm ? steps_ - seen < kStillWarm : seen && steps_ - seen < kStillResident;
         seen = steps_;
         if (recent) continue;
         for (int part = 0; part < 3; ++part) {
@@ -459,19 +491,24 @@ void ExpertTier::host_sum(uint32_t layer, const float* x, const Job* jobs, size_
             std::copy(s1.begin(), s1.begin() + cols / 32, scale.begin() + t * (cols / 32));
         }
     };
-    ThreadPool::global().parallel_for_units(n_jobs, [&](size_t from, size_t to) {
+    // One token for all: its input is quantized once, here, and the pool wakes up only once.
+    bool one = types[0] || types[1];
+    for (size_t k = 0; k < n_jobs; ++k) one = one && jobs[k].n == 1 && jobs[k].tokens[0] == jobs[0].tokens[0];
+    if (one && n_jobs) quantize(x + (size_t) jobs[0].tokens[0] * e, e, 1, work[0].xq, work[0].xs);
+    auto prepare = [&](size_t from, size_t to) {
         std::vector<float> row;
         for (size_t k = from; k < to; ++k) {
             Work& w = work[k];
             const size_t n = jobs[k].n;
             w.gate.resize(n * f); w.up.resize(n * f); w.out.resize(n * e);
             w.left.store(2 * in_parts, std::memory_order_relaxed);
-            if (!types[0] && !types[1]) continue;
+            if (one || (!types[0] && !types[1])) continue;
             row.resize(n * e);
             for (size_t t = 0; t < n; ++t) std::copy_n(x + (size_t) jobs[k].tokens[t] * e, e, row.data() + t * e);
             quantize(row.data(), e, n, w.xq, w.xs);
         }
-    });
+    };
+    if (one) prepare(0, n_jobs); else ThreadPool::global().parallel_for_units(n_jobs, prepare);
     const size_t first = n_jobs * 2 * in_parts;
     ThreadPool::global().parallel_for_units(n_before + first + n_jobs * out_parts, [&](size_t from, size_t to) {
         for (size_t unit = from; unit < to; ++unit) {
@@ -484,6 +521,7 @@ void ExpertTier::host_sum(uint32_t layer, const float* x, const Job* jobs, size_
             const size_t r0 = (down ? at : at % in_parts) * step, r1 = std::min(r0 + step, rows);
             const Job& job = jobs[k];
             Work& w = work[k];
+            const Work& in = one ? work[0] : w;        // whose quantized input it reads
             if (down) while (!w.ready.load(std::memory_order_acquire)) std::this_thread::yield();
             const Matrix& m = part == 0 ? l.gate : part == 1 ? l.up : l.down;
             size_t bytes_all = 0;
@@ -492,7 +530,7 @@ void ExpertTier::host_sum(uint32_t layer, const float* x, const Job* jobs, size_
             for (size_t t = 0; t < job.n; ++t) {
                 float* to_rows = dst + t * rows + r0;
                 if (types[part])
-                    matmul_iq_rows(types[part], data, r0, r1, cols, (down ? w.q : w.xq).data() + t * cols, (down ? w.scale : w.xs).data() + t * (cols / 32), to_rows);
+                    matmul_iq_rows(types[part], data, r0, r1, cols, (down ? w.q : in.xq).data() + t * cols, (down ? w.scale : in.xs).data() + t * (cols / 32), to_rows);
                 else
                     mv_apply_raw(m.format, data + r0 * m.row_bytes, r1 - r0, cols, down ? w.up.data() + t * f : x + (size_t) job.tokens[t] * e, 1, to_rows);
             }

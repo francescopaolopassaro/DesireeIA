@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -36,6 +37,27 @@ private:
     FileMap() = default;
     const uint8_t* data_ = nullptr;
     uint64_t size_ = 0;
+};
+
+// Thousands of small pieces scattered over a file much larger than memory, read straight from the disk with many
+// requests in flight: more than twice as fast as page faults, and nothing else is pushed out of memory. Windows only
+// (elsewhere the hint of FileMap::prefetch does the same), and only while this process has no mapping of the file,
+// which makes such reads several times slower.
+class DirectReader {
+public:
+    static std::shared_ptr<DirectReader> open(const std::string& path); // null where not available
+    ~DirectReader();
+    DirectReader(const DirectReader&) = delete;
+    DirectReader& operator=(const DirectReader&) = delete;
+
+    // Hands piece i, `bytes` (4096 at most) from offsets[i], to take(i, data), from several threads and in any order.
+    // False when a read failed: some pieces may have been handed over already.
+    bool read(const std::vector<uint64_t>& offsets, size_t bytes, const std::function<void(size_t, const uint8_t*)>& take);
+
+private:
+    DirectReader() = default;
+    struct Lane;
+    std::vector<std::unique_ptr<Lane>> lanes_;
 };
 
 }

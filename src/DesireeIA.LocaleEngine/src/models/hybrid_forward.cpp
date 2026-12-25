@@ -133,8 +133,11 @@ bool HybridForward::open(ModelReader& rd, const ModelMeta& meta, int32_t backend
         if (!matrix(p + "ffn_gate" + ffn, n_ff_, n_embd_, l.ffn_gate) ||
             !matrix(p + "ffn_up" + ffn, n_ff_, n_embd_, l.ffn_up) ||
             !matrix(p + "ffn_down" + ffn, n_embd_, n_ff_, l.ffn_down)) return false;
+        // The gate stays as it is in the file: re-encoded for the device, its one row would cost a launch per token.
+        const bool exact = streams_ > 0;
         if (n_expert_ && (!matrix(p + "ffn_gate_inp.weight", n_expert_, n_embd_, l.router) ||
-                          !matrix(p + "ffn_gate_inp_shexp.weight", 1, n_embd_, l.shared_gate))) return false;
+                          !(exact ? mv_load(rd, p + "ffn_gate_inp_shexp.weight", 1, n_embd_, l.shared_gate, false)
+                                  : matrix(p + "ffn_gate_inp_shexp.weight", 1, n_embd_, l.shared_gate)))) return false;
         if (l.recurrent) {
             if (!pair(p + "attn_qkv_gate.weight", qkv_dim + inner_, p + "attn_qkv.weight", qkv_dim, l.qkv,
                       p + "attn_gate.weight", l.z, l.qkv_gate, l.joined_qkv) ||
@@ -738,7 +741,7 @@ bool HybridForward::open_qwen4(ModelReader& rd, const ModelMeta& meta) {
         fail_ = "hybrid model: an FP8 n-gram table is not supported";
         return false;
     }
-    if (!ngram_table_.open(rd, "per_layer_token_embd.weight", ngram_rows_, ngram_dim_)) {
+    if (!ngram_table_.open(rd, "per_layer_token_embd.weight", ngram_rows_, ngram_dim_, true)) {
         fail_ = "cannot load the n-gram table";
         return false;
     }
@@ -851,13 +854,7 @@ std::vector<float> HybridForward::ngram_rows(size_t n) {
             }
         }
     }
-    ngram_table_.prefetch(picked);
-    // Most of the time goes into waiting for the disk, one page per row: many threads wait together.
-    const size_t parts = std::min<size_t>(picked.size(), 512);
-    parallel_units(parts, [&](size_t from, size_t to) {
-        for (size_t i = from * picked.size() / parts; i < to * picked.size() / parts; ++i)
-            ngram_table_.row(picked[i], embedded.data() + i * ngram_dim_);
-    });
+    if (!ngram_table_.read(picked, embedded.data())) std::fprintf(stderr, "desireeia: the n-gram table could not be read\n");
     return embedded;
 }
 
@@ -1002,6 +999,40 @@ int HybridForward::step_candidates(ModelReader& rd, const int32_t* tokens, size_
 #endif
 }
 
+size_t HybridForward::max_guess() const {
+#ifdef DESIREEIA_CUDA_ENABLED
+    if (dev_) return kHyGuess;
+#endif
+    return 0;
+}
+
+bool HybridForward::guess(ModelReader& rd, const int32_t* tokens, size_t n, std::vector<float>& all_logits) {
+#ifdef DESIREEIA_CUDA_ENABLED
+    if (n == 0 || n > max_guess() || !hy_dev_note(dev_)) return false;
+    guess_from_ = n_past_;
+    guessing_ = true;
+    std::vector<float> last;
+    const bool ok = step(rd, tokens, n, last, &all_logits);
+    guessing_ = false;
+    return ok;
+#else
+    (void) rd; (void) tokens; (void) n; (void) all_logits;
+    return false;
+#endif
+}
+
+bool HybridForward::keep(size_t n) {
+    if (n == n_past_) return true;
+#ifdef DESIREEIA_CUDA_ENABLED
+    if (dev_ && n > guess_from_ && n < n_past_ && hy_dev_replay(dev_, n - guess_from_)) {
+        if (streams_) tokens_.resize(n);
+        n_past_ = n;
+        return true;
+    }
+#endif
+    return false;
+}
+
 bool HybridForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                          std::vector<float>& last_logits, std::vector<float>* all_logits) {
     (void) rd; // every weight is resident after open()
@@ -1059,7 +1090,7 @@ bool HybridForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens
         if (tail_cut && !(dev_ && cut < n)) save_checkpoint();
     }
     last_logits.assign(logits.end() - (ptrdiff_t) n_vocab_, logits.end());
-    if (n_tokens > 1) save_checkpoint();
+    if (n_tokens > 1 && !guessing_) save_checkpoint();
     return true;
 }
 

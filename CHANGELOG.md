@@ -4,7 +4,30 @@
 
 - Multi-GPU: layer split across NVIDIA GPUs (`DESIREEIA_SPLIT_MODE`, `DESIREEIA_MAIN_GPU`, `DESIREEIA_TENSOR_SPLIT`);
   on by default when more than one GPU is visible. Tested with logical slots on one card only.
-- New architectures: DeepSeek V4 and Qwen4 (`qwen4exp`), verified on synthetic models only.
+- New architectures: DeepSeek V4, verified on synthetic models only, and Qwen4 (`qwen4exp`), verified on synthetic
+  models and on the real 35B-A3B (UD-IQ3_XXS), text only and without its MTP block.
+- Qwen4 on a GPU smaller than the model: the dense part and the most used experts stay in VRAM, the CPU computes the
+  others, and prompts stream the experts to the GPU while the CPU takes the rarely used ones. When they all fit in
+  free RAM, the experts are read in the background at load. On a 6 GB laptop GPU: prefill of 2,048 tokens about 830
+  tok/s, generation about 26 (comparison in the README).
+- Qwen4 generation: an expert that earns a place in VRAM is computed by the GPU as it arrives, instead of by the CPU first
+  and copied again later; the prompt buffers hold some 300 more experts while they are idle.
+- Speculative decoding (`set_speculation`) works on Qwen4 and Qwen3.5 on the GPU, up to 11 guesses a round. When only some
+  hold, the recurrent state is brought forward again from small notes taken on the way instead of being copied at every
+  token. On Qwen4, copying a file: 26 -> 53 tok/s; new text: no loss. Off by default, as before.
+- Qwen4, blocks of 2 to 12 tokens: recorded GPU passes, matrices read once for all the tokens, a lighter expert path up to
+  4 tokens. The saved states for resuming a conversation are now in pinned RAM (about 250 MB), and their VRAM holds some
+  120 more experts.
+- Qwen4 prompts: blocks of 2,048 tokens, so the experts cross the bus once instead of twice; the gate of the shared
+  expert took one launch per token, now one per block; the 260-row matrices of the mixes, 80 products per block, now use
+  the tensor cores (326 -> 110 ms). For blocks of 256 to 1,024 tokens the likely experts are sent before the router asks.
+- The n-gram table of Qwen4 is read straight from the disk on Windows, many requests at a time and without going through
+  the page cache: for a new prompt of 2,048 tokens, 200-330 ms instead of 600-880. `DESIREEIA_NO_DIRECT_READS=1` goes back.
+- Experts are read in the background at load whenever they fit in free RAM with 2 GB to spare (it was 4); with less, as
+  many of each layer as there is room for.
+- The IQ3_XXS, IQ3_S, IQ4_XS and IQ4_NL formats are multiplied as they are in the file, on the CPU and for these experts
+  on the GPU.
+- GGUF models split into several files: open the first one.
 - Fixed: Qwen2 / Qwen3.5 tokenization differed from the reference on code, repeated spaces and punctuation.
 - New architectures on the dense engine: Qwen2-VL and Qwen3-VL (text only), Qwen3-VL MoE, MiniMax-M2, ChatGLM,
   DeepSeek, dots1, Bailing MoE 1 and 2, GLM-4 MoE, Hunyuan MoE and VL (text only), Maincoder. Verified on synthetic models only.
@@ -12,6 +35,15 @@
   wrapper changes. Verified on synthetic models only.
 - Fixed: MoE answers could differ from one run to the next, because the GPU threshold was timed at load. Where only
   part of the experts fits in VRAM, `DESIREEIA_DETERMINISTIC=1` makes answers repeatable.
+- Qwen3.5 dense runs entirely on the GPU: on the 0.8B Q4_K_M, prefill of 512 tokens 56 → about 8,700 tok/s and
+  generation 33 → about 236. `DESIREEIA_HYBRID_HOST=1` goes back to the old path.
+- Generation with a Q6_K head reads only the top bits of the last matrix, then computes exactly the tokens that can
+  still win (Qwen3.5 for now). `DESIREEIA_CUDA_FULL_HEAD=1` turns it off.
+- Faster GPU kernels for Q4_0, Q4_1, Q5_0, Q5_1 and Q5_K; Q4_0 and Q5_0 prompts use the tensor cores, and so does the
+  attention of models whose heads per key do not divide 128. Qwen2.5 0.5B Q4_K_M: prefill of 2,048 tokens 400 →
+  about 16,300 tok/s, generation 214 → 281.
+- `score_tokens` works on Qwen3.5.
+- New test `desireeia_quant_test`: 17 weight formats on every CPU and GPU multiply path against the exact product.
 
 ## `DesireeIA` 0.4.9 · engine 0.4.7 (ABI 6)
 

@@ -1257,6 +1257,7 @@ static void rb_apply(EngineContext* c, int32_t& token) {
 namespace {
 constexpr size_t kSpecNgram = 4;        // tokens that must match earlier text
 constexpr size_t kSpecMinDraft = 3;     // shorter guesses are not worth a batched pass
+constexpr double kSpecGainHybrid = 1.5; // extra tokens a round must bring where a pass of a few tokens costs more
 constexpr int kSpecCooldown = 48;       // tokens decoded the normal way after the gate closes
 constexpr int kSpecDryLimit = 24;       // tokens in a row without any guess before the gate closes
 
@@ -1297,15 +1298,18 @@ static bool spec_possible(const EngineContext* c) {
     if (c->sampler.params().temperature > 0.0f) return false;
     if (c->sampler.track_stats() || c->sampler.force_host()) return false;
     if (c->tool.constraining() || c->tool.armed() || c->json.constraining() || !c->bias.empty() || rb_active(c)) return false;
+    if (const HybridForward* hf = dynamic_cast<const HybridForward*>(c->gf)) return hf->max_guess() > kSpecMinDraft;
     return dynamic_cast<const DenseForward*>(c->gf) != nullptr;
 }
 
 // 1 = a round was run (out_token set, the rest queued), 0 = the pass failed, -1 = no guess this time (nothing was done).
 static int spec_round(EngineContext* c, int32_t& out_token) {
     DenseForward* df = dynamic_cast<DenseForward*>(c->gf);
+    HybridForward* hf = dynamic_cast<HybridForward*>(c->gf);
+    const size_t longest = hf ? std::min<size_t>((size_t) c->spec_max_draft, hf->max_guess() - 1) : (size_t) c->spec_max_draft;
     std::vector<int32_t> draft;
     int64_t cont = 0;
-    if (!df || !spec_draft(c->history, c->last_token, (size_t) c->spec_max_draft, c->spec_align, draft, cont)) {
+    if ((!df && !hf) || !spec_draft(c->history, c->last_token, longest, c->spec_align, draft, cont)) {
         if (c->spec_align >= 0) ++c->spec_align;             // a plain token: the source moves on with it
         if (++c->spec_dry >= kSpecDryLimit) { c->spec_cooldown = kSpecCooldown; c->spec_dry = 0; c->spec_gain = 1.5; c->spec_rounds = 0; c->spec_align = -1; }
         return -1;
@@ -1317,9 +1321,10 @@ static int spec_round(EngineContext* c, int32_t& out_token) {
     in.push_back(c->last_token);
     in.insert(in.end(), draft.begin(), draft.end());
 
-    const size_t base = df->cache_len();
+    const size_t base = df ? df->cache_len() : hf->cache_len();
     std::vector<float> last_logits, all;
-    if (!c->gf->step(*c->st.reader, in.data(), in.size(), last_logits, &all) || all.size() % (m + 1) != 0) {
+    const bool read = df ? c->gf->step(*c->st.reader, in.data(), in.size(), last_logits, &all) : hf->guess(*c->st.reader, in.data(), in.size(), all);
+    if (!read || all.size() % (m + 1) != 0) {
         c->st.last_error = "dense forward: speculative pass failed";
         if (!c->gf->last_fail().empty()) c->st.last_error += " (" + c->gf->last_fail() + ")";
         if (c->st.log) c->st.log(3, c->st.last_error.c_str());
@@ -1348,7 +1353,12 @@ static int spec_round(EngineContext* c, int32_t& out_token) {
         break;
     }
     // The pass wrote m + 1 positions; the ones that count are the consumed token and the accepted guesses.
-    df->truncate_cache(base + 1 + accepted);
+    if (df) df->truncate_cache(base + 1 + accepted);
+    else if (!hf->keep(base + 1 + accepted)) {
+        c->st.last_error = "hybrid forward: a guess could not be taken back";
+        invalidate_session(c);
+        return 0;
+    }
 
     out_token = outs[0];
     for (size_t k = 1; k < outs.size(); ++k) c->spec_out.push_back(outs[k]);
@@ -1361,7 +1371,7 @@ static int spec_round(EngineContext* c, int32_t& out_token) {
     c->spec_accepted += accepted;
     // the gate: how many extra tokens a round brings, smoothed; a pass costs a bit more than a one-token step
     c->spec_gain = 0.6 * c->spec_gain + 0.4 * (double) accepted;
-    if (++c->spec_rounds >= 3 && c->spec_gain < 0.7) {
+    if (++c->spec_rounds >= 3 && c->spec_gain < (hf ? kSpecGainHybrid : 0.7)) {
         c->spec_cooldown = kSpecCooldown;
         c->spec_rounds = 0;
         c->spec_gain = 1.5;

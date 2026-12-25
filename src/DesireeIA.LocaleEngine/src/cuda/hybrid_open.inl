@@ -114,26 +114,44 @@ void hy_dev_reset(HyDev* d) {
 static bool hy_slot(HyDev* d, size_t slot) {
     slot_use(0);
     if (d->saved.size() <= slot) d->saved.resize(slot + 1, nullptr);
-    return d->saved[slot] || d->claim_memory(&d->saved[slot], d->arena_floats * sizeof(float));
+    return d->saved[slot] || cudaHostAlloc((void**) &d->saved[slot], d->arena_floats * sizeof(float), cudaHostAllocDefault) == cudaSuccess;
 }
 bool hy_dev_save(HyDev* d, size_t slot) {
     if (!hy_slot(d, slot)) return false;
-    return cudaMemcpyAsync(d->saved[slot], d->arena, d->arena_floats * sizeof(float), cudaMemcpyDeviceToDevice, scratch_stream()) == cudaSuccess;
+    return cudaMemcpyAsync(d->saved[slot], d->arena, d->arena_floats * sizeof(float), cudaMemcpyDeviceToHost, scratch_stream()) == cudaSuccess;
 }
 bool hy_dev_load(HyDev* d, size_t slot) {
     slot_use(0);
     if (slot >= d->saved.size() || !d->saved[slot]) return false;
-    return cudaMemcpyAsync(d->arena, d->saved[slot], d->arena_floats * sizeof(float), cudaMemcpyDeviceToDevice, scratch_stream()) == cudaSuccess;
+    return cudaMemcpyAsync(d->arena, d->saved[slot], d->arena_floats * sizeof(float), cudaMemcpyHostToDevice, scratch_stream()) == cudaSuccess;
+}
+static bool hy_spare(HyDev* d) { return d->spare || d->claim_memory(&d->spare, d->arena_floats * sizeof(float)); }
+
+// The next block, of kHyGuess tokens at the most, can be taken back in part: hy_dev_replay leaves its first `keep` tokens.
+bool hy_dev_note(HyDev* d) {
+    slot_use(0);
+    d->noting = d->open_notes() && hy_spare(d) &&
+                cudaMemcpyAsync(d->spare, d->arena, d->arena_floats * sizeof(float), cudaMemcpyDeviceToDevice, scratch_stream()) == cudaSuccess;
+    return d->noting;
+}
+bool hy_dev_replay(HyDev* d, size_t keep) {
+    slot_use(0);
+    return keep > 0 && keep <= kHyGuess && d->spare &&
+           cudaMemcpyAsync(d->arena, d->spare, d->arena_floats * sizeof(float), cudaMemcpyDeviceToDevice, scratch_stream()) == cudaSuccess &&
+           d->replay(keep, scratch_stream());
 }
 
 // cut in (0, n): the state after the first `cut` tokens also goes to `slot`.
 int hy_dev_block(HyDev* d, const float* x, size_t n, size_t past, bool all, float* logits, size_t cut, size_t slot) {
     const bool split = cut > 0 && cut < n;
-    if (split && !hy_slot(d, slot)) return DESIREEIA_ERR_IO;
+    if (split && (!hy_slot(d, slot) || !hy_spare(d))) return DESIREEIA_ERR_IO;
     d->cut = split ? cut : 0;
-    d->copy = split ? d->saved[slot] : nullptr;
+    d->copy = split ? d->spare : nullptr;
     const int rc = d->block(x, n, past, all, logits);
     d->copy = nullptr;
+    d->noting = false;
+    if (split && rc == DESIREEIA_OK)
+        cudaMemcpyAsync(d->saved[slot], d->spare, d->arena_floats * sizeof(float), cudaMemcpyDeviceToHost, scratch_stream());
     return rc;
 }
 

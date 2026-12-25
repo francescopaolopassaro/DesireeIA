@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -337,13 +338,26 @@ bool mv_format(int quant_type, uint32_t cols, MatVecFormat& fmt);
 // A table read one row at a time, as it is in the file: only the pages of the rows in use are ever in memory.
 class RowTable {
 public:
-    bool open(ModelReader& rd, const std::string& name, uint32_t rows, uint32_t cols);
-    bool empty() const { return !data_; }
+    // `scattered`: rows are only taken with read(), many at a time and from all over a table larger than memory.
+    bool open(ModelReader& rd, const std::string& name, uint32_t rows, uint32_t cols, bool scattered = false);
+    bool empty() const { return !rows_; }
+    // The rows one after the other in `out`.
+    bool read(const std::vector<uint32_t>& rows, float* out);
     bool row(uint32_t idx, float* out) const;
     // Asks for these rows to be read in together. Only a hint.
     void prefetch(const std::vector<uint32_t>& rows) const;
 private:
+    bool map();
     std::shared_ptr<class FileMap> map_;
+    std::shared_ptr<class DirectReader> direct_; // set instead of the mapping, never together with it
+    // The rows read last, one place for each: row + 1 or 0, and their bytes as in the file.
+    static constexpr size_t kKept = (size_t) 1 << 19;
+    static size_t row_slot(uint32_t row) { return (size_t) ((row * 2654435769u) >> 13); }
+    struct Release { void operator()(void* p) const { std::free(p); } };
+    std::unique_ptr<uint32_t[], Release> kept_;
+    std::unique_ptr<uint8_t[], Release> kept_bytes_;
+    std::string path_;
+    uint64_t offset_ = 0;
     const uint8_t* data_ = nullptr;
     uint32_t rows_ = 0, cols_ = 0;
     size_t row_bytes_ = 0;

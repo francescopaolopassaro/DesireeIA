@@ -6605,7 +6605,11 @@ __global__ void q8_scales_t_kernel(const __half* __restrict__ s, size_t rows, si
 // Formats the tensor-core path can expand. Others keep the dp4a kernels.
 static bool tc_supported(int fmt, size_t cols, size_t rows) {
     static const bool enabled = std::getenv("DESIREEIA_CUDA_NO_TENSOR_CORES") == nullptr;
-    if (!enabled || rows % 16 != 0 || cols % 32 != 0 || rows < 64) return false;
+    if (!enabled || cols % 32 != 0 || rows < 64) return false;
+    // Only the kernel that reads the stored blocks takes any number of rows.
+    static const bool stored = std::getenv("DESIREEIA_CUDA_NO_HKQ") == nullptr && std::getenv("DESIREEIA_CUDA_NO_HKQ_Q8") == nullptr &&
+                               cuda_sm_major() >= 8;
+    if (rows % 16 != 0) return stored && fmt == 0 && cols % 64 == 0;
     switch (fmt) {
         case 0:
         case DESIREEIA_CUDA_FMT_Q4_0:
@@ -6754,7 +6758,7 @@ static bool tc_prepare(int slot, int fmt, const void* w, const void* scale,
             return true;
         }
     }
-    if (i8_mma_usable(fmt, cols, rows)) {
+    if (rows % 16 == 0 && i8_mma_usable(fmt, cols, rows)) {
         const size_t nb = cols / 32;
         const size_t rows_pad = (rows + 3) / 4 * 4;
         const bool split = fmt == DESIREEIA_CUDA_FMT_Q6_K;
@@ -6799,7 +6803,7 @@ static bool tc_prepare(int slot, int fmt, const void* w, const void* scale,
             return true;
         }
     }
-    if (!tc_supported(fmt, cols, rows)) return false;
+    if (rows % 16 != 0 || !tc_supported(fmt, cols, rows)) return false;
     if (!tc_grow((void**) &g_tc.w[slot], g_tc.w_cap[slot], rows * cols * sizeof(__half))) return false;
     const size_t nw = rows * cols;
     if (!iq_dev::launch_expand(fmt, static_cast<const uint8_t*>(w), nw, g_tc.w[slot], stream)) dequant_f16_kernel<<<(unsigned) ((nw + 255) / 256), 256, 0, stream>>>(

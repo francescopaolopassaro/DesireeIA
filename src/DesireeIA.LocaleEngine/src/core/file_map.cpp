@@ -3,7 +3,10 @@
 // Licensed under the MIT License - see LICENSE.
 
 #include "file_map.h"
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -99,5 +102,96 @@ void FileMap::prefetch(const std::vector<std::pair<uint64_t, uint64_t>>& ranges)
     }
 #endif
 }
+
+#ifdef _WIN32
+namespace {
+constexpr uint64_t kPage = 4096;
+constexpr size_t kRoom = 2 * kPage; // a piece may straddle two pages
+}
+
+// A handle with its own completion port and buffers, used by one thread at a time.
+struct DirectReader::Lane {
+    static constexpr int kDepth = 128;
+    struct Op { OVERLAPPED o; size_t piece; size_t skip; };
+    HANDLE file = INVALID_HANDLE_VALUE, port = nullptr;
+    uint8_t* room = nullptr;
+    Op ops[kDepth];
+
+    ~Lane() {
+        if (port) CloseHandle(port);
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        if (room) VirtualFree(room, 0, MEM_RELEASE);
+    }
+    bool open(const std::string& path) {
+        file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        port = CreateIoCompletionPort(file, nullptr, 0, 1);
+        room = static_cast<uint8_t*>(VirtualAlloc(nullptr, kDepth * kRoom, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        return port && room;
+    }
+    bool run(const std::vector<uint64_t>& offsets, size_t bytes, const std::function<void(size_t, const uint8_t*)>& take,
+             std::atomic<size_t>& next, std::atomic<bool>& failed) {
+        int live = 0;
+        auto start = [&](Op& op) {
+            if (failed.load(std::memory_order_relaxed)) return;
+            op.piece = next.fetch_add(1);
+            if (op.piece >= offsets.size()) return;
+            const uint64_t at = offsets[op.piece], from = at / kPage * kPage;
+            op.skip = (size_t) (at - from);
+            op.o = {};
+            op.o.Offset = (DWORD) from;
+            op.o.OffsetHigh = (DWORD) (from >> 32);
+            const DWORD want = (DWORD) ((op.skip + bytes + kPage - 1) / kPage * kPage);
+            // Also a read that completes at once is reported by the port.
+            if (ReadFile(file, room + (size_t) (&op - ops) * kRoom, want, nullptr, &op.o) || GetLastError() == ERROR_IO_PENDING) ++live;
+            else failed.store(true);
+        };
+        for (Op& op : ops) start(op);
+        while (live > 0) {
+            // Every request in flight writes into `room`: they are all waited for, whatever happens.
+            DWORD got = 0;
+            ULONG_PTR key = 0;
+            OVERLAPPED* done = nullptr;
+            const BOOL ok = GetQueuedCompletionStatus(port, &got, &key, &done, INFINITE);
+            if (!done) { failed.store(true); return false; }
+            Op& op = *reinterpret_cast<Op*>(done);
+            --live;
+            if (!ok || got < op.skip + bytes) { failed.store(true); continue; }
+            take(op.piece, room + (size_t) (&op - ops) * kRoom + op.skip);
+            start(op);
+        }
+        return !failed.load();
+    }
+};
+
+std::shared_ptr<DirectReader> DirectReader::open(const std::string& path) {
+    std::shared_ptr<DirectReader> r(new DirectReader);
+    for (int i = 0; i < 4; ++i) {
+        r->lanes_.push_back(std::make_unique<Lane>());
+        if (!r->lanes_.back()->open(path)) return nullptr;
+    }
+    return r;
+}
+
+bool DirectReader::read(const std::vector<uint64_t>& offsets, size_t bytes, const std::function<void(size_t, const uint8_t*)>& take) {
+    if (bytes == 0 || bytes > kPage) return false;
+    std::atomic<size_t> next{0};
+    std::atomic<bool> failed{false};
+    const size_t used = std::clamp<size_t>(offsets.size() / Lane::kDepth, 1, lanes_.size());
+    std::vector<std::thread> others;
+    for (size_t i = 1; i < used; ++i)
+        others.emplace_back([&, i] { lanes_[i]->run(offsets, bytes, take, next, failed); });
+    lanes_[0]->run(offsets, bytes, take, next, failed);
+    for (std::thread& t : others) t.join();
+    return !failed.load();
+}
+#else
+struct DirectReader::Lane {};
+std::shared_ptr<DirectReader> DirectReader::open(const std::string&) { return nullptr; }
+bool DirectReader::read(const std::vector<uint64_t>&, size_t, const std::function<void(size_t, const uint8_t*)>&) { return false; }
+#endif
+
+DirectReader::~DirectReader() = default;
 
 }

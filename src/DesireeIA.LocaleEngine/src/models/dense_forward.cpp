@@ -4754,22 +4754,103 @@ bool mv_format(int quant_type, uint32_t cols, MatVecFormat& fmt) {
     return quant_format_for(quant_type, cols, fmt);
 }
 
-bool RowTable::open(ModelReader& rd, const std::string& name, uint32_t rows, uint32_t cols) {
+bool RowTable::open(ModelReader& rd, const std::string& name, uint32_t rows, uint32_t cols, bool scattered) {
     TensorLocation at;
     if (!rd.locate_tensor(name, at) || at.ne0 != cols || at.rows != rows || rows == 0) return false;
     const size_t row_bytes = desireeia_row_size(at.quant_type, (int64_t) cols);
     std::vector<float> probe(cols);
     if (row_bytes == 0 || at.bytes != row_bytes * rows) return false;
-    std::shared_ptr<FileMap> map = FileMap::open(at.path);
-    if (!map || at.offset + at.bytes > map->size() ||
-        desireeia_dequantize_row(at.quant_type, map->data() + at.offset, probe.data(), (int64_t) cols) != DESIREEIA_OK) return false;
-    map_ = std::move(map);
-    data_ = map_->data() + at.offset;
+    path_ = at.path;
+    offset_ = at.offset;
     rows_ = rows;
     cols_ = cols;
     row_bytes_ = row_bytes;
     type_ = at.quant_type;
+    direct_.reset();
+    map_.reset();
+    data_ = nullptr;
+    // Only a file that holds nothing else: other tensors are read through a mapping, which would slow the direct reads.
+    TensorLocation embd;
+    const bool alone = !rd.locate_tensor("token_embd.weight", embd) || embd.path != at.path;
+    if (scattered && alone && row_bytes <= 4096 && !std::getenv("DESIREEIA_NO_DIRECT_READS")) {
+        direct_ = DirectReader::open(path_);
+        // The last row too, so that a file cut short is noticed now.
+        std::atomic<bool> good{true};
+        if (direct_ && direct_->read({offset_, offset_ + (uint64_t) (rows - 1) * row_bytes}, row_bytes, [&](size_t, const uint8_t* from) {
+                std::vector<float> one(cols);
+                if (desireeia_dequantize_row(type_, from, one.data(), (int64_t) cols) != DESIREEIA_OK) good = false;
+            }) && good) {
+            // Untouched pages of these cost nothing.
+            kept_.reset(static_cast<uint32_t*>(std::calloc(kKept, sizeof(uint32_t))));
+            kept_bytes_.reset(static_cast<uint8_t*>(std::calloc(kKept, row_bytes)));
+            if (kept_ && kept_bytes_) return true;
+        }
+        direct_.reset();
+    }
+    if (map() && desireeia_dequantize_row(type_, data_, probe.data(), (int64_t) cols) == DESIREEIA_OK) return true;
+    rows_ = 0;
+    return false;
+}
+
+bool RowTable::map() {
+    if (data_) return true;
+    std::shared_ptr<FileMap> map = FileMap::open(path_);
+    if (!map || offset_ + (uint64_t) rows_ * row_bytes_ > map->size()) return false;
+    map_ = std::move(map);
+    data_ = map_->data() + offset_;
     return true;
+}
+
+bool RowTable::read(const std::vector<uint32_t>& rows, float* out) {
+    for (uint32_t r : rows)
+        if (r >= rows_) return false;
+    if (direct_) {
+        // Each row once, however often it is asked for: repeated words repeat their n-grams.
+        std::vector<uint32_t> order(rows.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = (uint32_t) i;
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return rows[a] < rows[b]; });
+        std::vector<uint64_t> offsets;
+        std::vector<uint32_t> first;           // where the group of each row to read begins in `order`
+        bool good = true;
+        // Rows of common words and of prompts read again come from memory.
+        auto group = [&](size_t i, const uint8_t* from) {
+            const uint32_t row = rows[order[i]];
+            float* to = out + (size_t) order[i] * cols_;
+            good = good && desireeia_dequantize_row(type_, from, to, (int64_t) cols_) == DESIREEIA_OK;
+            while (++i < order.size() && rows[order[i]] == row) std::copy_n(to, cols_, out + (size_t) order[i] * cols_);
+        };
+        for (size_t i = 0; i < order.size(); ++i) {
+            const uint32_t row = rows[order[i]];
+            if (i && row == rows[order[i - 1]]) continue;
+            const size_t slot = row_slot(row);
+            if (kept_[slot] == row + 1) { group(i, kept_bytes_.get() + slot * row_bytes_); continue; }
+            offsets.push_back(offset_ + (uint64_t) row * row_bytes_);
+            first.push_back((uint32_t) i);
+        }
+        std::vector<uint8_t> raw(offsets.size() * row_bytes_);
+        const bool all = offsets.empty() ||
+            direct_->read(offsets, row_bytes_, [&](size_t k, const uint8_t* from) { std::memcpy(raw.data() + k * row_bytes_, from, row_bytes_); });
+        for (size_t k = 0; all && k < first.size(); ++k) {
+            const uint8_t* from = raw.data() + k * row_bytes_;
+            const uint32_t row = rows[order[first[k]]];
+            group(first[k], from);
+            const size_t slot = row_slot(row);
+            std::memcpy(kept_bytes_.get() + slot * row_bytes_, from, row_bytes_);
+            kept_[slot] = row + 1;
+        }
+        if (all && good) return true;
+        direct_.reset(); // from now on through the mapping
+    }
+    if (!map()) return false;
+    prefetch(rows);
+    // Most of the time goes into waiting for the disk, one page per row: many threads wait together.
+    const size_t parts = std::min<size_t>(rows.size(), 512);
+    std::atomic<bool> good{true};
+    parallel_units(parts, [&](size_t from, size_t to) {
+        for (size_t i = from * rows.size() / parts; i < to * rows.size() / parts; ++i)
+            if (!row(rows[i], out + i * cols_)) good = false;
+    });
+    return good;
 }
 
 bool RowTable::row(uint32_t idx, float* out) const {

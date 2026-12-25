@@ -6,10 +6,14 @@
 // double precision. Blocks are random bytes with sensible scales, so every bit pattern is exercised. The products round
 // the activation to 8 bits, which costs a few thousandths; a wrong bit, scale or block order costs far more.
 #include "core/engine.h"
+#include "core/file_map.h"
 #include "quant/quant.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <atomic>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <vector>
 
@@ -115,13 +119,43 @@ void run(const Format& f, size_t rows, size_t cols, size_t n, std::mt19937& rng)
 #endif
 }
 
+// Pieces scattered over a file, read straight from the disk: across pages, up to its last byte, and past its end.
+void direct_reads(std::mt19937& rng) {
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / ("desireeia_direct_" + std::to_string(rng()) + std::to_string(std::random_device{}()) + ".bin");
+    std::vector<uint8_t> all(3 * 1024 * 1024 + 777);
+    for (uint8_t& b : all) b = (uint8_t) rng();
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(all.data()), (std::streamsize) all.size());
+    if (auto r = desireeia::DirectReader::open(path.string())) {
+        for (const size_t bytes : {(size_t) 72, (size_t) 4096})
+            for (const size_t n : {(size_t) 1, (size_t) 16, (size_t) 5000}) {
+                std::vector<uint64_t> at(n);
+                for (uint64_t& a : at) a = rng() % (all.size() - bytes + 1);
+                at.back() = all.size() - bytes;
+                std::vector<std::atomic<int>> seen(n);
+                std::atomic<int> wrong{0};
+                const bool ok = r->read(at, bytes, [&](size_t i, const uint8_t* from) {
+                    ++seen[i];
+                    if (std::memcmp(from, all.data() + at[i], bytes) != 0) ++wrong;
+                });
+                for (auto& s : seen) if (s != 1) ++wrong;
+                if (ok && wrong == 0) ++passed;
+                else { ++failed; std::printf("FAIL direct reads: %zu of %zu bytes, %d wrong\n", n, bytes, wrong.load()); }
+            }
+        if (!r->read({all.size() - 10}, 72, [](size_t, const uint8_t*) {}) && !desireeia::DirectReader::open(path.string() + ".none")) ++passed;
+        else { ++failed; std::printf("FAIL direct reads past the end\n"); }
+    } else std::printf("direct reads: not on this system, skipped\n");
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+}
+
 } // namespace
 
 int main() {
     std::mt19937 rng(7);
-    const size_t shapes[][3] = {{1024, 1024, 1}, {130, 512, 1}, {1024, 1024, 32}, {896, 896, 40}, {512, 2048, 200}, {4864, 896, 16}};
+    const size_t shapes[][3] = {{1024, 1024, 1}, {130, 512, 1}, {1024, 1024, 32}, {896, 896, 40}, {512, 2048, 200}, {4864, 896, 16}, {260, 8192, 300}, {69, 1024, 130}};
     for (const Format& f : kFormats)
         for (const auto& s : shapes) run(f, s[0], s[1], s[2], rng);
+    direct_reads(rng);
     std::printf("passed=%d failed=%d\n", passed, failed);
     return failed ? 1 : 0;
 }

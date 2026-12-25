@@ -58,6 +58,8 @@ __global__ void __launch_bounds__(256) ex_gemm_kernel(const ExTile* __restrict__
     const uint32_t second = blockIdx.x / (rows / kExBN), r0 = blockIdx.x % (rows / kExBN) * kExBN;
     const uint8_t* W = tile.w + (second ? off1 : off0) + (size_t) (r0 + tid % kExBN) * (k / (FMT == DESIREEIA_CUDA_FMT_IQ4_NL ? 32 : 256)) * ex_block_bytes<FMT>();
     const int nk = (int) (k / kExBK);
+    // Tokens come sixteen at a time: the groups past the last one of the tile are not worked on.
+    const int groups = max(0, min(2, ((int) tile.count - wm * 32 + 15) / 16));
 
     // Each thread: two pieces of 16 bytes of A, half a row of W.
     const __half* from[2];
@@ -95,13 +97,13 @@ __global__ void __launch_bounds__(256) ex_gemm_kernel(const ExTile* __restrict__
         for (int ks = 0; ks < kExBK; ks += 16) {
             uint32_t af[2][4], bf[2][4];
             #pragma unroll
-            for (int i = 0; i < 2; ++i) ldmatrix_x4(af[i], as + (wm * 32 + i * 16 + lane % 16) * kExLd + ks + (lane / 16) * 8);
+            for (int i = 0; i < 2; ++i) if (i < groups) ldmatrix_x4(af[i], as + (wm * 32 + i * 16 + lane % 16) * kExLd + ks + (lane / 16) * 8);
             #pragma unroll
-            for (int j = 0; j < 2; ++j) ldmatrix_x4(bf[j], bs + (wn * 32 + j * 16 + lane % 8 + (lane / 16) * 8) * kExLd + ks + ((lane / 8) % 2) * 8);
+            for (int j = 0; j < 2; ++j) if (groups) ldmatrix_x4(bf[j], bs + (wn * 32 + j * 16 + lane % 8 + (lane / 16) * 8) * kExLd + ks + ((lane / 8) % 2) * 8);
             #pragma unroll
             for (int i = 0; i < 2; ++i)
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) mma_f16_16816(acc[i][j], af[i], bf[j / 2][(j % 2) * 2], bf[j / 2][(j % 2) * 2 + 1]);
+                for (int j = 0; j < 4; ++j) if (i < groups) mma_f16_16816(acc[i][j], af[i], bf[j / 2][(j % 2) * 2], bf[j / 2][(j % 2) * 2 + 1]);
         }
         if (kt + 1 < nk) load(kt + 1);                // the other half of the shared memory is free since the last barrier
         __syncthreads();

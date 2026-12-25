@@ -13,6 +13,7 @@
 #include "dense_forward.h"
 #include "core/engine.h"
 #include "core/file_map.h"
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -45,15 +46,20 @@ public:
     // applied; `out` is kNone where a slot was free.
     std::vector<ExpertSwap> settle(uint32_t layer, const uint32_t* counts, size_t n);
     static constexpr uint32_t kNone = ~0u;
+    // The least used resident expert of the layer when `e` is ahead of it by the gain, already swapped; or kNone.
+    uint32_t replace(uint32_t layer, uint32_t e);
+    void fade();
+    std::vector<uint32_t> likely(uint32_t layer, size_t most) const;
     void forget(uint32_t layer, uint32_t e); // the copy to the device failed
     uint32_t quota(uint32_t layer) const { return quota_[layer]; }
+    void withhold(uint32_t layer, uint32_t slots) { withheld_[layer] = std::min(slots, quota_[layer]); }
 
 private:
     Rule rule_ = kSlowCopies;
     uint32_t n_layers_ = 0, n_expert_ = 0, steps_ = 0;
     std::vector<uint8_t> in_;
     std::vector<float> use_;
-    std::vector<uint32_t> quota_, held_;
+    std::vector<uint32_t> quota_, held_, withheld_;
 };
 
 // The experts of every mixture layer: weights, router results in, sum out.
@@ -69,7 +75,10 @@ public:
     uint64_t default_slots() const { return slots_; }
     bool used(uint32_t layer, uint32_t e, uint32_t times) override;
     void forget(uint32_t layer, uint32_t e) override { policy_.forget(layer, e); }
-    std::vector<HySwap> tick() override;
+    void withhold(uint32_t layer, uint32_t slots) override { policy_.withhold(layer, slots); }
+    bool replaces(uint32_t layer, uint32_t e, uint32_t& out) override { return (out = policy_.replace(layer, e)) != ExpertResidency::kNone; }
+    void fade() override { ++steps_; policy_.fade(); }
+    std::vector<uint32_t> likely(uint32_t layer, size_t most) const override { return policy_.likely(layer, most); }
     std::vector<HySwap> settle(uint32_t layer, const uint32_t* counts, size_t n) override;
     void want(uint32_t layer, const uint32_t* experts, size_t n) override;
     void host_sum(uint32_t layer, const float* x, const Job* jobs, size_t n_jobs, float* y,
@@ -117,12 +126,15 @@ private:
     uint32_t n_embd_ = 0, n_ff_ = 0, n_expert_ = 0;
     float clamp_ = 0.0f;
     std::vector<std::thread> warmers_;
+    std::atomic<uint32_t> warming_{0};             // threads of warm() still reading
+    bool warm_all_ = false;                        // and they read every expert
     std::atomic<bool> stop_{false};
     std::vector<Layer> layers_; // indexed by model layer
     std::shared_ptr<FileMap> map_;                                  // null: experts are not read from the file
     std::unordered_map<std::string, std::shared_ptr<FileMap>> maps_; // a model may be split into several files
     const FileMap* file(const std::string& path);
     static constexpr uint32_t kStillResident = 64; // steps
+    static constexpr uint32_t kStillWarm = 4096;   // steps, once warm() has read them all
     std::vector<uint32_t> last_read_; // step of each expert's last host read, 0 = never
     uint32_t steps_ = 1;
     ExpertResidency policy_;

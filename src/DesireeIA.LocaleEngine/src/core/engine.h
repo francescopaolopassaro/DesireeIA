@@ -516,7 +516,7 @@ DESIREEIA_INTERNAL int matmul_q4_0(const uint8_t* q4_data, size_t rows, size_t c
 DESIREEIA_INTERNAL int matmul_q8_0(const uint8_t* q8_data, size_t rows, size_t cols,
                                  const float* x, float* y);
 
-constexpr size_t kHyStreamBlock = 1024;    // tokens of a prompt block when experts pass through the device
+constexpr size_t kHyStreamBlock = 2048;    // tokens of a prompt block when experts pass through the device
 // Who enters and who leaves the slots of a layer.
 struct HySwap { uint32_t layer, in, out; };
 // The experts as the device engine sees them: their bytes, which of them have a slot in VRAM, and the CPU for the others.
@@ -531,7 +531,12 @@ struct HyExpertHost {
     virtual uint32_t quota(uint32_t layer) const = 0;
     virtual bool used(uint32_t layer, uint32_t e, uint32_t times) = 0;   // true: it gets a slot from now on
     virtual void forget(uint32_t layer, uint32_t e) = 0;                 // it did not get there
-    virtual std::vector<HySwap> tick() = 0;                              // once per step
+    virtual void withhold(uint32_t layer, uint32_t slots) = 0;           // that many slots of the quota are not there for now
+    // An expert just routed that has no slot: true when it takes that of `out`, used clearly less, from now on.
+    virtual bool replaces(uint32_t layer, uint32_t e, uint32_t& out) = 0;
+    virtual void fade() = 0;                                             // once per step
+    // The experts without a slot that the layer has used most lately, `most` at the most, best first.
+    virtual std::vector<uint32_t> likely(uint32_t layer, size_t most) const = 0;
     virtual void want(uint32_t layer, const uint32_t* experts, size_t n) = 0;
     // After a block of n tokens, `counts` of them for each expert: who should be resident now, already so in the table.
     virtual std::vector<HySwap> settle(uint32_t layer, const uint32_t* counts, size_t n) = 0;
@@ -756,6 +761,9 @@ DESIREEIA_INTERNAL void hy_dev_close(HyDev* d);
 DESIREEIA_INTERNAL void hy_dev_reset(HyDev* d);
 DESIREEIA_INTERNAL bool hy_dev_save(HyDev* d, size_t slot);
 DESIREEIA_INTERNAL bool hy_dev_load(HyDev* d, size_t slot);
+constexpr size_t kHyGuess = 12;          // a token and eleven guesses
+DESIREEIA_INTERNAL bool hy_dev_note(HyDev* d);
+DESIREEIA_INTERNAL bool hy_dev_replay(HyDev* d, size_t keep);
 DESIREEIA_INTERNAL int hy_dev_block(HyDev* d, const float* x, size_t n, size_t past, bool all, float* logits,
                                     size_t cut, size_t slot);
 DESIREEIA_INTERNAL int hy_dev_candidates(HyDev* d, const float* x, size_t past, uint32_t kk, std::vector<int32_t>& ids,
