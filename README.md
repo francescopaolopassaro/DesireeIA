@@ -3,7 +3,7 @@
 [![Status](https://img.shields.io/badge/status-stable-brightgreen.svg)](#)
 
 **A local inference engine built for agents.** A native C++17 core with a stable C ABI, official packages for .NET (NuGet) and Python (PyPI), and an OpenAI-compatible server — where the things an agent needs are part of the engine itself, down to the token, instead of glue code around it.
-<img src="images/DesireeIA.jpg" />
+<img src="images/DesireeIA.png" />
 
 > ### 🆕 Decision models: DesireeIA runs Laya — English and multilingual, on the GPU or the CPU
 >
