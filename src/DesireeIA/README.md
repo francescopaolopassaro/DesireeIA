@@ -55,16 +55,6 @@ DesireeIA is designed to provide high-performance AI integration tailored for pr
 
 ---
 
-## 🛣 Roadmap
-
-- [x] Core C# integration infrastructure (Beta 0.1)
-- [x] Performance and memory benchmarking on enterprise laptop profiles
-- [x] Advanced hallucination mitigation and model tuning for Spark
-- [x] Multi-language bindings (Python SDK + OpenAI-compatible server, see "Python server" below)
-- [ ] Comprehensive API documentation and deployment guides
-
----
-
 ## Decision models — Laya (since 0.4.0)
 
 `LocalModel` also runs **decision models**: pass the folder of a [Laya](https://huggingface.co/convaiinnovations/laya) checkpoint (as downloaded from Hugging Face) instead of a GGUF file. They never generate text: you give a state and typed questions, and get a probability for every option.

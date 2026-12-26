@@ -100,10 +100,3 @@ python -m venv .venv                      # repo root, gitignored
 .venv/Scripts/pip install -e ./DesireeIAServer[dev]
 .venv/Scripts/python -m pytest DesireeIAServer/tests
 ```
-
-## Roadmap
-
-See `../ProjectsRequirements.md` §10. Bootstrap status: HTTP scaffold,
-`/health`, `/props`, `/v1/models` shape, UI placeholder, tests with an
-in-memory mock engine. Streaming, router/slots, tools and the full UI land in
-the next iterations.

@@ -1,100 +1,82 @@
-# DesireeIA
-![Version 0.4.9](https://img.shields.io/badge/version-v0.4.9-blue)
-[![Status](https://img.shields.io/badge/status-stable-brightgreen.svg)](#)
+<div align="center">
 
-**A local inference engine built for agents.** A native C++17 core with a stable C ABI, official packages for .NET (NuGet) and Python (PyPI), and an OpenAI-compatible server — where the things an agent needs are part of the engine itself, down to the token, instead of glue code around it.
+# DesireeIA
+
+**Run powerful AI models on the laptop you already have.**
+
+A native C++ inference engine, built from scratch for speed and for agents.
+No cloud, no API bills, no data leaving the machine.
+
+[![NuGet](https://img.shields.io/nuget/v/DesireeIA?label=NuGet)](https://www.nuget.org/packages/DesireeIA)
+[![PyPI](https://img.shields.io/pypi/v/desireeia?label=PyPI)](https://pypi.org/project/desireeia/)
+[![crates.io](https://img.shields.io/crates/v/desireeia?label=crates.io)](https://crates.io/crates/desireeia)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
+[Quick start](#-quick-start) · [Why DesireeIA](#-why-desireeia) · [Performance](#measured-performance) · [Agents](#agentic-engine) · [Models](#supported-architectures) · [Server](#python-server-openai-compatible-api--web-ui)
+
 <img src="images/DesireIASponsor.png" />
 
-> ### 🆕 Decision models: DesireeIA runs Laya — English and multilingual, on the GPU or the CPU
->
-> A native C++ engine that runs **[Laya](https://huggingface.co/convaiinnovations/laya)** — the model that answers *typed questions with a probability per option instead of writing text* — straight from its Hugging Face folder: **no Python, no PyTorch, no ONNX conversion**. Both the English and the **multilingual** checkpoint work (questions, options and text in Italian, Chinese, Arabic, Hindi… in the same request). A decision takes **about 17 ms on an NVIDIA GPU** for a short email and about 0.1 s for a 1000-token input; on a CPU alone, from a fraction of a second to a few seconds. The same engine already runs your GGUF language models, and it is one call away from C# (`model.Decide(...)`), Python (`model.decide(...)`) and the OpenAI-style server (`POST /v1/decide`). Output matches the reference implementation: logits within 1e-5 on the CPU and 4e-3 on the GPU, always the same decision. [How to use it and what it costs →](#decision-models--typed-answers-no-generated-text-040)
+</div>
 
-## What it does
+## ⚡ Quick start
 
-DesireeIA loads quantized language models from disk and runs them entirely on local hardware — no network calls, no external services. It auto-adapts its execution plan to the machine it's running on, and on a 6 GB laptop GPU it outruns llama.cpp on the same GGUF files (see "Measured performance").
+**Python**
 
-What sets it apart is what happens when a model works as an **agent** — reading files, calling tools, editing code:
+```bash
+pip install desireeia
+```
+
+```python
+from desireeia import LocalModel
+
+model, config = LocalModel.load_auto("model.gguf")     # picks GPU, threads and memory for your machine
+for piece in model.chat_stream([("user", "Explain black holes in two sentences.")]):
+    print(piece, end="", flush=True)
+```
+
+**C#**
+
+```bash
+dotnet add package DesireeIA
+```
+
+```csharp
+using DesireeIA;
+
+using var model = LocalModel.LoadAuto("model.gguf", out var config);
+await foreach (var piece in model.ChatStreamAsync([("user", "Explain black holes in two sentences.")]))
+    Console.Write(piece);
+```
+
+**An OpenAI-compatible server with a web UI**
+
+```bash
+pip install desireeia-server
+desireeia-server --model model.gguf --port 8080        # open http://127.0.0.1:8080
+```
+
+**Rust**: `cargo add desireeia` ([guide](rust/README.md)). The engine is inside every package: nothing to compile, and an
+NVIDIA GPU is found and used by itself on Windows and Linux x64.
+
+## 🚀 Why DesireeIA
+
+- **Fast where it counts.** On a 6 GB laptop GPU it matches or beats llama.cpp in all 12 tests we publish, on the same files:
+  up to **+13% reading prompts** and **+5% writing**. [See every number and how it was measured](#measured-performance).
+- **Models bigger than your GPU.** Mixture-of-Experts models are split between GPU, CPU and SSD while they run: a
+  35-billion-parameter Qwen4 works on a 6 GB laptop card.
+- **Made for agents.** Files stay out of the prompt, tool calls cannot be malformed, JSON output follows your schema.
+- **Remembers prompts.** Going back to a 7,600-token prompt takes **0.27 s instead of 3.5 s**.
+- **One engine, every stack.** Official packages for .NET, Python and Rust, a stable C interface and a ready-made server.
+- **Private by design.** Everything runs on your hardware, with no network calls.
+
+### What it does that you usually have to build yourself
 
 | | What the engine does | Measured |
 |---|---|---|
-| 🧠 **Context memory on SSD** | Files and big tool results never enter the prompt: the engine keeps them on SSD (Brotli blocks + its own index) and the model reads windows and searches by meaning or keyword. Edits are written straight to the real file. | A 1 MB source file that would cost **470,000 prompt tokens** is analysed and fixed by a 4B model within **5,000**, with VRAM flat during the whole task |
-| 🎯 **Tool calls constrained at token level** | Once the model opens a `<tool_call>`, the sampler can only produce valid JSON naming a tool that exists — no missing braces, no invented tools, arguments with their real types. | Zero malformed calls in every agent run, at full generation speed |
-| 📜 **The model's own chat template, run natively** | A built-in Jinja interpreter executes the template shipped in the GGUF, so every model gets exactly the prompt format it was trained on — tool roles and tool calls included. | **Byte-identical to jinja2** on 23 real templates (Qwen, Llama, Gemma, Mistral, Phi, DeepSeek, GLM, Kimi, gpt-oss, Granite, …) |
-
-All three are on by default in the server and one call away in C# and Python — see "Agentic engine" below.
-
-## Background
-
-This project started in 2023, out of a simple need: a local inference engine we actually owned, built primarily for the .NET ecosystem and, from the outset, designed to be usable from other technologies too rather than locked into one runtime. Going straight to C++ for the core was a deliberate choice from day one — it's what gives the engine tight control over memory, the best achievable performance on ordinary hardware, and the broadest possible portability across platforms. That decision built on real prior experience with local AI: by that point we'd already evaluated and run thousands of GGUF models from the Hugging Face ecosystem, so the engine's design started from a working understanding of what actually mattered in practice, not from a blank slate.
-
-The project was set aside for a while as other priorities took over, but it came back into focus with the development of a personal AI assistant — Kodinn IA, originally called Offgrid — which needed to run primarily on local models. Development resumed, running alongside the rest of that assistant's libraries rather than as the main focus, until it reached the point of being split out and developed as its own project in the shape it's in today.
-
-## 📌 Project Overview
-
-DesireeIA is designed to provide high-performance AI integration tailored for practical enterprise environments. Our primary focus during this early first version phase is delivering maximum efficiency on standard corporate hardware while building a robust, flexible external integration layer.
-
----
-
-## 🚀 Key Focus Areas & Current Status
-
-### 1. Hardware Optimization for Corporate Laptops
-- We are actively benchmarking and testing DesireeIA on standard enterprise notebooks and laptops.
-- **Goal:** Extract peak performance, low execution latency, and maximum resource efficiency on standard business hardware without requiring specialized high-end GPUs.
-
-### 2. External Integration Infrastructure
-- **Current Support (C#):** We are building our external integration infrastructure primarily in **C#** for seamless compatibility with corporate and enterprise software stacks.
-- **Future Language Support:** We plan to expand support to other languages, particularly **Python**, in upcoming releases to offer multi-language flexibility.
-
-### 3. Model Integration & Quality Tuning
-- **New Models (Spark):** We are integrating cutting-edge model architectures, including **Spark**.
-- **Addressing Hallucinations:** As with new AI model architectures, occasional hallucinations may occur during early testing iterations.
-- **Optimization Strategy:** We are aggressively optimizing for inference speed and responsiveness while strictly maintaining high output quality and accuracy.
-
----
-
-## 🤝 Contributors wanted
-
-DesireeIA needs collaborators for its future development. Help is welcome in particular with:
-
-- testing on Linux, ARM64 and macOS;
-- hardware backends and CPU kernels (Metal, Vulkan, AVX-512);
-- the open items of the roadmap, such as continuous batching and a prefix tree for the prefix store;
-- the wrappers (.NET, Python, Rust), documentation and deployment guides.
-
-Open an [issue](https://github.com/francescopaolopassaro/DesireeIA/issues) to say what you would like to work on, or
-send a pull request.
-
-## 🛣 Roadmap
-
-- [x] Core C# integration infrastructure (Beta 0.1)
-- [x] Performance and memory benchmarking on enterprise laptop profiles
-- [x] Advanced hallucination mitigation and model tuning for Spark
-- [x] Spark X2.6 on the GPU: correct (the per-head attention gate was skipped when the output projection is Q8_0) and 17 → **52 tok/s** with the BF16 gate re-quantized on the device (0.4.2)
-- [x] Loop stop: a reply that repeats the same tokens three times in a row ends by itself — no logit touched, tool calls exempt (0.4.3)
-- [x] Multi-language bindings (Python SDK + OpenAI-compatible server, see "Python server" below)
-- [x] Agentic engine (0.2.0): context memory on SSD, token-level tool calls, native Jinja chat templates
-- [x] Token probabilities and the most likely alternatives of every token (0.3.0): `SetTopCandidates`, `GetTopCandidates`
-- [x] Attention probe: where the model looked, per layer and head, on the GPU and the CPU (0.3.0)
-- [x] Prefix store: several prompts kept warm, so going back to one skips its prefill — 3.5 s become 0.27 s at 7.6k tokens (0.3.0)
-- [x] `logprobs` / `top_logprobs` in the OpenAI-compatible server, streaming included (0.3.0)
-- [x] Saving and restoring a session moves only the positions in use between GPU and host
-- [x] Speed measured at 2k, 4k and 8k tokens on three model families, and an old-engine/new-engine speed check on every change
-- [ ] Tool-call constraint driven by each tool's JSON schema (required fields, types)
-- [ ] Project-wide context memory (index a whole folder, symbol-aware outlines)
-- [ ] Comprehensive API documentation and deployment guides
-- [x] Several models in one process on the GPU, used turn by turn (0.3.0): the device buffers change hands, each model produces what it produces alone
-- [ ] Speculative decoding with a small draft model (two models in one process now work; it needs a draft that shares the target's vocabulary)
-- [x] Speculative decoding without a draft model (0.3.1, opt-in): `SetSpeculation(8)` / `--speculation 8`. Greedy only; the text is the one the model would have written. Measured gain is modest: a batched check pass costs about 3.5 one-token steps and 30–50% of the guesses are kept, so on this laptop's GPU it is +10–20% on Spark-X2.5 while copying a file and nothing on MiniCPM5; a gate switches it off where the text does not repeat. Off by default
-- [ ] A prefix tree for the prefix store: two prompts that share a long head are kept whole today, so the head is stored twice (the longest common prefix is already found and restored)
-- [ ] Several requests in one forward pass (continuous batching): one sequence per context today; the server runs parallel replicas of a model instead
-- [ ] AVX-512 kernels (the capability is detected; no AVX-512 machine here to verify them on)
-- [ ] CPU and GPU models in the same process (the backend is chosen per process)
-- [x] Decode attention rebuilt for grouped-query models: MiniCPM5 2B at 7.2k tokens 29 → **50 tok/s (+69%)**, Qwen2.5-Coder 3B 27 → 41, Spark-X2.5 4B 41 → 47 (0.3.0)
-- [x] The prefix store persists on disk, so a chat app's system prompt survives a restart (0.3.0)
-- [x] Output valid against a JSON schema, guaranteed by the sampler (`SetJsonSchema`, `response_format` in the server) (0.3.0)
-- [x] Scoring of text the model did not write: log-probability and entropy per token, ranking of candidates (`ScoreTokens`, `POST /v1/score`) (0.3.0)
-- [x] Logit bias per request (`SetLogitBias`, `logit_bias` in the server) and `n` answers per prompt (0.3.0)
-- [x] Prompt decoding rebuilt for the CPU: weights unpacked with vector instructions, dot-product chains split, activations quantized once per layer input — same tokens, same probabilities (0.3.0)
+| 🧠 **Context memory on SSD** | Files and big tool results never enter the prompt: the model searches them and reads only the lines it needs. Edits go straight to the real file. | A 1 MB source file worth **470,000 prompt tokens** analysed and fixed by a 4B model within **5,000** |
+| 🎯 **Tool calls that cannot break** | Once the model opens a tool call, the engine lets it write only valid JSON naming a tool that exists. | Zero malformed calls in every agent run, at full speed |
+| 📜 **The right prompt format, always** | The chat template inside the model file runs natively, tool roles included. | **Byte-identical to jinja2** on 23 real templates |
+| ⚖️ **Typed decisions** | Runs [Laya](#decision-models--typed-answers-no-generated-text-040) models: a probability per option instead of text, in many languages. | About **17 ms** a decision on the GPU |
 
 ---
 
@@ -1057,9 +1039,8 @@ produces exactly the same answer as a full prefill.
 
 ## Rust
 
-The `desireeia` crate (folder [`rust/`](rust/README.md)) wraps the whole C interface of the engine. It loads the native
-library at run time, so the engine is not part of the crate: take it from the NuGet or PyPI package and point
-`DESIREEIA_NATIVE_LIB` to it.
+The [`desireeia`](https://crates.io/crates/desireeia) crate (folder [`rust/`](rust/README.md)) wraps the whole C interface of
+the engine. On Windows x64 and Linux (x64, ARM64) the engine is bundled: `cargo add desireeia` is all it takes.
 
 ## Python server (OpenAI-compatible API + web UI)
 
@@ -1148,6 +1129,24 @@ desireeia-server-ctl restart -- --model model.gguf --port 8080
 
 Everything after `--` is forwarded to `desireeia-server` unchanged. Logs
 go to `<data-dir>/server.log` (`~/.desireeia/server.log` by default).
+
+## 🤝 Contributors wanted
+
+DesireeIA needs collaborators for its future development. Help is welcome in particular with:
+
+- testing on Linux, ARM64 and macOS;
+- hardware backends and CPU kernels (Metal, Vulkan, AVX-512);
+- continuous batching and a prefix tree for the prefix store;
+- the wrappers (.NET, Python, Rust), documentation and deployment guides.
+
+Open an [issue](https://github.com/francescopaolopassaro/DesireeIA/issues) to say what you would like to work on, or
+send a pull request.
+
+## Background
+
+This project started in 2023, out of a simple need: a local inference engine we actually owned, built primarily for the .NET ecosystem and, from the outset, designed to be usable from other technologies too rather than locked into one runtime. Going straight to C++ for the core was a deliberate choice from day one — it's what gives the engine tight control over memory, the best achievable performance on ordinary hardware, and the broadest possible portability across platforms. That decision built on real prior experience with local AI: by that point we'd already evaluated and run thousands of GGUF models from the Hugging Face ecosystem, so the engine's design started from a working understanding of what actually mattered in practice, not from a blank slate.
+
+The project was set aside for a while as other priorities took over, but it came back into focus with the development of a personal AI assistant — Kodinn IA, originally called Offgrid — which needed to run primarily on local models. Development resumed, running alongside the rest of that assistant's libraries rather than as the main focus, until it reached the point of being split out and developed as its own project in the shape it's in today.
 
 ## Third-party notices
 
