@@ -178,7 +178,7 @@ __global__ void hs_to_host_kernel(const float* __restrict__ scores, uint32_t n_s
     if (i < e) host_x[i] = x[i];
 }
 // y [n][e] += what the experts made, [pair][e], by the weight of each pair; the pairs of a token are next to each other.
-constexpr int kHsPairs = 64;
+constexpr int kHsPairs = 96;                       // kHyGuess tokens of eight experts each
 struct HsPairs { float w[kHsPairs]; uint8_t first[kHyGuess + 1]; };
 __global__ void hs_sum_kernel(const float* __restrict__ in, HsPairs p, uint32_t e, uint32_t cells, float* __restrict__ y) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -540,8 +540,8 @@ struct HyMulti : HyDev {
         }
         hs_sum_kernel<<<hy_grid(n * e), 256, 0, s>>>(w3, sum, e, (uint32_t) (n * e), y);
     }
-    static constexpr size_t kFewTokens = 4;
-    bool few(size_t n) const { return n <= kFewTokens && n * c.n_used <= kHsPairs; }
+    // Up to kHyGuess tokens an expert gets two or three of them, and the tiles of experts_many, made for 64, run almost empty.
+    bool few(size_t n) const { return n <= kHyGuess && n * c.n_used <= (size_t) kHsPairs; }
     bool experts_few(uint32_t il, size_t n, cudaStream_t s) {
         const uint32_t e = c.n_embd;
         if (cudaEventSynchronize(ready) != cudaSuccess) return false;
