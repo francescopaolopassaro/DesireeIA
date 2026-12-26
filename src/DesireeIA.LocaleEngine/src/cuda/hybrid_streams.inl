@@ -178,7 +178,7 @@ __global__ void hs_to_host_kernel(const float* __restrict__ scores, uint32_t n_s
     if (i < e) host_x[i] = x[i];
 }
 // y [n][e] += what the experts made, [pair][e], by the weight of each pair; the pairs of a token are next to each other.
-constexpr int kHsPairs = 96;                       // kHyGuess tokens of eight experts each
+constexpr int kHsPairs = 128;                      // kHyGuess tokens of eight experts each
 struct HsPairs { float w[kHsPairs]; uint8_t first[kHyGuess + 1]; };
 __global__ void hs_sum_kernel(const float* __restrict__ in, HsPairs p, uint32_t e, uint32_t cells, float* __restrict__ y) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -187,6 +187,91 @@ __global__ void hs_sum_kernel(const float* __restrict__ in, HsPairs p, uint32_t 
     float v = 0.0f;
     for (int k = p.first[t]; k < p.first[t + 1]; ++k) v += p.w[k] * in[(size_t) k * e + at];
     y[i] += v;
+}
+
+// An expert and up to four of the inputs it multiplies: where they are, and where the products go. Unused inputs: 255.
+struct HsTile { const uint8_t* w; uint8_t in[4], out[4]; };
+struct HsTiles { HsTile at[kHsPairs]; };
+// grid = (rows of a matrix / 32, tiles * matrices): the weights are read and unpacked once for all the inputs of a tile.
+// Matrix 0 is at off0 of the expert and goes to y0, matrix 1 likewise. Same sums as one product per input, to the bit.
+template <int FMT>
+__global__ void __launch_bounds__(256) hs_tile_kernel(HsTiles g, uint32_t mats, uint32_t off0, uint32_t off1, const int8_t* __restrict__ xq,
+                                                      const float* __restrict__ xs, const int32_t* __restrict__ xsum, uint32_t cols, uint32_t rows,
+                                                      float* __restrict__ y0, float* __restrict__ y1) {
+    constexpr int R = 4, T = 4;
+    constexpr bool K4 = FMT == DESIREEIA_CUDA_FMT_Q4_K;
+    const HsTile& tile = g.at[blockIdx.y / mats];
+    const bool second = blockIdx.y % mats;
+    const uint32_t row0 = (blockIdx.x * 8 + threadIdx.x / 32) * R, lane = threadIdx.x % 32, nb = cols / 32;
+    const uint8_t* w = tile.w + (second ? off1 : off0);
+    int count = 1;
+    while (count < T && tile.in[count] != 255) ++count;
+    float acc[T][R];
+    #pragma unroll
+    for (int t = 0; t < T; ++t)
+        #pragma unroll
+        for (int r = 0; r < R; ++r) acc[t][r] = 0.0f;
+    for (uint32_t sub = lane; sub < nb; sub += 32) {
+        int q[R][8];
+        float s0[R], s1[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if constexpr (K4) {
+                const uint8_t* b = w + ((size_t) (row0 + r) * (nb / 8) + sub / 8) * 144;
+                const int j = (int) (sub % 8);
+                const int4 h = *reinterpret_cast<const int4*>(b);
+                const int4* q4 = reinterpret_cast<const int4*>(b + 16) + (j / 2) * 2;
+                const int4 qa = q4[0], qb = q4[1];
+                const int v[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) q[r][k] = (v[k] >> (4 * (j & 1))) & 0x0F0F0F0F;
+                const uint32_t f = (uint32_t) h.y, m = (uint32_t) h.z, l = (uint32_t) h.w;
+                const int at = 8 * (j & 3);
+                uint32_t sc, mn;
+                if (j < 4) { sc = (f >> at) & 63u; mn = (m >> at) & 63u; }
+                else {
+                    const uint32_t low = (l >> at) & 255u;
+                    sc = (low & 15u) | (((f >> at) & 0xC0u) >> 2);
+                    mn = (low >> 4) | (((m >> at) & 0xC0u) >> 2);
+                }
+                s0[r] = __half2float(reinterpret_cast<const __half*>(b)[0]) * (float) sc;
+                s1[r] = __half2float(reinterpret_cast<const __half*>(b)[1]) * (float) mn;
+            } else {
+                iq_dev::read_sub<FMT>(w + ((size_t) (row0 + r) * (nb / iq_dev::subs<FMT>()) + sub / iq_dev::subs<FMT>()) * iq_dev::block_bytes<FMT>(),
+                                      (int) (sub % iq_dev::subs<FMT>()), q[r], s0[r], s1[r]);
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            if (t >= count) continue;
+            const size_t at = (size_t) tile.in[t] * nb + sub;
+            const int4* a4 = reinterpret_cast<const int4*>(xq + at * 32);
+            const int4 a0 = a4[0], a1 = a4[1];
+            const int a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+            const float x = xs[at], total = K4 ? (float) xsum[at] : 0.0f;
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                int d0 = 0, d1 = 0;
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    d0 = desireeia_dp4a(q[r][k], a[k], d0);
+                    d1 = desireeia_dp4a(q[r][k + 4], a[k + 4], d1);
+                }
+                acc[t][r] += K4 ? x * (s0[r] * (float) (d0 + d1) - s1[r] * total) : x * (s0[r] * (float) d0 + s1[r] * (float) d1);
+            }
+        }
+    }
+    float* const y = second ? y1 : y0;
+    #pragma unroll
+    for (int t = 0; t < T; ++t) {
+        if (t >= count) continue;
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) acc[t][r] += __shfl_xor_sync(0xffffffffu, acc[t][r], o);
+            if (lane == 0) y[(size_t) tile.out[t] * rows + row0 + r] = acc[t][r];
+        }
+    }
 }
 
 } // namespace
@@ -495,6 +580,58 @@ struct HyMulti : HyDev {
     }
 
     // Experts of a few tokens: the resident ones here, the others on the CPU meanwhile or on their way through the ring.
+    bool idle(Chunk& ck) { return cudaEventSynchronize(ck.used) == cudaSuccess && cudaEventSynchronize(ck.loaded) == cudaSuccess; }
+    // The experts every position used, [position][layer][n_used], and the earlier positions that resemble the tokens of the next block.
+    std::vector<uint8_t> seen;
+    std::vector<int32_t> resembling;
+    size_t block_past = 0;
+    void remember(uint32_t il, size_t t, const uint32_t* chosen) {
+        if (c.n_expert > 256) return;
+        const size_t row = layers.size() * c.n_used, need = (block_past + t + 1) * row;
+        if (seen.size() < need) seen.resize(std::max(need, seen.size() * 2));
+        for (uint32_t j = 0; j < c.n_used; ++j) seen[(block_past + t) * row + il * c.n_used + j] = (uint8_t) chosen[j];
+    }
+    static constexpr int kSoon = 4;                    // more would not arrive before the router
+    struct Soon { uint32_t who[kSoon]; int count = 0; Chunk* ck = nullptr; } soon;
+    // Sends them while the device works its way to the router of the layer and the bus is idle. A wrong one costs only its trip.
+    bool send_soon(uint32_t il) {
+        soon.count = 0;
+        const Pool& p = pools[il];
+        if (resembling.empty() || c.n_expert > 256) return true;
+        uint8_t votes[256] = {};
+        const size_t row = layers.size() * c.n_used;
+        for (int32_t z : resembling)
+            if (z >= 0 && ((size_t) z + 1) * row <= seen.size()) for (uint32_t j = 0; j < c.n_used; ++j) ++votes[seen[(size_t) z * row + il * c.n_used + j]];
+        const int room = std::min(kSoon, (int) (chunk_bytes / p.blob));
+        while (soon.count < room) {
+            int best = -1;
+            for (uint32_t x = 0; x < c.n_expert; ++x) if (votes[x] && (best < 0 || votes[x] > votes[best])) best = (int) x;
+            if (best < 0) break;
+            votes[best] = 0;
+            if (!resident(il, (uint32_t) best)) soon.who[soon.count++] = (uint32_t) best;
+        }
+        if (!soon.count) return true;
+        Chunk& ck = ring[ring_at];
+        ring_at = (ring_at + 1) % kRing;
+        if (!idle(ck)) return false;
+        soon.ck = &ck;
+        constexpr size_t kPiece = (size_t) 128 << 10;
+        struct Piece { const uint8_t* from; uint8_t* to; size_t bytes; };
+        std::vector<Piece> work;
+        for (int k = 0; k < soon.count; ++k)
+            for (int part = 0; part < 3; ++part) {
+                size_t bytes = 0;
+                const uint8_t* from = host->bytes(il, soon.who[k], part, bytes);
+                uint8_t* to = ck.pinned + (size_t) k * p.blob + p.at[part];
+                for (size_t b = 0; b < bytes; b += kPiece) work.push_back({from + b, to + b, std::min(kPiece, bytes - b)});
+            }
+        ThreadPool::global().parallel_for_units(work.size(), [&](size_t a, size_t z) {
+            for (size_t i = a; i < z; ++i) std::memcpy(work[i].to, work[i].from, work[i].bytes);
+        });
+        cudaMemcpyAsync(ck.dev, ck.pinned, (size_t) soon.count * p.blob, cudaMemcpyHostToDevice, copies);
+        cudaEventRecord(ck.loaded, copies);
+        return cudaGetLastError() == cudaSuccess;
+    }
     struct Pair { const uint8_t* w; uint32_t token; float weight; };
     struct Missing { uint32_t expert, n; uint32_t tokens[kHyGuess]; float weights[kHyGuess]; uint8_t* home; };
     // Every pair is a product of its own: too few tokens share an expert for the tiles of a block to pay.
@@ -505,6 +642,40 @@ struct HyMulti : HyDev {
         HsPairs sum{};
         for (int k = 0; k < count; ++k) { sum.w[k] = pairs[k].weight; ++sum.first[pairs[k].token + 1]; }
         for (int t = 0; t < kHyGuess; ++t) sum.first[t + 1] += sum.first[t];
+        auto known = [](int code) { return ex_with_format(code, [](auto) {}); };
+        if (n > 1 && f % 256 == 0 && e % 256 == 0 && known(p.code[0]) && known(p.code[1]) && known(p.code[2])) {
+            HsTiles g{};
+            int tiles_n = 0;
+            for (int k = 0; k < count; ++k) {
+                int i = tiles_n;
+                while (i-- > 0 && !(g.at[i].w == pairs[k].w && g.at[i].in[3] == 255)) {}
+                if (i < 0) { i = tiles_n++; g.at[i].w = pairs[k].w; std::memset(g.at[i].in, 255, 4); }
+                int j = 0;
+                while (g.at[i].in[j] != 255) ++j;
+                g.at[i].in[j] = (uint8_t) pairs[k].token;
+                g.at[i].out[j] = (uint8_t) k;
+            }
+            auto run = [&](int code, uint32_t mats, size_t a0, size_t a1, const int8_t* q, const float* qs, const int32_t* qsum,
+                           uint32_t cols, uint32_t rows, float* y0, float* y1) {
+                ex_with_format(code, [&](auto fmt) {
+                    hs_tile_kernel<decltype(fmt)::value><<<dim3(rows / 32, (unsigned) tiles_n * mats), 256, 0, s>>>(
+                        g, mats, (uint32_t) a0, (uint32_t) a1, q, qs, qsum, cols, rows, y0, y1);
+                });
+            };
+            if (p.code[0] == p.code[1]) run(p.code[0], 2, p.at[0], p.at[1], exq, exs, exsum, e, f, w1, w2);
+            else {
+                run(p.code[0], 1, p.at[0], 0, exq, exs, exsum, e, f, w1, w1);
+                run(p.code[1], 1, p.at[1], 0, exq, exs, exsum, e, f, w2, w2);
+            }
+            const size_t cells = (size_t) count * f;
+            hy_silu_mul_kernel<<<hy_grid(cells), 256, 0, s>>>(w2, w1, cells);
+            quantize_q8_0_kernel<<<(unsigned) (cells / 32), 32, 0, s>>>(w2, cells, xq, xs, xsum);
+            // from here on every pair has an input of its own
+            for (int i = 0; i < tiles_n; ++i) for (int j = 0; j < 4; ++j) if (g.at[i].in[j] != 255) g.at[i].in[j] = g.at[i].out[j];
+            run(p.code[2], 1, p.at[2], 0, xq, xs, xsum, f, e, w3, w3);
+            hs_sum_kernel<<<hy_grid(n * e), 256, 0, s>>>(w3, sum, e, (uint32_t) (n * e), y);
+            return;
+        }
         const uint8_t* ws[32];
         const int8_t* xqs[32];
         const float* xss[32];
@@ -553,6 +724,7 @@ struct HyMulti : HyDev {
         float weight[16];
         for (size_t t = 0; t < n; ++t) {
             route(host_routes + t * c.n_expert, chosen, weight, scratch_order);
+            remember(il, t, chosen);
             for (uint32_t j = 0; j < c.n_used; ++j) {
                 if (const uint8_t* w = resident(il, chosen[j])) { host->used(il, chosen[j], 1); here[hits++] = {w, (uint32_t) t, weight[j]}; continue; }
                 int k = 0;
@@ -563,7 +735,30 @@ struct HyMulti : HyDev {
                 m.weights[m.n++] = weight[j];
             }
         }
+        // Those already on their way are computed with the residents; the ones that deserve a slot go there from the ring.
+        struct Settle { uint8_t* to; const uint8_t* from; } settle[kSoon];
+        int settling = 0;
+        bool arriving = false;
+        for (int i = 0; i < soon.count; ++i) {
+            int k = 0;
+            while (k < misses && miss[k].expert != soon.who[i]) ++k;
+            if (k == misses) continue;
+            const Missing m = miss[k];
+            miss[k] = miss[--misses];
+            const uint8_t* w = soon.ck->dev + (size_t) i * p.blob;
+            for (uint32_t j = 0; j < m.n; ++j) here[hits++] = {w, m.tokens[j], m.weights[j]};
+            arriving = true;
+            uint32_t out = ~0u;
+            const bool free_slot = host->used(il, m.expert, m.n);
+            if (!free_slot && !host->replaces(il, m.expert, out)) continue;
+            if (out != ~0u) evict(il, out);
+            uint8_t* to = claim(il, m.expert);
+            if (to) settle[settling++] = {to, w}; else host->forget(il, m.expert);
+        }
+        if (arriving) cudaStreamWaitEvent(s, soon.ck->loaded, 0);
         if (hits) compute(il, here, hits, n, s);
+        for (int i = 0; i < settling; ++i) cudaMemcpyAsync(settle[i].to, settle[i].from, p.blob, cudaMemcpyDeviceToDevice, s);
+        if (soon.count) cudaEventRecord(soon.ck->used, s);
         if (!misses) return cudaGetLastError() == cudaSuccess;
         uint32_t wanted[kHsPairs];
         for (int k = 0; k < misses; ++k) wanted[k] = miss[k].expert;
@@ -597,7 +792,7 @@ struct HyMulti : HyDev {
         if (passing) {
             Chunk& ck = ring[ring_at];
             ring_at = (ring_at + 1) % kRing;
-            if (cudaEventSynchronize(ck.used) != cudaSuccess) return false;
+            if (!idle(ck)) return false;
             // The pool copies them in pieces, before anything else; whoever copies the last one of a group sends it off, and
             // with it the groups after it that were waiting: always in the same order, or the sums would not repeat.
             constexpr size_t kPiece = (size_t) 128 << 10;
@@ -665,7 +860,7 @@ struct HyMulti : HyDev {
         for (size_t at = 0; at < ahead.who.size(); at += per) {
             const size_t count = std::min(per, ahead.who.size() - at);
             Chunk& ck = ring[ring_at];
-            if (cudaEventSynchronize(ck.used) != cudaSuccess) return false;
+            if (!idle(ck)) return false;
             ring_at = (ring_at + 1) % kRing;
             ++ahead.chunks;
             ThreadPool::global().parallel_for_units(count, [&](size_t from, size_t to) {
@@ -690,6 +885,7 @@ struct HyMulti : HyDev {
             for (size_t t = t0; t < t1; ++t) route(host_routes + t * c.n_expert, &chosen[t * k], &weight[t * k], order);
         });
         for (uint32_t x : chosen) ++first[x + 1];
+        for (size_t t = 0; t < n; ++t) remember(il, t, &chosen[t * k]);
         for (uint32_t x = 0; x < c.n_expert; ++x) first[x + 1] += first[x];
         std::vector<uint32_t> counts(c.n_expert), missing, few;
         for (uint32_t x = 0; x < c.n_expert; ++x) counts[x] = first[x + 1] - first[x];
@@ -838,7 +1034,7 @@ struct HyMulti : HyDev {
                 if (from < early) {
                     while (copied[from / per].load(std::memory_order_acquire) < now.count) std::this_thread::yield();
                 } else {
-                    if (cudaEventSynchronize(ck.used) != cudaSuccess) return false;
+                    if (!idle(ck)) return false;
                     for (size_t i = 0; i < now.count; ++i) copy_expert(il, missing[now.first + i], ck.pinned + i * p.blob);
                 }
                 cudaMemcpyAsync(ck.dev, ck.pinned, now.count * p.blob, cudaMemcpyHostToDevice, copies);
@@ -895,9 +1091,12 @@ struct HyMulti : HyDev {
         return cudaGraphLaunch(exec, s) == cudaSuccess;
     }
 
+    bool few_ready() override { return logits_few || claim_memory(&logits_few, (size_t) kHyGuess * c.n_vocab * sizeof(float)); }
     bool layers_and_head(size_t n, size_t past, bool all, float* logits_out, cudaStream_t s, bool brief = false) override {
         const size_t e = c.n_embd;
         lend(n <= kLendFrom);
+        block_past = past;
+        soon.count = 0;
         if (c.ngram) cudaMemcpyAsync(embedded, embedded_in, n * c.ngram_cols * sizeof(float), cudaMemcpyHostToDevice, s);
         hs_spread_kernel<<<hy_grid(n * flat()), 256, 0, s>>>(x, streams, (uint32_t) e, c.streams, n * flat());
         const bool recorded = n == 1 || (n <= kHyGuess && !copy);
@@ -934,14 +1133,15 @@ struct HyMulti : HyDev {
             }
             cudaEventRecord(ready, s);
             if (!piece(g.shared, recorded, s, [&] { return shared_expert(l, n, s); })) return false;
-            if (!send_ahead(il, n)) return false;
+            if (few(n) ? !send_soon(il) : !send_ahead(il, n)) return false;
             if (!(few(n) ? experts_few(il, n, s) : experts_many(il, n, s))) return false;
         }
         give_back(n, s);
         if (few(n)) for (size_t t = 0; t < n; ++t) host->fade();
         // A few tokens all wanted: the head, by far the largest matrix, is read once for all of them.
-        if (all && n > 1 && n <= kHyGuess && (logits_few || claim_memory(&logits_few, (size_t) kHyGuess * c.n_vocab * sizeof(float)))) {
+        if (all && n > 1 && n <= kHyGuess && few_ready()) {
             if (!mix(head_mix, streams, n, false, s) || !mm(head, h, n, logits_few, s)) return false;
+            if (best_wanted) best_few(n, s);
             if (logits_out) cudaMemcpyAsync(logits_out, logits_few, n * c.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, s);
             return cudaGetLastError() == cudaSuccess;
         }

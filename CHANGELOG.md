@@ -12,7 +12,7 @@
   tok/s, generation about 26 (comparison in the README).
 - Qwen4 generation: an expert that earns a place in VRAM is computed by the GPU as it arrives, instead of by the CPU first
   and copied again later; the prompt buffers hold some 300 more experts while they are idle.
-- Speculative decoding (`set_speculation`) works on Qwen4 and Qwen3.5 on the GPU, up to 11 guesses a round. When only some
+- Speculative decoding (`set_speculation`) works on Qwen4 and Qwen3.5 on the GPU, up to 15 guesses a round. When only some
   hold, the recurrent state is brought forward again from small notes taken on the way instead of being copied at every
   token. On Qwen4, copying a file: 26 -> 53 tok/s; new text: no loss. Off by default, as before.
 - Qwen4, blocks of 2 to 12 tokens: recorded GPU passes, matrices read once for all the tokens, a lighter expert path. Taking
@@ -21,6 +21,10 @@
 - Q6_K matrices multiplied by several tokens on the GPU: the weights are read 16 bytes at a time instead of 2, and up to 12
   tokens share a read. The output head of Qwen4 takes 3 ms for 12 tokens instead of 13; copied text with guesses is about
   19% faster. Same results.
+- Qwen4 on the GPU, text copied with guesses (`set_speculation(15)`): about a third faster than with the previous entry. An
+  expert is read once for up to four tokens; a round takes 16 tokens instead of 12; only the largest logits of each token
+  come back from the GPU, unless the sampler needs them all; and four experts a layer, those used where the text was alike,
+  are sent while the GPU works its way to the router.
 - Qwen4 prompts: blocks of 2,048 tokens, so the experts cross the bus once instead of twice; the gate of the shared
   expert took one launch per token, now one per block; the 260-row matrices of the mixes, 80 products per block, now use
   the tensor cores (326 -> 110 ms). For blocks of 256 to 1,024 tokens the likely experts are sent before the router asks.

@@ -1541,7 +1541,8 @@ static void launch_matmul_q6_k_batch(const uint8_t* w, const int8_t* x_qs, const
     };
     if (n_tok <= 4) launch(std::integral_constant<int, 4>());
     else if (n_tok <= 8) launch(std::integral_constant<int, 8>());
-    else launch(std::integral_constant<int, 12>());
+    else if (n_tok <= 12) launch(std::integral_constant<int, 12>());
+    else launch(std::integral_constant<int, 16>());
 }
 
 template <int nwarps>

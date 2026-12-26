@@ -48,15 +48,19 @@ public:
     size_t cache_len() const { return n_past_; }
     size_t usable_prefix(size_t n) const;
     void truncate_cache(size_t n);
-    // Guessed tokens. guess() reads them all, with the logits of each; keep() takes back those after position n, which is
+    // Guessed tokens. guess() reads them all and gives the `wanted` largest logits of each in `best`, or all of them in
+    // `all_logits` (`best` is then empty): always for wanted = 0, and when the largest are too many.
+    // keep() takes back those after position n, which is
     // past the first of them. Only on the device; at most max_guess() tokens, 0 when not available.
     size_t max_guess() const;
-    bool guess(ModelReader& rd, const int32_t* tokens, size_t n, std::vector<float>& all_logits);
+    bool guess(ModelReader& rd, const int32_t* tokens, size_t n, uint32_t wanted, std::vector<HyBest>& best, std::vector<float>& all_logits);
     bool keep(size_t n);
 
 private:
     bool guessing_ = false;
     size_t guess_from_ = 0;
+    uint32_t guess_wanted_ = 0;
+    std::vector<HyBest>* guess_best_ = nullptr;
     // One hyper-connection: the streams are normed, a low-rank gate selects
     // what the sublayer reads and `inject` how much of its output each gets back.
     struct Mix {

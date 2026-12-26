@@ -415,6 +415,7 @@ __global__ void hy_add_kernel(float* __restrict__ x, const float* __restrict__ y
 constexpr float kHySigmas = 7.0f;
 constexpr uint32_t kHyCandidates = 16384;
 constexpr int kHyBins = 256;            // of 1/8 of a logit
+constexpr uint32_t kHyBest = 1024;      // candidates of a token whose logits are already computed
 
 __global__ void hy_head_split_kernel(const uint8_t* __restrict__ w, uint8_t* __restrict__ bits, uint8_t* __restrict__ scales,
                                      __half* __restrict__ d, size_t blocks) {
@@ -477,7 +478,10 @@ __global__ void hy_head_guess_kernel(const uint8_t* __restrict__ bits, const int
 }
 
 // work: [0] candidates found, [1..kHyBins] histogram of the lower bounds below the best one. tops: [grid] and the bar.
+// This and the next four: grid.y = tokens, each with its own row of scores, tops, work and ids.
 __global__ void hy_head_top_kernel(const float* __restrict__ low, uint32_t rows, float* __restrict__ tops) {
+    low += (size_t) blockIdx.y * rows;
+    tops += blockIdx.y * 257;
     float best = -3.0e38f;
     __shared__ float sh[8];
     for (uint32_t i = blockIdx.x * 256 + threadIdx.x; i < rows; i += gridDim.x * 256) best = fmaxf(best, low[i]);
@@ -489,6 +493,8 @@ __global__ void hy_head_top_kernel(const float* __restrict__ low, uint32_t rows,
     tops[1 + blockIdx.x] = best;
 }
 __global__ void hy_head_clear_kernel(float* tops, int blocks, uint32_t* work) {
+    tops += blockIdx.y * 257;
+    work += blockIdx.y * (kHyBins + 1);
     __shared__ float sh[256];
     sh[threadIdx.x] = (int) threadIdx.x < blocks ? tops[1 + threadIdx.x] : -3.0e38f;
     work[1 + threadIdx.x] = 0;
@@ -500,13 +506,17 @@ __global__ void hy_head_clear_kernel(float* tops, int blocks, uint32_t* work) {
     work[0] = 0;
 }
 __global__ void hy_head_count_kernel(const float* __restrict__ low, uint32_t rows, const float* __restrict__ tops, uint32_t* work) {
-    const float best = tops[0];
+    low += (size_t) blockIdx.y * rows;
+    work += blockIdx.y * (kHyBins + 1);
+    const float best = tops[blockIdx.y * 257];
     for (uint32_t i = blockIdx.x * 256 + threadIdx.x; i < rows; i += gridDim.x * 256) {
         const float gap = (best - low[i]) * 8.0f;
         if (gap < (float) kHyBins) atomicAdd(&work[1 + (int) gap], 1u);
     }
 }
 __global__ void hy_head_bar_kernel(float* tops, const uint32_t* work, const uint32_t* wanted) {
+    tops += blockIdx.y * 257;
+    work += blockIdx.y * (kHyBins + 1);
     __shared__ uint32_t sh[256];
     sh[threadIdx.x] = work[1 + threadIdx.x];
     __syncthreads();
@@ -517,12 +527,17 @@ __global__ void hy_head_bar_kernel(float* tops, const uint32_t* work, const uint
     tops[0] = b < kHyBins ? tops[0] - (float) (b + 1) / 8.0f : -3.0e38f;
 }
 __global__ void hy_head_pick_kernel(const float* __restrict__ high, uint32_t rows, const float* __restrict__ tops, uint32_t* work,
-                                    uint32_t* __restrict__ ids) {
-    const float bar = tops[0];
+                                    uint32_t* __restrict__ ids, uint32_t room, float* __restrict__ values) {
+    high += (size_t) blockIdx.y * rows;
+    work += blockIdx.y * (kHyBins + 1);
+    ids += blockIdx.y * room;
+    const float bar = tops[blockIdx.y * 257];
     for (uint32_t i = blockIdx.x * 256 + threadIdx.x; i < rows; i += gridDim.x * 256) {
         if (high[i] < bar) continue;
         const uint32_t at = atomicAdd(&work[0], 1u);
-        if (at < kHyCandidates) ids[at] = i;
+        if (at >= room) continue;
+        ids[at] = i;
+        if (values) values[blockIdx.y * room + at] = high[i];
     }
 }
 __global__ void hy_head_exact_kernel(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xs,
@@ -603,6 +618,10 @@ struct HyDev {
     float* notes = nullptr;
     bool noting = false;
     float* logits_few = nullptr;                      // [kHyGuess][n_vocab]
+    // The largest of logits_few, when they are all the sampler needs: tops, then what goes to the host in one copy.
+    static constexpr size_t kBestTops = kHyGuess * 257, kBestCells = kHyGuess * (kHyBins + 1 + 2 * (size_t) kHyBest);
+    uint32_t *best = nullptr, *best_host = nullptr;
+    uint32_t best_wanted = 0;                         // of each token of the next block; 0: all the logits
     size_t note_cells() const { return (size_t) kHyGuess * std::max<size_t>(2 * channels() + 2 * c.v_heads, (size_t) c.streams * c.n_embd); }
     float* note(size_t il, int part) const {          // 0: before the convolution, 1: after it, 2: alpha, 3: beta
         const size_t ch = channels(), at[4] = {0, ch, 2 * ch, 2 * ch + c.v_heads};
@@ -669,6 +688,8 @@ struct HyDev {
         if (arena) cudaFree(arena);
         if (notes) cudaFree(notes);
         if (logits_few) cudaFree(logits_few);
+        if (best) cudaFree(best);
+        if (best_host) cudaFreeHost(best_host);
         if (logits) cudaFree(logits);
         for (float* p : {part, part_max}) if (p) cudaFree(p);
         if (at_pos) cudaFree(at_pos);
@@ -922,8 +943,55 @@ struct HyDev {
         hy_head_clear_kernel<<<1, 256, 0, s>>>(tops, (int) scan, work);
         hy_head_count_kernel<<<scan, 256, 0, s>>>(low, head.rows, tops, work);
         hy_head_bar_kernel<<<1, 256, 0, s>>>(tops, work, at_pos + 1);
-        hy_head_pick_kernel<<<scan, 256, 0, s>>>(high, head.rows, tops, work, ids);
+        hy_head_pick_kernel<<<scan, 256, 0, s>>>(high, head.rows, tops, work, ids, kHyCandidates, nullptr);
         hy_head_exact_kernel<<<kHyCandidates / 8, dim3(32, 8), 0, s>>>(static_cast<const uint8_t*>(head.w), xq, xs, ns, work, ids, values);
+    }
+
+    // Whether a block of guessed tokens leaves its logits in logits_few, where best_few() can look for the largest.
+    virtual bool few_ready() { return false; }
+    void best_few(size_t n, cudaStream_t s) {
+        const dim3 scan(64, (unsigned) n), one_each(1, (unsigned) n);
+        float* const top = reinterpret_cast<float*>(best);
+        uint32_t *const count = best + kBestTops, *const id = count + kHyGuess * (kHyBins + 1);
+        cudaMemcpyAsync(at_pos + 1, &best_wanted, sizeof(best_wanted), cudaMemcpyHostToDevice, s);
+        hy_head_top_kernel<<<scan, 256, 0, s>>>(logits_few, head.rows, top);
+        hy_head_clear_kernel<<<one_each, 256, 0, s>>>(top, 64, count);
+        hy_head_count_kernel<<<scan, 256, 0, s>>>(logits_few, head.rows, top, count);
+        hy_head_bar_kernel<<<one_each, 256, 0, s>>>(top, count, at_pos + 1);
+        hy_head_pick_kernel<<<scan, 256, 0, s>>>(logits_few, head.rows, top, count, id, kHyBest, reinterpret_cast<float*>(id + kHyGuess * kHyBest));
+        cudaMemcpyAsync(best_host, count, kBestCells * 4, cudaMemcpyDeviceToHost, s);
+    }
+    // A block of guessed tokens. 1: the `wanted` largest logits of each, at least, in `out`. 2: all of them in `full`.
+    int guess(const float* x_in, size_t n, size_t past, uint32_t wanted, std::vector<HyBest>& out, std::vector<float>& full) {
+        slot_use(0);
+        out.clear();
+        if (wanted == 0 || wanted > kHyBest || n < 2 || n > kHyGuess || !few_ready() ||
+            (!best && !claim_memory(&best, (kBestTops + kBestCells) * 4)) ||
+            (!best_host && cudaHostAlloc((void**) &best_host, kBestCells * 4, cudaHostAllocDefault) != cudaSuccess)) {
+            full.resize(n * c.n_vocab);
+            return block(x_in, n, past, true, full.data()) == DESIREEIA_OK ? 2 : -1;
+        }
+        best_wanted = wanted;
+        const int rc = block(x_in, n, past, true, nullptr);
+        best_wanted = 0;
+        if (rc != DESIREEIA_OK) return -1;
+        const uint32_t *const id = best_host + kHyGuess * (kHyBins + 1), *const value = id + kHyGuess * kHyBest;
+        for (size_t t = 0; t < n; ++t) {
+            const uint32_t found = best_host[t * (kHyBins + 1)];
+            if (found >= wanted && found <= kHyBest) continue;
+            full.resize(n * c.n_vocab);                // too many alike, or too far apart: the host looks at all of them
+            cudaStream_t s = scratch_stream();
+            cudaMemcpyAsync(full.data(), logits_few, n * c.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, s);
+            return cudaStreamSynchronize(s) == cudaSuccess ? 2 : -1;
+        }
+        out.resize(n);
+        for (size_t t = 0; t < n; ++t) {
+            const uint32_t found = best_host[t * (kHyBins + 1)];
+            const float* v = reinterpret_cast<const float*>(value + t * kHyBest);
+            out[t].ids.assign(id + t * kHyBest, id + t * kHyBest + found);
+            out[t].values.assign(v, v + found);
+        }
+        return 1;
     }
 
     virtual bool layers_and_head(size_t n, size_t past, bool all, float* logits_out, cudaStream_t s, bool brief = false) {

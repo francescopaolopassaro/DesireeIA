@@ -547,6 +547,9 @@ struct HyExpertHost {
                           const std::function<void(size_t)>& before = {}, size_t n_before = 0) = 0;
 };
 
+// The largest logits of a token, in no order.
+struct HyBest { std::vector<int32_t> ids; std::vector<float> values; };
+
 #ifdef DESIREEIA_CUDA_ENABLED
 // CUDA backend (see docs/CUDAPiano.md and src/cuda/backend_cuda.cu).
 // matmul_q8_0_cuda: same contract/same math as matmul_q8_0, executed on
@@ -761,11 +764,17 @@ DESIREEIA_INTERNAL void hy_dev_close(HyDev* d);
 DESIREEIA_INTERNAL void hy_dev_reset(HyDev* d);
 DESIREEIA_INTERNAL bool hy_dev_save(HyDev* d, size_t slot);
 DESIREEIA_INTERNAL bool hy_dev_load(HyDev* d, size_t slot);
-constexpr size_t kHyGuess = 12;          // a token and eleven guesses
+constexpr size_t kHyGuess = 16;          // a token and fifteen guesses
 DESIREEIA_INTERNAL bool hy_dev_note(HyDev* d);
 DESIREEIA_INTERNAL bool hy_dev_replay(HyDev* d, size_t keep);
 DESIREEIA_INTERNAL int hy_dev_block(HyDev* d, const float* x, size_t n, size_t past, bool all, float* logits,
                                     size_t cut, size_t slot);
+// Earlier positions where the text was like that of the next block: their experts are likely to serve again. Empty: no idea.
+DESIREEIA_INTERNAL void hy_dev_resembling(HyDev* d, const std::vector<int32_t>& at);
+// A block of guessed tokens, after hy_dev_note. 1: the `wanted` largest logits of each token, or a few more, in no order.
+// 2: all of them in `full`, for wanted = 0 or when the largest are too many. -1: failed.
+DESIREEIA_INTERNAL int hy_dev_guess(HyDev* d, const float* x, size_t n, size_t past, uint32_t wanted, std::vector<HyBest>& best,
+                                    std::vector<float>& full);
 DESIREEIA_INTERNAL int hy_dev_candidates(HyDev* d, const float* x, size_t past, uint32_t kk, std::vector<int32_t>& ids,
                                          std::vector<float>& values, std::vector<float>& full);
 DESIREEIA_INTERNAL uint64_t hy_dev_bytes(const HyDev* d);

@@ -154,6 +154,8 @@ struct EngineContext {
     std::vector<float> decode_logits;   // engine_next_token's logits, reused across tokens
     std::vector<int32_t> cand_ids;      // ... or only its largest ones (step_candidates)
     std::vector<float> cand_vals;
+    std::vector<float> spec_logits;     // of every token of a speculative round, reused across rounds
+    std::vector<HyBest> spec_best;      // ... or only the largest of each
     std::deque<int32_t> pending;
 
     // Conversation session (KV prefix reuse). `kv_tokens` is EXACTLY the
@@ -1322,9 +1324,14 @@ static int spec_round(EngineContext* c, int32_t& out_token) {
     in.insert(in.end(), draft.begin(), draft.end());
 
     const size_t base = df ? df->cache_len() : hf->cache_len();
-    std::vector<float> last_logits, all;
-    const bool read = df ? c->gf->step(*c->st.reader, in.data(), in.size(), last_logits, &all) : hf->guess(*c->st.reader, in.data(), in.size(), all);
-    if (!read || all.size() % (m + 1) != 0) {
+    std::vector<float> last_logits, &all = c->spec_logits;
+    std::vector<HyBest>& best = c->spec_best;
+    best.clear();
+    // The largest logits are enough when the penalties can only lower them, whatever the round adds to the history.
+    Sampler::DeviceParams need;
+    const uint32_t wanted = hf && c->sampler.device_params(need) ? need.kk : 0;
+    const bool read = df ? c->gf->step(*c->st.reader, in.data(), in.size(), last_logits, &all) : hf->guess(*c->st.reader, in.data(), in.size(), wanted, best, all);
+    if (!read || (best.empty() ? all.size() % (m + 1) != 0 : best.size() != m + 1)) {
         c->st.last_error = "dense forward: speculative pass failed";
         if (!c->gf->last_fail().empty()) c->st.last_error += " (" + c->gf->last_fail() + ")";
         if (c->st.log) c->st.log(3, c->st.last_error.c_str());
@@ -1338,11 +1345,12 @@ static int spec_round(EngineContext* c, int32_t& out_token) {
     if (c->kv_valid) c->kv_tokens.push_back(c->last_token);
     std::vector<int32_t> outs;
     outs.reserve(m + 1);
-    std::vector<float> row(V);
+    std::vector<float> row(best.empty() ? V : 0);
     size_t accepted = 0;
     for (size_t i = 0; i <= m; ++i) {
-        std::memcpy(row.data(), all.data() + i * V, V * sizeof(float));
-        const int32_t tok = c->sampler.sample(row, c->history);
+        if (best.empty()) std::memcpy(row.data(), all.data() + i * V, V * sizeof(float));
+        const int32_t tok = best.empty() ? c->sampler.sample(row, c->history)
+                                         : c->sampler.sample_candidates(best[i].ids, best[i].values, c->history);
         outs.push_back(tok);
         if (i < m && tok == draft[i]) {
             ++accepted;

@@ -155,6 +155,14 @@ int hy_dev_block(HyDev* d, const float* x, size_t n, size_t past, bool all, floa
     return rc;
 }
 
+void hy_dev_resembling(HyDev* d, const std::vector<int32_t>& at) { if (d->c.streams) static_cast<HyMulti*>(d)->resembling = at; }
+
+int hy_dev_guess(HyDev* d, const float* x, size_t n, size_t past, uint32_t wanted, std::vector<HyBest>& best, std::vector<float>& full) {
+    const int got = d->guess(x, n, past, wanted, best, full);
+    d->noting = false;
+    return got;
+}
+
 bool hy_dev_short_head(const HyDev* d, uint32_t kk) { return d->head_bits && kk > 0 && kk <= 1024; }
 
 // 0: not available for this model.

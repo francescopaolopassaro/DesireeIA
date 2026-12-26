@@ -1006,17 +1006,39 @@ size_t HybridForward::max_guess() const {
     return 0;
 }
 
-bool HybridForward::guess(ModelReader& rd, const int32_t* tokens, size_t n, std::vector<float>& all_logits) {
+bool HybridForward::guess(ModelReader& rd, const int32_t* tokens, size_t n, uint32_t wanted, std::vector<HyBest>& best,
+                          std::vector<float>& all_logits) {
+    best.clear();
 #ifdef DESIREEIA_CUDA_ENABLED
     if (n == 0 || n > max_guess() || !hy_dev_note(dev_)) return false;
     guess_from_ = n_past_;
     guessing_ = true;
+    guess_wanted_ = wanted;
+    guess_best_ = &best;
+    if (streams_ && tokens_.size() >= n_past_) {
+        // For every token: the latest place with the same four last tokens, and the latest with the same token.
+        std::vector<int32_t> at;
+        auto token = [&](size_t p) { return p < n_past_ ? tokens_[p] : tokens[p - n_past_]; };
+        for (size_t i = 0; i < n; ++i) {
+            const size_t p = n_past_ + i;
+            int32_t same = -1, like = -1;
+            for (size_t z = n_past_; z-- > 0 && like < 0;) {
+                if (tokens_[z] != tokens[i]) continue;
+                if (same < 0) same = (int32_t) z;
+                if (z >= 3 && p >= 3 && token(z - 1) == token(p - 1) && token(z - 2) == token(p - 2) && token(z - 3) == token(p - 3)) like = (int32_t) z;
+            }
+            if (same >= 0) at.push_back(same);
+            if (like >= 0) at.push_back(like);
+        }
+        hy_dev_resembling(dev_, at);
+    }
     std::vector<float> last;
     const bool ok = step(rd, tokens, n, last, &all_logits);
     guessing_ = false;
+    if (dev_) hy_dev_resembling(dev_, {});
     return ok;
 #else
-    (void) rd; (void) tokens; (void) n; (void) all_logits;
+    (void) rd; (void) tokens; (void) n; (void) wanted; (void) all_logits;
     return false;
 #endif
 }
@@ -1043,7 +1065,9 @@ bool HybridForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens
     cancelled_ = false;
     if (n_tokens == 0 || tokens == nullptr || layers_.empty()) return false;
     for (size_t p = 0; p < n_tokens; ++p) if (tokens[p] < 0 || (uint32_t) tokens[p] >= n_vocab_) return false;
-    if (all_logits) all_logits->clear();
+    // Guessed tokens go in one block, straight to the caller: clearing and copying their logits would cost more than choosing.
+    const bool direct = guessing_ && n_tokens <= kBlock;
+    if (all_logits && !direct) all_logits->clear();
     std::vector<float> logits;
     for (size_t done = 0; done < n_tokens;) {
         if (hooks_ && hooks_->cancel && hooks_->cancel->load()) {
@@ -1066,9 +1090,10 @@ bool HybridForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens
                 embedded = ngram_rows(n);
                 hy_dev_embedded(dev_, embedded.data());
             }
-            logits.resize((all_logits ? n : 1) * (size_t) n_vocab_);
+            if (!direct) logits.resize((all_logits ? n : 1) * (size_t) n_vocab_);
             const size_t slot = cut ? free_slot() : 0;
-            if (hy_dev_block(dev_, x.data(), n, n_past_, all_logits != nullptr, logits.data(), cut, slot) != DESIREEIA_OK) {
+            if (direct ? hy_dev_guess(dev_, x.data(), n, n_past_, guess_wanted_, *guess_best_, *all_logits) < 0
+                       : hy_dev_block(dev_, x.data(), n, n_past_, all_logits != nullptr, logits.data(), cut, slot) != DESIREEIA_OK) {
                 fail_ = "the device ran out of memory or stopped: the next request runs on the host";
                 close_device();
                 reset_cache();
@@ -1085,10 +1110,11 @@ bool HybridForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens
 #endif
         block(tokens + done, n, all_logits != nullptr, logits);
         done += n;
-        if (all_logits) all_logits->insert(all_logits->end(), logits.begin(), logits.end());
+        if (all_logits && !direct) all_logits->insert(all_logits->end(), logits.begin(), logits.end());
         if (n_tokens > 1 && hooks_ && hooks_->progress) hooks_->progress(done, n_tokens, hooks_->user);
         if (tail_cut && !(dev_ && cut < n)) save_checkpoint();
     }
+    if (direct) return true;
     last_logits.assign(logits.end() - (ptrdiff_t) n_vocab_, logits.end());
     if (n_tokens > 1 && !guessing_) save_checkpoint();
     return true;
