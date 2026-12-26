@@ -11,13 +11,6 @@
 namespace desireeia {
 
 #if defined(__AVX2__)
-// x with the sign flipped where the bit of `signs` is set.
-inline __m256i iq_flip(__m256i x, uint32_t signs) {
-    const __m256i pick = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
-    const __m256i bit = _mm256_set1_epi64x((long long) 0x8040201008040201ull);
-    const __m256i on = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int) signs), pick), bit), bit);
-    return _mm256_sub_epi8(_mm256_xor_si256(x, on), on);
-}
 // acc += scale * (u . x), u from 0 to 127 and x from -127 to 127: the pairs stay within 16 bits.
 inline __m256 iq_fma(__m256 acc, __m256i u, __m256i x, float scale) {
     const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(u, x), _mm256_set1_epi16(1));
@@ -36,18 +29,46 @@ inline __m256i iq_nibbles(const uint8_t* p) {
     return _mm256_shuffle_epi8(values, _mm256_and_si256(both, _mm256_set1_epi8(15)));
 }
 
+// x with the sign flipped where the bit is set: `signs` is read from memory, which spares the core's one shuffle port.
+inline __m256i iq_flip(__m256i x, const uint32_t* signs) {
+    const __m256i pick = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+    const __m256i bit = _mm256_set1_epi64x((long long) 0x8040201008040201ull);
+    const __m256i all = _mm256_castps_si256(_mm256_broadcast_ss(reinterpret_cast<const float*>(signs)));
+    const __m256i on = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(all, pick), bit), bit);
+    return _mm256_sub_epi8(_mm256_xor_si256(x, on), on);
+}
+inline __m256 iq_fma_at(__m256 acc, __m256i u, __m256i x, const float* scale) {
+    const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(u, x), _mm256_set1_epi16(1));
+    return _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_broadcast_ss(scale), acc);
+}
+// iq_signs of eight words: four groups of 7 bits each, whose parity is the eighth bit.
+inline __m256i iq_signs8(__m256i v) {
+    const __m256i seven = _mm256_set1_epi32(127), low = _mm256_set1_epi8(15);
+    const __m256i odd = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0));
+    const __m256i b = _mm256_or_si256(
+        _mm256_or_si256(_mm256_and_si256(v, seven), _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(v, 7), seven), 8)),
+        _mm256_or_si256(_mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(v, 14), seven), 16), _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(v, 21), seven), 24)));
+    const __m256i parity = _mm256_xor_si256(_mm256_shuffle_epi8(odd, _mm256_and_si256(b, low)), _mm256_shuffle_epi8(odd, _mm256_and_si256(_mm256_srli_epi16(b, 4), low)));
+    return _mm256_or_si256(b, parity);
+}
+
+// The signs and the scales of the eight groups of a block are made together, and each group reads its own back.
 inline float iq_dot_iq3_xxs(const uint8_t* row, size_t cols, const int8_t* xq, const float* xs) {
     const block_iq3_xxs* x = reinterpret_cast<const block_iq3_xxs*>(row);
+    alignas(32) uint32_t signs[8];
+    alignas(32) float scale[8];
     __m256 acc = _mm256_setzero_ps();
     for (size_t i = 0; i < cols / QK_K; ++i, xq += QK_K, xs += 8) {
-        const float d = desireeia_compute_fp16_to_fp32(x[i].d) * 0.25f;
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[i].qs + 64));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(signs), iq_signs8(v));
+        const __m256i ls = _mm256_or_si256(_mm256_slli_epi32(_mm256_srli_epi32(v, 28), 1), _mm256_set1_epi32(1));
+        const __m256 d = _mm256_set1_ps(desireeia_compute_fp16_to_fp32(x[i].d) * 0.25f);
+        _mm256_store_ps(scale, _mm256_mul_ps(_mm256_mul_ps(d, _mm256_cvtepi32_ps(ls)), _mm256_loadu_ps(xs)));
         for (int j = 0; j < 8; ++j) {
             const uint8_t* q = x[i].qs + 8 * j;
-            uint32_t v;
-            std::memcpy(&v, x[i].qs + 64 + 4 * j, 4);
             const __m256i g = _mm256_setr_epi32((int) iq3xxs_grid[q[0]], (int) iq3xxs_grid[q[1]], (int) iq3xxs_grid[q[2]], (int) iq3xxs_grid[q[3]],
                                                 (int) iq3xxs_grid[q[4]], (int) iq3xxs_grid[q[5]], (int) iq3xxs_grid[q[6]], (int) iq3xxs_grid[q[7]]);
-            acc = iq_fma(acc, g, iq_flip(iq_load(xq + 32 * j), iq_signs(v)), d * (float) (2 * (v >> 28) + 1) * xs[j]);
+            acc = iq_fma_at(acc, g, iq_flip(iq_load(xq + 32 * j), signs + j), scale + j);
         }
     }
     return iq_hsum(acc);
@@ -55,20 +76,28 @@ inline float iq_dot_iq3_xxs(const uint8_t* row, size_t cols, const int8_t* xq, c
 
 inline float iq_dot_iq3_s(const uint8_t* row, size_t cols, const int8_t* xq, const float* xs) {
     const block_iq3_s* x = reinterpret_cast<const block_iq3_s*>(row);
+    const __m256i bits = _mm256_setr_epi16(1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128);
+    alignas(32) uint16_t at[64];
+    alignas(32) float scale[8];
     __m256 acc = _mm256_setzero_ps();
     for (size_t i = 0; i < cols / QK_K; ++i, xq += QK_K, xs += 8) {
-        const float d = desireeia_compute_fp16_to_fp32(x[i].d);
+        for (int j = 0; j < 4; ++j) {                  // the ninth bit of the 16 indices of two groups
+            const __m256i h = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_set1_epi16(x[i].qh[2 * j])), _mm_set1_epi16(x[i].qh[2 * j + 1]), 1);
+            const __m256i ninth = _mm256_and_si256(_mm256_cmpeq_epi16(_mm256_and_si256(h, bits), bits), _mm256_set1_epi16(256));
+            const __m256i low = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x[i].qs + 16 * j)));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(at + 16 * j), _mm256_or_si256(low, ninth));
+        }
+        uint32_t four;
+        std::memcpy(&four, x[i].scales, 4);
+        const __m256i nibble = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int) four), _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28)), _mm256_set1_epi32(15));
+        const __m256i ls = _mm256_or_si256(_mm256_slli_epi32(nibble, 1), _mm256_set1_epi32(1));
+        const __m256 d = _mm256_set1_ps(desireeia_compute_fp16_to_fp32(x[i].d));
+        _mm256_store_ps(scale, _mm256_mul_ps(_mm256_mul_ps(d, _mm256_cvtepi32_ps(ls)), _mm256_loadu_ps(xs)));
         for (int j = 0; j < 8; ++j) {
-            const uint8_t* q = x[i].qs + 8 * j;
-            const uint32_t h = x[i].qh[j];
-            uint32_t signs;
-            std::memcpy(&signs, x[i].signs + 4 * j, 4);
-            const __m256i g = _mm256_setr_epi32(
-                (int) iq3s_grid[q[0] | ((h << 8) & 256)], (int) iq3s_grid[q[1] | ((h << 7) & 256)], (int) iq3s_grid[q[2] | ((h << 6) & 256)],
-                (int) iq3s_grid[q[3] | ((h << 5) & 256)], (int) iq3s_grid[q[4] | ((h << 4) & 256)], (int) iq3s_grid[q[5] | ((h << 3) & 256)],
-                (int) iq3s_grid[q[6] | ((h << 2) & 256)], (int) iq3s_grid[q[7] | ((h << 1) & 256)]);
-            const int ls = 1 + 2 * ((x[i].scales[j / 2] >> (4 * (j & 1))) & 15);
-            acc = iq_fma(acc, g, iq_flip(iq_load(xq + 32 * j), signs), d * (float) ls * xs[j]);
+            const uint16_t* q = at + 8 * j;
+            const __m256i g = _mm256_setr_epi32((int) iq3s_grid[q[0]], (int) iq3s_grid[q[1]], (int) iq3s_grid[q[2]], (int) iq3s_grid[q[3]],
+                                                (int) iq3s_grid[q[4]], (int) iq3s_grid[q[5]], (int) iq3s_grid[q[6]], (int) iq3s_grid[q[7]]);
+            acc = iq_fma_at(acc, g, iq_flip(iq_load(xq + 32 * j), reinterpret_cast<const uint32_t*>(x[i].signs) + j), scale + j);
         }
     }
     return iq_hsum(acc);
