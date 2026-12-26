@@ -4,6 +4,7 @@
 
 #include "expert_tier.h"
 #include "core/engine.h"
+#include "quant/quant.h"
 #ifdef DESIREEIA_CUDA_ENABLED
 #include <cuda_runtime_api.h>
 #endif
@@ -472,29 +473,33 @@ void ExpertTier::host_sum(uint32_t layer, const float* x, const Job* jobs, size_
                           const std::function<void(size_t)>& before, size_t n_before) {
     constexpr size_t kPlainRows = 32;                   // up to here the products of the other formats stay on this thread
     const Layer& l = layers_[layer];
-    const int types[3] = {mv_iq_type(l.gate.format), mv_iq_type(l.up.format), mv_iq_type(l.down.format)};
+    // The formats whose rows are multiplied by an activation quantized once for the whole expert.
+    auto type_of = [](MatVecFormat m) { return m == MatVecFormat::Q4_K && has_q4_k_rows() ? (int) DESIREEIA_QTYPE_Q4_K : mv_iq_type(m); };
+    const int types[3] = {type_of(l.gate.format), type_of(l.up.format), type_of(l.down.format)};
     const size_t in_rows = types[0] && types[1] ? 64 : kPlainRows, out_rows = types[2] ? 128 : kPlainRows;
     const size_t in_parts = (n_ff_ + in_rows - 1) / in_rows, out_parts = (n_embd_ + out_rows - 1) / out_rows;
     const size_t e = n_embd_, f = n_ff_;
 
-    struct Work { std::vector<float> gate, up, out, xs, scale; std::vector<int8_t> xq, q; std::atomic<size_t> left{0}; std::atomic<bool> ready{false}; };
+    struct Work { std::vector<float> gate, up, out, xs, scale, xsums, sums; std::vector<int8_t> xq, q; std::atomic<size_t> left{0}; std::atomic<bool> ready{false}; };
     std::vector<Work> work(n_jobs);
-    auto quantize = [](const float* from, size_t cols, size_t n, std::vector<int8_t>& q, std::vector<float>& scale) {
+    auto quantize = [](const float* from, size_t cols, size_t n, std::vector<int8_t>& q, std::vector<float>& scale, std::vector<float>& sums) {
         std::vector<int8_t> q1;
         std::vector<float> s1;
         std::vector<uint8_t> unused;
         q.resize(n * cols);
         scale.resize(n * (cols / 32));
+        sums.resize(n * (cols / 32));
         for (size_t t = 0; t < n; ++t) {
             quantize_q8_0(from + t * cols, cols, q1, s1, unused);
             std::copy(q1.begin(), q1.begin() + cols, q.begin() + t * cols);
             std::copy(s1.begin(), s1.begin() + cols / 32, scale.begin() + t * (cols / 32));
+            activation_sums(q1.data(), s1.data(), cols, sums.data() + t * (cols / 32));
         }
     };
     // One token for all: its input is quantized once, here, and the pool wakes up only once.
     bool one = types[0] || types[1];
     for (size_t k = 0; k < n_jobs; ++k) one = one && jobs[k].n == 1 && jobs[k].tokens[0] == jobs[0].tokens[0];
-    if (one && n_jobs) quantize(x + (size_t) jobs[0].tokens[0] * e, e, 1, work[0].xq, work[0].xs);
+    if (one && n_jobs) quantize(x + (size_t) jobs[0].tokens[0] * e, e, 1, work[0].xq, work[0].xs, work[0].xsums);
     auto prepare = [&](size_t from, size_t to) {
         std::vector<float> row;
         for (size_t k = from; k < to; ++k) {
@@ -505,7 +510,7 @@ void ExpertTier::host_sum(uint32_t layer, const float* x, const Job* jobs, size_
             if (one || (!types[0] && !types[1])) continue;
             row.resize(n * e);
             for (size_t t = 0; t < n; ++t) std::copy_n(x + (size_t) jobs[k].tokens[t] * e, e, row.data() + t * e);
-            quantize(row.data(), e, n, w.xq, w.xs);
+            quantize(row.data(), e, n, w.xq, w.xs, w.xsums);
         }
     };
     if (one) prepare(0, n_jobs); else ThreadPool::global().parallel_for_units(n_jobs, prepare);
@@ -529,14 +534,17 @@ void ExpertTier::host_sum(uint32_t layer, const float* x, const Job* jobs, size_
             float* dst = (part == 0 ? w.gate : part == 1 ? w.up : w.out).data();
             for (size_t t = 0; t < job.n; ++t) {
                 float* to_rows = dst + t * rows + r0;
-                if (types[part])
-                    matmul_iq_rows(types[part], data, r0, r1, cols, (down ? w.q : in.xq).data() + t * cols, (down ? w.scale : in.xs).data() + t * (cols / 32), to_rows);
-                else
+                if (types[part]) {
+                    const int8_t* xq = (down ? w.q : in.xq).data() + t * cols;
+                    const float* xs = (down ? w.scale : in.xs).data() + t * (cols / 32);
+                    if (types[part] == DESIREEIA_QTYPE_Q4_K) matmul_q4_k_rows(data, r0, r1, cols, xq, xs, (down ? w.sums : in.xsums).data() + t * (cols / 32), to_rows);
+                    else matmul_iq_rows(types[part], data, r0, r1, cols, xq, xs, to_rows);
+                } else
                     mv_apply_raw(m.format, data + r0 * m.row_bytes, r1 - r0, cols, down ? w.up.data() + t * f : x + (size_t) job.tokens[t] * e, 1, to_rows);
             }
             if (down || w.left.fetch_sub(1, std::memory_order_acq_rel) != 1) continue;
             activate(w.gate.data(), w.up.data(), job.n * f);
-            if (types[2]) quantize(w.up.data(), f, job.n, w.q, w.scale);
+            if (types[2]) quantize(w.up.data(), f, job.n, w.q, w.scale, w.sums);
             w.ready.store(true, std::memory_order_release);
         }
     });

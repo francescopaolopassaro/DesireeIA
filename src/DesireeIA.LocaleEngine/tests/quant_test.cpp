@@ -8,6 +8,7 @@
 #include "core/engine.h"
 #include "core/file_map.h"
 #include "quant/quant.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -16,6 +17,11 @@
 #include <fstream>
 #include <random>
 #include <vector>
+
+#ifndef DESIREEIA_CUDA_ENABLED                          // the codes of the device, unused without one
+enum { DESIREEIA_CUDA_FMT_IQ2_XXS = -1, DESIREEIA_CUDA_FMT_IQ2_XS = -1, DESIREEIA_CUDA_FMT_IQ2_S = -1, DESIREEIA_CUDA_FMT_IQ3_XXS = -1,
+       DESIREEIA_CUDA_FMT_IQ3_S = -1, DESIREEIA_CUDA_FMT_IQ4_XS = -1, DESIREEIA_CUDA_FMT_IQ4_NL = -1 };
+#endif
 
 using namespace desireeia;
 
@@ -100,6 +106,19 @@ void run(const Format& f, size_t rows, size_t cols, size_t n, std::mt19937& rng)
         }
     std::vector<float> got(n * rows);
     check(f.name, "cpu", rows, cols, n, cpu_product(f.type, w.data(), rows, cols, x.data(), n, got.data()), want, got);
+    if (f.type == DESIREEIA_QTYPE_Q4_K && has_q4_k_rows()) {
+        // the way the experts of a MoE model take: slices of rows, one activation quantized for all of them
+        std::vector<int8_t> xq;
+        std::vector<float> xs, sums(cols / 32);
+        std::vector<uint8_t> unused;
+        for (size_t t = 0; t < n; ++t) {
+            quantize_q8_0(x.data() + t * cols, cols, xq, xs, unused);
+            activation_sums(xq.data(), xs.data(), cols, sums.data());
+            for (size_t r = 0; r < rows; r += 100)
+                matmul_q4_k_rows(w.data(), r, std::min(r + 100, rows), cols, xq.data(), xs.data(), sums.data(), got.data() + t * rows + r);
+        }
+        check(f.name, "cpu rows", rows, cols, n, DESIREEIA_OK, want, got);
+    }
 #ifdef DESIREEIA_CUDA_ENABLED
     if (f.cuda < 0) return;
     void *dw = nullptr, *ds = nullptr, *unused = nullptr;

@@ -126,6 +126,32 @@ inline float iq_dot_iq4_nl(const uint8_t* row, size_t cols, const int8_t* xq, co
     }
     return iq_hsum(acc);
 }
+
+// xm: for each 32 of the activation, its scale times the sum of its values. The weights are scale * q - min, so that is
+// all the minimums need.
+inline float iq_dot_q4_k(const uint8_t* row, size_t cols, const int8_t* xq, const float* xs, const float* xm) {
+    const block_q4_K* x = reinterpret_cast<const block_q4_K*>(row);
+    const __m256i low = _mm256_set1_epi8(15);
+    alignas(32) float scale[8];
+    __m256 acc = _mm256_setzero_ps(), acc2 = _mm256_setzero_ps();
+    for (size_t i = 0; i < cols / QK_K; ++i, xq += QK_K, xs += 8, xm += 8) {
+        uint32_t u[3];                                 // eight scales and eight minimums of 6 bits
+        std::memcpy(u, x[i].scales, 12);
+        const uint64_t sc = (u[0] & 0x3f3f3f3fu) | (uint64_t) ((u[2] & 0x0f0f0f0fu) | ((u[0] >> 2) & 0x30303030u)) << 32;
+        const uint64_t mn = (u[1] & 0x3f3f3f3fu) | (uint64_t) (((u[2] >> 4) & 0x0f0f0f0fu) | ((u[1] >> 2) & 0x30303030u)) << 32;
+        const __m256 scales = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long) sc)));
+        const __m256 mins = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long) mn)));
+        const __m256 d = _mm256_set1_ps(desireeia_compute_fp16_to_fp32(x[i].d)), dmin = _mm256_set1_ps(desireeia_compute_fp16_to_fp32(x[i].dmin));
+        _mm256_store_ps(scale, _mm256_mul_ps(_mm256_mul_ps(d, scales), _mm256_loadu_ps(xs)));
+        acc = _mm256_fnmadd_ps(_mm256_mul_ps(dmin, mins), _mm256_loadu_ps(xm), acc);
+        for (int j = 0; j < 4; ++j) {
+            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[i].qs + 32 * j));
+            acc = iq_fma_at(acc, _mm256_and_si256(v, low), iq_load(xq + 64 * j), scale + 2 * j);
+            acc2 = iq_fma_at(acc2, _mm256_and_si256(_mm256_srli_epi16(v, 4), low), iq_load(xq + 64 * j + 32), scale + 2 * j + 1);
+        }
+    }
+    return iq_hsum(_mm256_add_ps(acc, acc2));
+}
 #endif
 
 using IqDot = float (*)(const uint8_t* row, size_t cols, const int8_t* xq, const float* xs);

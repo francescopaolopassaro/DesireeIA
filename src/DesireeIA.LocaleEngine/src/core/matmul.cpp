@@ -872,6 +872,23 @@ void matmul_iq_rows(int qtype, const uint8_t* data, size_t r0, size_t r1, size_t
     }
 }
 
+bool has_q4_k_rows() {
+#if defined(__AVX2__)
+    return true;
+#else
+    return false;
+#endif
+}
+
+void matmul_q4_k_rows(const uint8_t* data, size_t r0, size_t r1, size_t cols, const int8_t* xq, const float* xs, const float* sums, float* y) {
+#if defined(__AVX2__)
+    const size_t row_bytes = cols / QK_K * sizeof(block_q4_K);
+    for (size_t r = r0; r < r1; ++r) y[r - r0] = iq_dot_q4_k(data + r * row_bytes, cols, xq, xs, sums);
+#else
+    (void) data; (void) r0; (void) r1; (void) cols; (void) xq; (void) xs; (void) sums; (void) y;
+#endif
+}
+
 int matmul_iq_batch(int qtype, const uint8_t* data, size_t rows, size_t cols, const float* x, size_t n_tok, float* y) {
     if (n_tok == 0) return DESIREEIA_OK;
     if (!iq_is(qtype) || cols == 0 || cols % (qtype == DESIREEIA_QTYPE_IQ4_NL ? 32 : QK_K) != 0) return DESIREEIA_ERR_NOT_SUPPORTED;

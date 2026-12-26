@@ -958,6 +958,17 @@ DESIREEIA_INTERNAL int matmul_q3_k(const uint8_t* data, size_t rows, size_t cols
 // The table-based formats (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL), by their code in the file.
 // Rows r0 to r1 of one of them times an activation already in int8, on the calling thread. y[0] is row r0.
 DESIREEIA_INTERNAL void matmul_iq_rows(int qtype, const uint8_t* data, size_t r0, size_t r1, size_t cols, const int8_t* xq, const float* xs, float* y);
+// The same for Q4_K, where has_q4_k_rows(). The activation is that of quantize_q8_0, a scale for every 32 values, and `sums`
+// comes from activation_sums: the minimums of the format need it.
+DESIREEIA_INTERNAL bool has_q4_k_rows();
+DESIREEIA_INTERNAL void matmul_q4_k_rows(const uint8_t* data, size_t r0, size_t r1, size_t cols, const int8_t* xq, const float* xs, const float* sums, float* y);
+inline void activation_sums(const int8_t* xq, const float* xs, size_t cols, float* sums) {
+    for (size_t b = 0; b < cols / 32; ++b) {
+        int32_t sum = 0;
+        for (size_t j = 0; j < 32; ++j) sum += xq[b * 32 + j];
+        sums[b] = xs[b] * (float) sum;
+    }
+}
 DESIREEIA_INTERNAL int matmul_iq_batch(int qtype, const uint8_t* data, size_t rows, size_t cols, const float* x, size_t n_tok, float* y);
 DESIREEIA_INTERNAL int matmul_q3_k_batch(const uint8_t* data, size_t rows, size_t cols, const float* x, size_t n_tok, float* y);
 
