@@ -25,6 +25,8 @@
   expert is read once for up to four tokens; a round takes 16 tokens instead of 12; only the largest logits of each token
   come back from the GPU, unless the sampler needs them all; and four experts a layer, those used where the text was alike,
   are sent while the GPU works its way to the router.
+- Qwen4 prompts on the GPU, 512 tokens: about 15% faster. The small lists of each layer no longer wait on the bus behind the
+  experts; the embeddings use all the threads, and the GPU starts while the n-gram table is still being read.
 - Qwen4 prompts: blocks of 2,048 tokens, so the experts cross the bus once instead of twice; the gate of the shared
   expert took one launch per token, now one per block; the 260-row matrices of the mixes, 80 products per block, now use
   the tensor cores (326 -> 110 ms). For blocks of 256 to 1,024 tokens the likely experts are sent before the router asks.

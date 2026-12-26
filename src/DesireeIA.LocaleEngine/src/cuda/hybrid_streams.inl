@@ -178,6 +178,14 @@ __global__ void hs_to_host_kernel(const float* __restrict__ scores, uint32_t n_s
     if (i < e) host_x[i] = x[i];
 }
 // y [n][e] += what the experts made, [pair][e], by the weight of each pair; the pairs of a token are next to each other.
+// Small lists read straight from pinned host memory: a copy would wait in line behind the experts on their way, some 5 ms a layer.
+__global__ void hs_fetch_kernel(const uint32_t* __restrict__ from, uint32_t* __restrict__ to, size_t n) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) to[i] = from[i];
+}
+static void hs_fetch(void* to, const void* from, size_t bytes, cudaStream_t s) {
+    hs_fetch_kernel<<<hy_grid(bytes / 4), 256, 0, s>>>(static_cast<const uint32_t*>(from), static_cast<uint32_t*>(to), bytes / 4);
+}
+
 constexpr int kHsPairs = 128;                      // kHyGuess tokens of eight experts each
 struct HsPairs { float w[kHsPairs]; uint8_t first[kHyGuess + 1]; };
 __global__ void hs_sum_kernel(const float* __restrict__ in, HsPairs p, uint32_t e, uint32_t cells, float* __restrict__ y) {
@@ -280,6 +288,8 @@ struct HyMulti : HyDev {
     HyDevMix head_mix;
     HyExpertHost* host = nullptr;
     const float* embedded_in = nullptr;               // n-gram rows of the block, host memory
+    std::function<void()> embedded_later;             // waits for them, when they are still being read
+    float* host_chosen = nullptr;                     // weights of the experts, [token][n_used]
     float *streams = nullptr, *normed = nullptr, *share = nullptr, *embedded = nullptr, *routes = nullptr, *gathered = nullptr;
     size_t wide_cap = 0;
     // the experts of a block in one launch
@@ -320,7 +330,7 @@ struct HyMulti : HyDev {
         for (void* p : {(void*) tiles, (void*) pair_at, (void*) row_scale, (void*) pair_scale}) if (p) cudaFree(p);
         for (void* p : {(void*) host_tiles, (void*) host_pair_at}) if (p) cudaFreeHost(p);
         tiles = host_tiles = nullptr; pair_at = host_pair_at = nullptr; row_scale = pair_scale = nullptr;
-        for (float** p : {&host_routes, &host_x, &host_y, &host_weight}) { if (*p) cudaFreeHost(*p); *p = nullptr; }
+        for (float** p : {&host_routes, &host_x, &host_y, &host_weight, &host_chosen}) { if (*p) cudaFreeHost(*p); *p = nullptr; }
         if (host_who) cudaFreeHost(host_who);
         host_who = nullptr;
         wide_cap = 0;
@@ -364,6 +374,7 @@ struct HyMulti : HyDev {
                         al(&embedded, m * std::max<size_t>(c.ngram_cols, 1)) && al(&routes, m * c.n_expert) && al(&gathered, m * e) &&
                         al(&who, m * c.n_used) && al(&who_weight, m * c.n_used) && pin(&host_routes, m * c.n_expert) &&
                         pin(&host_x, m * e) && pin(&host_y, m * e) && pin(&host_weight, m * c.n_used) && pin(&host_who, m * c.n_used) &&
+                        pin(&host_chosen, m * c.n_used) &&
                         al(&row_scale, m) && al(&pair_scale, m * c.n_used) && al(&pair_at, m * c.n_used) && pin(&host_pair_at, m * c.n_used) &&
                         al(&tiles, tile_room(m) * (sizeof(ExTile) / 4)) && pin(&host_tiles, tile_room(m) * (sizeof(ExTile) / 4));
         if (!ok) { free_wide(); return false; }
@@ -879,7 +890,7 @@ struct HyMulti : HyDev {
         const uint32_t e = c.n_embd, f = c.n_ff_expert, k = c.n_used;
         if (cudaEventSynchronize(ready) != cudaSuccess) return false;
         std::vector<uint32_t> chosen(n * k), first(c.n_expert + 1, 0);
-        std::vector<float> weight(n * k);
+        float* const weight = host_chosen;
         ThreadPool::global().parallel_for_units(n, [&](size_t t0, size_t t1) {
             std::vector<uint32_t> order;
             for (size_t t = t0; t < t1; ++t) route(host_routes + t * c.n_expert, &chosen[t * k], &weight[t * k], order);
@@ -960,8 +971,8 @@ struct HyMulti : HyDev {
             host_weight[at] = weight[i];
             host_pair_at[i] = at < on_device ? at : ~0u;
         }
-        cudaMemcpyAsync(who, host_who, n * k * 4, cudaMemcpyHostToDevice, s);
-        cudaMemcpyAsync(who_weight, together ? weight.data() : host_weight, n * k * 4, cudaMemcpyHostToDevice, s);
+        hs_fetch(who, host_who, n * k * 4, s);
+        hs_fetch(who_weight, together ? weight : host_weight, n * k * 4, s);
         // The pool belongs to them until they are done: what follows here stays on this thread.
         std::vector<HyExpertHost::Job> jobs;
         for (uint32_t x : few) jobs.push_back({x, host_who + first[x], host_weight + first[x], counts[x]});
@@ -991,8 +1002,8 @@ struct HyMulti : HyDev {
                 for (size_t i = g.first; i < g.first + g.count; ++i) cut_up(missing[i], place[i]);
                 tile_of.push_back(made);
             }
-            cudaMemcpyAsync(tiles, host_tiles, made * sizeof(ExTile), cudaMemcpyHostToDevice, s);
-            cudaMemcpyAsync(pair_at, host_pair_at, n * k * 4, cudaMemcpyHostToDevice, s);
+            hs_fetch(tiles, host_tiles, made * sizeof(ExTile), s);
+            hs_fetch(pair_at, host_pair_at, n * k * 4, s);
             act_to_f16_kernel<<<(unsigned) n, 256, 256 * sizeof(float), s>>>(h, e, (uint32_t) n, reinterpret_cast<__half*>(gathered), row_scale);
         }
         const uint32_t turn = (uint32_t) (work_cells() / e);   // pairs of results that fit in w3; the others go to w4
@@ -1097,13 +1108,19 @@ struct HyMulti : HyDev {
         lend(n <= kLendFrom);
         block_past = past;
         soon.count = 0;
-        if (c.ngram) cudaMemcpyAsync(embedded, embedded_in, n * c.ngram_cols * sizeof(float), cudaMemcpyHostToDevice, s);
+        auto take_embedded = [&] { cudaMemcpyAsync(embedded, embedded_in, n * c.ngram_cols * sizeof(float), cudaMemcpyHostToDevice, s); };
+        if (c.ngram && !embedded_later) take_embedded();
         hs_spread_kernel<<<hy_grid(n * flat()), 256, 0, s>>>(x, streams, (uint32_t) e, c.streams, n * flat());
         const bool recorded = n == 1 || (n <= kHyGuess && !copy);
         std::vector<Pieces>& mine = pieces[recorded ? 2 * (n - 1) + (noting ? 1 : 0) : 0];
         if (mine.size() < layers.size()) mine.resize(layers.size());
         for (uint32_t il = 0; il < layers.size(); ++il) {
             HyDevLayer& l = layers[il];
+            if (l.ngram_conv && embedded_later) {
+                embedded_later();
+                embedded_later = nullptr;
+                take_embedded();
+            }
             // What the layer before is owed, then this one up to its router. Only the index of an attention layer
             // depends on the position in a way that a recorded pass cannot follow.
             auto first = [&] {

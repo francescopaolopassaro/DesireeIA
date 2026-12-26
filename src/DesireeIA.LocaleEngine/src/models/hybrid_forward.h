@@ -115,6 +115,7 @@ private:
     void close_device();
     bool open_qwen4(ModelReader& rd, const ModelMeta& meta);
     void feed_forward(Layer& l, const float* normed, size_t n, float* y);
+    std::vector<uint32_t> ngram_picks(size_t n) const;   // the rows of the table that the next n tokens need
     std::vector<float> ngram_rows(size_t n);
     void stream_block(const int32_t* ids, size_t n, bool all, std::vector<float>& logits);
     void mix(const Mix& m, const float* streams, size_t n, float* x, float* share);

@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <numeric>
 #include <cstring>
 
@@ -829,11 +830,8 @@ void HybridForward::ngram_add(Layer& l, const float* embedded, size_t n, float* 
 
 // Table rows of each token: a hash of it with its predecessors, for every n-gram length; an end-of-sequence among them
 // cuts the context. The n tokens are the last of tokens_.
-std::vector<float> HybridForward::ngram_rows(size_t n) {
-    std::vector<float> embedded;
-    if (!ngram_) return embedded;
-    const size_t heads = (size_t) (ngram_ - 1) * heads_per_ngram_, cols = heads * ngram_dim_;
-    embedded.resize(n * cols);
+std::vector<uint32_t> HybridForward::ngram_picks(size_t n) const {
+    const size_t heads = (size_t) (ngram_ - 1) * heads_per_ngram_;
     std::vector<uint64_t> context(ngram_);
     std::vector<uint32_t> picked(n * heads);
     for (size_t t = 0; t < n; ++t) {
@@ -854,7 +852,14 @@ std::vector<float> HybridForward::ngram_rows(size_t n) {
             }
         }
     }
-    if (!ngram_table_.read(picked, embedded.data())) std::fprintf(stderr, "desireeia: the n-gram table could not be read\n");
+    return picked;
+}
+
+std::vector<float> HybridForward::ngram_rows(size_t n) {
+    std::vector<float> embedded;
+    if (!ngram_) return embedded;
+    embedded.resize(n * (size_t) (ngram_ - 1) * heads_per_ngram_ * ngram_dim_);
+    if (!ngram_table_.read(ngram_picks(n), embedded.data())) std::fprintf(stderr, "desireeia: the n-gram table could not be read\n");
     return embedded;
 }
 
@@ -1083,12 +1088,30 @@ bool HybridForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens
 #ifdef DESIREEIA_CUDA_ENABLED
         if (dev_) {
             std::vector<float> x(n * n_embd_);
-            for (size_t t = 0; t < n; ++t) embed((uint32_t) tokens[done + t], x.data() + t * n_embd_);
+            auto rows_of = [&](size_t from, size_t to) {
+                for (size_t t = from; t < to; ++t) embed((uint32_t) tokens[done + t], x.data() + t * n_embd_);
+            };
+            const bool prompt = n > kHyGuess;          // for a few tokens waking other threads costs more
+            if (prompt) ThreadPool::global().parallel_for_units(n, rows_of); else rows_of(0, n);
             std::vector<float> embedded;
+            std::vector<uint32_t> picks;
+            std::future<bool> reading;                 // ends before what it reads and writes goes away
             if (streams_) {
                 tokens_.insert(tokens_.end(), tokens + done, tokens + done + n);
-                embedded = ngram_rows(n);
-                hy_dev_embedded(dev_, embedded.data());
+                if (prompt && ngram_ && ngram_table_.direct()) {
+                    // The device starts while the disk is read. The thread pool is not shared: should the direct way fail,
+                    // the other one, which needs it, is for this thread.
+                    picks = ngram_picks(n);
+                    embedded.resize(picks.size() * ngram_dim_);
+                    reading = std::async(std::launch::async, [&] { return ngram_table_.read_direct(picks, embedded.data()); });
+                    hy_dev_embedded(dev_, embedded.data(), [&] {
+                        if (!reading.get() && !ngram_table_.read(picks, embedded.data()))
+                            std::fprintf(stderr, "desireeia: the n-gram table could not be read\n");
+                    });
+                } else {
+                    embedded = ngram_rows(n);
+                    hy_dev_embedded(dev_, embedded.data());
+                }
             }
             if (!direct) logits.resize((all_logits ? n : 1) * (size_t) n_vocab_);
             const size_t slot = cut ? free_slot() : 0;

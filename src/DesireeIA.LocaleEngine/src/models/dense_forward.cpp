@@ -4801,46 +4801,52 @@ bool RowTable::map() {
     return true;
 }
 
+bool RowTable::read_direct(const std::vector<uint32_t>& rows, float* out) {
+    if (!direct_) return false;
+    for (uint32_t r : rows)
+        if (r >= rows_) return false;
+    // Each row once, however often it is asked for: repeated words repeat their n-grams.
+    std::vector<uint32_t> order(rows.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = (uint32_t) i;
+    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return rows[a] < rows[b]; });
+    std::vector<uint64_t> offsets;
+    std::vector<uint32_t> first;           // where the group of each row to read begins in `order`
+    bool good = true;
+    // Rows of common words and of prompts read again come from memory.
+    auto group = [&](size_t i, const uint8_t* from) {
+        const uint32_t row = rows[order[i]];
+        float* to = out + (size_t) order[i] * cols_;
+        good = good && desireeia_dequantize_row(type_, from, to, (int64_t) cols_) == DESIREEIA_OK;
+        while (++i < order.size() && rows[order[i]] == row) std::copy_n(to, cols_, out + (size_t) order[i] * cols_);
+    };
+    for (size_t i = 0; i < order.size(); ++i) {
+        const uint32_t row = rows[order[i]];
+        if (i && row == rows[order[i - 1]]) continue;
+        const size_t slot = row_slot(row);
+        if (kept_[slot] == row + 1) { group(i, kept_bytes_.get() + slot * row_bytes_); continue; }
+        offsets.push_back(offset_ + (uint64_t) row * row_bytes_);
+        first.push_back((uint32_t) i);
+    }
+    std::vector<uint8_t> raw(offsets.size() * row_bytes_);
+    const bool all = offsets.empty() ||
+        direct_->read(offsets, row_bytes_, [&](size_t k, const uint8_t* from) { std::memcpy(raw.data() + k * row_bytes_, from, row_bytes_); });
+    for (size_t k = 0; all && k < first.size(); ++k) {
+        const uint8_t* from = raw.data() + k * row_bytes_;
+        const uint32_t row = rows[order[first[k]]];
+        group(first[k], from);
+        const size_t slot = row_slot(row);
+        std::memcpy(kept_bytes_.get() + slot * row_bytes_, from, row_bytes_);
+        kept_[slot] = row + 1;
+    }
+    if (all && good) return true;
+    direct_.reset(); // from now on through the mapping
+    return false;
+}
+
 bool RowTable::read(const std::vector<uint32_t>& rows, float* out) {
     for (uint32_t r : rows)
         if (r >= rows_) return false;
-    if (direct_) {
-        // Each row once, however often it is asked for: repeated words repeat their n-grams.
-        std::vector<uint32_t> order(rows.size());
-        for (size_t i = 0; i < order.size(); ++i) order[i] = (uint32_t) i;
-        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return rows[a] < rows[b]; });
-        std::vector<uint64_t> offsets;
-        std::vector<uint32_t> first;           // where the group of each row to read begins in `order`
-        bool good = true;
-        // Rows of common words and of prompts read again come from memory.
-        auto group = [&](size_t i, const uint8_t* from) {
-            const uint32_t row = rows[order[i]];
-            float* to = out + (size_t) order[i] * cols_;
-            good = good && desireeia_dequantize_row(type_, from, to, (int64_t) cols_) == DESIREEIA_OK;
-            while (++i < order.size() && rows[order[i]] == row) std::copy_n(to, cols_, out + (size_t) order[i] * cols_);
-        };
-        for (size_t i = 0; i < order.size(); ++i) {
-            const uint32_t row = rows[order[i]];
-            if (i && row == rows[order[i - 1]]) continue;
-            const size_t slot = row_slot(row);
-            if (kept_[slot] == row + 1) { group(i, kept_bytes_.get() + slot * row_bytes_); continue; }
-            offsets.push_back(offset_ + (uint64_t) row * row_bytes_);
-            first.push_back((uint32_t) i);
-        }
-        std::vector<uint8_t> raw(offsets.size() * row_bytes_);
-        const bool all = offsets.empty() ||
-            direct_->read(offsets, row_bytes_, [&](size_t k, const uint8_t* from) { std::memcpy(raw.data() + k * row_bytes_, from, row_bytes_); });
-        for (size_t k = 0; all && k < first.size(); ++k) {
-            const uint8_t* from = raw.data() + k * row_bytes_;
-            const uint32_t row = rows[order[first[k]]];
-            group(first[k], from);
-            const size_t slot = row_slot(row);
-            std::memcpy(kept_bytes_.get() + slot * row_bytes_, from, row_bytes_);
-            kept_[slot] = row + 1;
-        }
-        if (all && good) return true;
-        direct_.reset(); // from now on through the mapping
-    }
+    if (read_direct(rows, out)) return true;
     if (!map()) return false;
     prefetch(rows);
     // Most of the time goes into waiting for the disk, one page per row: many threads wait together.

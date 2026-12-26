@@ -101,8 +101,10 @@ HyDev* hy_dev_open(const HyConfig& c, const std::vector<HyLayer>& layers, const 
 
 void hy_dev_close(HyDev* d) { delete d; }
 
-void hy_dev_embedded(HyDev* d, const float* rows) {
-    if (d->c.streams) static_cast<HyMulti*>(d)->embedded_in = rows;
+void hy_dev_embedded(HyDev* d, const float* rows, std::function<void()> later) {
+    if (!d->c.streams) return;
+    static_cast<HyMulti*>(d)->embedded_in = rows;
+    static_cast<HyMulti*>(d)->embedded_later = std::move(later);
 }
 
 void hy_dev_reset(HyDev* d) {

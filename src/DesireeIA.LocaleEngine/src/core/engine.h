@@ -756,8 +756,9 @@ struct HyLayer {                       // the vectors are host memory, copied by
 struct HyDev;
 DESIREEIA_INTERNAL HyDev* hy_dev_open(const HyConfig& c, const std::vector<HyLayer>& layers, const HyMat& head, const float* out_norm,
                                       const HyMix* head_mix = nullptr, HyExpertHost* experts = nullptr);
-// The n-gram rows of the tokens of the next call.
-DESIREEIA_INTERNAL void hy_dev_embedded(HyDev* d, const float* rows);
+// The n-gram rows of the tokens of the next call. With `later` they need not be there yet: it is called, once, when the first
+// layer that uses them is reached, and returns when they are.
+DESIREEIA_INTERNAL void hy_dev_embedded(HyDev* d, const float* rows, std::function<void()> later = {});
 // Whether hy_dev_candidates can answer for kk tokens.
 DESIREEIA_INTERNAL bool hy_dev_short_head(const HyDev* d, uint32_t kk);
 DESIREEIA_INTERNAL void hy_dev_close(HyDev* d);

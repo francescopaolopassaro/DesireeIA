@@ -343,6 +343,10 @@ public:
     bool empty() const { return !rows_; }
     // The rows one after the other in `out`.
     bool read(const std::vector<uint32_t>& rows, float* out);
+    // The same without the thread pool, so that another thread can do it: only when direct(). When it fails, read() is still
+    // to be called, and direct() is false from then on.
+    bool read_direct(const std::vector<uint32_t>& rows, float* out);
+    bool direct() const { return direct_ != nullptr; }
     bool row(uint32_t idx, float* out) const;
     // Asks for these rows to be read in together. Only a hint.
     void prefetch(const std::vector<uint32_t>& rows) const;
