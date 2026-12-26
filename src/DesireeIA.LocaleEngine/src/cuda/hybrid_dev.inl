@@ -757,14 +757,14 @@ struct HyDev {
                 static_cast<const int8_t*>(m.w), static_cast<const __half*>(m.scale), xq, xs, nb, m.rows, (uint32_t) n, out);
             return true;
         }
-        // The weights are read once for up to eight tokens.
+        // The weights are read once for up to eight tokens (Q4_K) or twelve (Q6_K).
         if (n > 1 && m.cols % 256 == 0 && (m.format == DESIREEIA_CUDA_FMT_Q4_K || m.format == DESIREEIA_CUDA_FMT_Q6_K)) {
             const dim3 grid((unsigned) ((m.rows + kMatmulQ80Warps - 1) / kMatmulQ80Warps), (unsigned) ((n + 7) / 8)), block(DESIREEIA_CUDA_WARP, kMatmulQ80Warps);
             const uint8_t* w = static_cast<const uint8_t*>(m.w);
             if (m.format == DESIREEIA_CUDA_FMT_Q4_K)
                 matmul_q4_k_batch_kernel<kMatmulQ80Warps, 8><<<grid, block, 0, s>>>(w, xq, xs, xsum, m.cols / 256, m.rows, (uint32_t) n, out);
             else
-                matmul_q6_k_batch_kernel<kMatmulQ80Warps, 8><<<grid, block, 0, s>>>(w, xq, xs, m.cols / 256, m.rows, (uint32_t) n, out);
+                launch_matmul_q6_k_batch(w, xq, xs, m.cols, m.rows, (uint32_t) n, out, s);
             return true;
         }
         for (size_t t = 0; t < n; ++t) {

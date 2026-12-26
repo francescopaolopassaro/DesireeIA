@@ -15,9 +15,12 @@
 - Speculative decoding (`set_speculation`) works on Qwen4 and Qwen3.5 on the GPU, up to 11 guesses a round. When only some
   hold, the recurrent state is brought forward again from small notes taken on the way instead of being copied at every
   token. On Qwen4, copying a file: 26 -> 53 tok/s; new text: no loss. Off by default, as before.
-- Qwen4, blocks of 2 to 12 tokens: recorded GPU passes, matrices read once for all the tokens, a lighter expert path up to
-  4 tokens. The saved states for resuming a conversation are now in pinned RAM (about 250 MB), and their VRAM holds some
+- Qwen4, blocks of 2 to 12 tokens: recorded GPU passes, matrices read once for all the tokens, a lighter expert path. Taking
+  it up to 12 tokens instead of 4 makes copied text with guesses 6-15% faster. The saved states for resuming a conversation are now in pinned RAM (about 250 MB), and their VRAM holds some
   120 more experts.
+- Q6_K matrices multiplied by several tokens on the GPU: the weights are read 16 bytes at a time instead of 2, and up to 12
+  tokens share a read. The output head of Qwen4 takes 3 ms for 12 tokens instead of 13; copied text with guesses is about
+  19% faster. Same results.
 - Qwen4 prompts: blocks of 2,048 tokens, so the experts cross the bus once instead of twice; the gate of the shared
   expert took one launch per token, now one per block; the 260-row matrices of the mixes, 80 products per block, now use
   the tensor cores (326 -> 110 ms). For blocks of 256 to 1,024 tokens the likely experts are sent before the router asks.
@@ -27,6 +30,12 @@
   many of each layer as there is room for.
 - The IQ3_XXS, IQ3_S, IQ4_XS and IQ4_NL formats are multiplied as they are in the file, on the CPU and for these experts
   on the GPU.
+- IQ3_XXS and IQ3_S on the CPU: the signs and scales of a block are made together, not group by group. Same results to the
+  bit; per core, in cache, IQ3_XXS takes 20-30% less time and IQ3_S 10-20% less. A whole answer gains 2-3% on the CPU
+  alone, and next to nothing with a GPU.
+- Q4_K experts on the CPU (x86 with AVX2): the activation is quantized once per expert, not once per slice of 32 rows, and
+  with a scale for every 32 values instead of 256. The product alone takes about half the time on a fast core and is more
+  accurate; generation on Qwen4 with a GPU runs at the same speed as before.
 - GGUF models split into several files: open the first one.
 - Fixed: Qwen2 / Qwen3.5 tokenization differed from the reference on code, repeated spaces and punctuation.
 - New architectures on the dense engine: Qwen2-VL and Qwen3-VL (text only), Qwen3-VL MoE, MiniMax-M2, ChatGLM,

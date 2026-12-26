@@ -918,15 +918,6 @@ static void attention_decode_q8(const float* q, const uint8_t* kc, const uint8_t
 // had the interleaving wrong in three separate places.
 
 
-// Reads a 32-bit word from data that is only guaranteed 2-byte aligned,
-// as two 16-bit loads. Needed because a Q6_K block is 210 bytes, so every
-// other block starts at an odd multiple of 2 and a plain int load would be
-// undefined behaviour. Technique taken from the external reference.
-static __device__ __forceinline__ int load_int_b2(const void* x, int i32) {
-    const uint16_t* x16 = (const uint16_t*) x;
-    return ((int) x16[2 * i32 + 0]) | (((int) x16[2 * i32 + 1]) << 16);
-}
-
 static __device__ __forceinline__ void get_scale_min_k4_dev(int j, const uint8_t* q,
                                                              uint8_t* d, uint8_t* m) {
     if (j < 4) {
@@ -1452,84 +1443,105 @@ static __device__ __forceinline__ void q6k_row_group(
     }
 }
 
-// Q6_K prefill, same idea as matmul_q4_k_batch_kernel: the six-bit
-// weights of a sub-block are unpacked ONCE into registers and then reused
-// across TOK activation columns, instead of being unpacked again for
-// every column.
-template <int nwarps, int TOK>
-__global__ void matmul_q6_k_batch_kernel(const uint8_t* __restrict__ w,
-                                          const int8_t* __restrict__ x_qs,
-                                          const float* __restrict__ x_scale,
-                                          size_t n_super, size_t rows,
-                                          uint32_t n_tok,
-                                          float* __restrict__ y) {
-    const size_t row = (size_t) blockIdx.x * nwarps + threadIdx.y;
-    if (row >= rows) return;
+// 32 bytes from an address that is only 2-byte aligned (a Q6_K block is 210 bytes), with three aligned reads of 16.
+// It reads at most 16 bytes past the 32: inside a Q6_K block, whose scales follow the weights.
+static __device__ __forceinline__ void load_32_b2(const uint8_t* p, uint32_t* out) {
+    const uintptr_t at = reinterpret_cast<uintptr_t>(p);
+    const uint4* q = reinterpret_cast<const uint4*>(at & ~(uintptr_t) 15);
+    const uint4 a = q[0], b = q[1], c = q[2];
+    uint32_t w[12] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, c.x, c.y, c.z, c.w};
+    const bool two = at & 8, one = at & 4;
+    #pragma unroll
+    for (int i = 0; i < 10; ++i) w[i] = two ? w[i + 2] : w[i];
+    #pragma unroll
+    for (int i = 0; i < 9; ++i) w[i] = one ? w[i + 1] : w[i];
+    const uint32_t shift = (uint32_t) (at & 3) * 8;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) out[i] = __funnelshift_r(w[i], w[i + 1], shift);
+}
+
+// Q6_K, several tokens: the weights of a sub-block are read and unpacked once for up to TOK tokens, and the
+// activations once for two rows. Reads are 16 bytes wide: with 2 and 4 bytes at a time the number of reads,
+// not the memory bandwidth, set the time. grid = (pairs of rows / 8, tiles of TOK tokens), 8 warps a block.
+template <int TOK>
+__global__ void __launch_bounds__(256) matmul_q6_k_batch_kernel(const uint8_t* __restrict__ w,
+                                                                const int8_t* __restrict__ x_qs,
+                                                                const float* __restrict__ x_scale,
+                                                                size_t n_super, size_t rows,
+                                                                uint32_t n_tok,
+                                                                float* __restrict__ y) {
+    constexpr int kRows = 2;
+    const uint32_t lane = threadIdx.x % 32;
+    const size_t row0 = ((size_t) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * kRows;
+    if (row0 >= rows) return;
     const uint32_t t0 = blockIdx.y * TOK;
     const size_t n_sub = n_super * 8;
-    const uint8_t* wr = w + row * n_super * 210;
 
-    float acc[TOK];
+    float acc[kRows][TOK];
     #pragma unroll
-    for (int t = 0; t < TOK; ++t) acc[t] = 0.0f;
-
-    for (size_t sub = threadIdx.x; sub < n_sub; sub += DESIREEIA_CUDA_WARP) {
-        const size_t s = sub >> 3;
-        const int idx = (int) (sub & 7);
-        const int half = idx >> 2;
-        const int g = idx & 3;
-
-        const uint8_t* b = wr + s * 210;
-        const int nib_shift = (g < 2) ? 0 : 4;
-        const int h_shift = 2 * g;
-        const uint8_t* ql = b + half * 64 + ((g & 1) ? 32 : 0);
-        const uint8_t* qh = b + 128 + half * 32;
-
-        // Unpacked once, reused by every column in this tile.
-        int vi[8];
+    for (int r = 0; r < kRows; ++r)
         #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const int vl = load_int_b2(ql, k);
-            const int vh = load_int_b2(qh, k);
-            vi[k] = __vsubss4((((vl >> nib_shift) & 0x0F0F0F0F) |
-                               ((((vh >> h_shift) & 0x03030303)) << 4)),
-                              0x20202020);
-        }
-        const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192) + half * 8;
-        const float dd = __half2float(*reinterpret_cast<const __half*>(b + 208));
-        const float sc_lo = (float) sc[2 * g + 0];
-        const float sc_hi = (float) sc[2 * g + 1];
+        for (int t = 0; t < TOK; ++t) acc[r][t] = 0.0f;
 
+    for (size_t sub = lane; sub < n_sub; sub += 32) {
+        const int half = (int) (sub & 7) >> 2, g = (int) (sub & 3);
+        uint32_t v[kRows][8];
+        float d[kRows], lo[kRows], hi[kRows];
+        #pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            // The row past an odd end repeats the last one and is not written.
+            const uint8_t* b = w + (min(row0 + r, rows - 1) * n_super + (sub >> 3)) * 210;
+            uint32_t vl[8], vh[8];
+            load_32_b2(b + half * 64 + ((g & 1) ? 32 : 0), vl);
+            load_32_b2(b + 128 + half * 32, vh);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k)
+                v[r][k] = __vsubss4(((vl[k] >> (g < 2 ? 0 : 4)) & 0x0F0F0F0F) | (((vh[k] >> (2 * g)) & 0x03030303) << 4), 0x20202020);
+            const char2 sc = *reinterpret_cast<const char2*>(b + 192 + half * 8 + 2 * g);
+            d[r] = __half2float(*reinterpret_cast<const __half*>(b + 208));
+            lo[r] = (float) sc.x;
+            hi[r] = (float) sc.y;
+        }
         #pragma unroll
         for (int t = 0; t < TOK; ++t) {
             const uint32_t tk = t0 + (uint32_t) t;
             if (tk >= n_tok) continue;
             const size_t ai = (size_t) tk * n_sub + sub;
-            const int* a = reinterpret_cast<const int*>(x_qs + ai * 32);
-            int dlo = 0, dhi = 0;
+            const int4* a4 = reinterpret_cast<const int4*>(x_qs + ai * 32);
+            const int4 a0 = a4[0], a1 = a4[1];
+            const float xs = x_scale[ai];
             #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                if (k < 4) dlo = desireeia_dp4a(vi[k], a[k], dlo);
-                else       dhi = desireeia_dp4a(vi[k], a[k], dhi);
+            for (int r = 0; r < kRows; ++r) {
+                int dlo = desireeia_dp4a((int) v[r][0], a0.x, 0), dhi = desireeia_dp4a((int) v[r][4], a1.x, 0);
+                dlo = desireeia_dp4a((int) v[r][1], a0.y, dlo); dhi = desireeia_dp4a((int) v[r][5], a1.y, dhi);
+                dlo = desireeia_dp4a((int) v[r][2], a0.z, dlo); dhi = desireeia_dp4a((int) v[r][6], a1.z, dhi);
+                dlo = desireeia_dp4a((int) v[r][3], a0.w, dlo); dhi = desireeia_dp4a((int) v[r][7], a1.w, dhi);
+                acc[r][t] += xs * d[r] * (lo[r] * (float) dlo + hi[r] * (float) dhi);
             }
-            acc[t] += x_scale[ai] * dd * (sc_lo * (float) dlo + sc_hi * (float) dhi);
         }
     }
 
     #pragma unroll
-    for (int t = 0; t < TOK; ++t) {
-        #pragma unroll
-        for (int off = DESIREEIA_CUDA_WARP / 2; off > 0; off >>= 1) {
-            acc[t] += __shfl_xor_sync(0xffffffff, acc[t], off, DESIREEIA_CUDA_WARP);
-        }
-    }
-    if (threadIdx.x == 0) {
+    for (int r = 0; r < kRows; ++r)
         #pragma unroll
         for (int t = 0; t < TOK; ++t) {
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) acc[r][t] += __shfl_xor_sync(0xffffffff, acc[r][t], off);
             const uint32_t tk = t0 + (uint32_t) t;
-            if (tk < n_tok) y[(size_t) tk * rows + row] = acc[t];
+            if (lane == 0 && tk < n_tok && row0 + r < rows) y[(size_t) tk * rows + row0 + r] = acc[r][t];
         }
-    }
+}
+
+static void launch_matmul_q6_k_batch(const uint8_t* w, const int8_t* x_qs, const float* x_scale,
+                                     size_t cols, size_t rows, uint32_t n_tok, float* y, cudaStream_t stream) {
+    auto launch = [&](auto tok) {
+        constexpr int kTok = decltype(tok)::value;
+        matmul_q6_k_batch_kernel<kTok><<<dim3((unsigned) ((rows + 15) / 16), (n_tok + kTok - 1) / kTok), 256, 0, stream>>>(
+            w, x_qs, x_scale, cols / 256, rows, n_tok, y);
+    };
+    if (n_tok <= 4) launch(std::integral_constant<int, 4>());
+    else if (n_tok <= 8) launch(std::integral_constant<int, 8>());
+    else launch(std::integral_constant<int, 12>());
 }
 
 template <int nwarps>
@@ -4001,9 +4013,8 @@ int matmul_kquant_cuda_batch(int format, const void* d_w, size_t rows, size_t co
             static_cast<const uint8_t*>(d_w), d_xq, d_xscale, g_scratch.d_bat_sum,
             cols / 256, rows, (uint32_t) n_tok, g_scratch.d_bat_y);
     } else {
-        matmul_q6_k_batch_kernel<kMatmulQ80Warps, kTok><<<grid, block, 0, stream>>>(
-            static_cast<const uint8_t*>(d_w), d_xq, d_xscale,
-            cols / 256, rows, (uint32_t) n_tok, g_scratch.d_bat_y);
+        launch_matmul_q6_k_batch(static_cast<const uint8_t*>(d_w), d_xq, d_xscale,
+                                 cols, rows, (uint32_t) n_tok, g_scratch.d_bat_y, stream);
     }
     if (cudaGetLastError() != cudaSuccess) return DESIREEIA_ERR_IO;
 
@@ -8623,8 +8634,7 @@ static void emit_matmul_batch(int fmt, const void* w, const void* scale,
         return;
     }
     if (fmt == DESIREEIA_CUDA_FMT_Q6_K && cols % 256 == 0) {
-        matmul_q6_k_batch_kernel<kMatmulQ80Warps, kTok><<<grid, block, 0, stream>>>(
-            static_cast<const uint8_t*>(w), d_xq, d_xscale, cols / 256, rows, n_tok, d_y);
+        launch_matmul_q6_k_batch(static_cast<const uint8_t*>(w), d_xq, d_xscale, cols, rows, n_tok, d_y, stream);
         return;
     }
     const size_t nb = cols / 32;
