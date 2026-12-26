@@ -9446,6 +9446,7 @@ int g4_dev_token(const float* x_in, const float* ple_in, uint32_t pos, float* lo
 
 #include "hybrid_dev.inl"
 #include "expert_gemm.inl"
+#include "stream_mix.inl"
 #include "hybrid_streams.inl"
 #include "hybrid_open.inl"
 

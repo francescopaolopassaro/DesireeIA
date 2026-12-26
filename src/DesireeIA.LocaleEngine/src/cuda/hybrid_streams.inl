@@ -387,6 +387,12 @@ struct HyMulti : HyDev {
     // either and stays in the cache of the device. With `give`, the streams first take back what the sublayer before made.
     bool mix(const HyDevMix& m, float* from, size_t n, bool with_share, cudaStream_t s, bool give = false) {
         const uint32_t e = c.n_embd, st = c.streams, rank = c.mix_rank;
+        if (n > kHyGuess && with_share && n * st * rank <= work_cells() && sm_ready(m.m, e, st, rank)) {
+            sm_mix(m.m, m.norm, from, give ? y : nullptr, share, (uint32_t) n, e, st, rank, c.eps, reinterpret_cast<__half*>(normed), w1, w2,
+                   reinterpret_cast<__half*>(w3), w5, h, s);
+            input();
+            return true;
+        }
         for (size_t t = 0; t < n;) {
             size_t now = std::min(kMixSlice, n - t);
             if (n - t - now < 8) now = n - t;          // no tail too short for the batch kernels
@@ -782,7 +788,11 @@ struct HyMulti : HyDev {
             const uint32_t x = miss[k].expert;
             const bool free_slot = host->used(il, x, miss[k].n);
             if (!free_slot && !host->replaces(il, x, out)) continue;
-            if (out != ~0u) evict(il, out);
+            if (out != ~0u) {
+                evict(il, out);
+                // The one that leaves may have come in this very pass: its copy, launched later, would land on its successor.
+                for (int j = stay; j < misses; ++j) if (miss[j].expert == out) miss[j].home = nullptr;
+            }
             uint8_t* to = passing < most ? claim(il, x) : nullptr;
             if (!to) { host->forget(il, x); continue; }
             miss[k].home = to;
@@ -1015,16 +1025,14 @@ struct HyMulti : HyDev {
             const bool same = p.code[0] == p.code[1];
             for (int part = 0; part < (same ? 1 : 2); ++part)
                 ex_with_format(p.code[part], [&](auto fmt) {
-                    ex_gemm_kernel<decltype(fmt)::value><<<dim3((same ? 2 : 1) * f / kExBN, n_tiles), 256, ex_smem_bytes(), s>>>(
-                        t, p.at[part], p.at[1], in, row_scale, who, part ? w2 : w1, w2, ~0u, e, f);
+                    ex_launch<decltype(fmt)::value>(same ? 2 : 1, n_tiles, t, p.at[part], p.at[1], in, row_scale, who, part ? w2 : w1, w2, ~0u, e, f, s);
                 });
             hy_silu_mul_kernel<<<hy_grid((size_t) pairs * f), 256, 0, s>>>(w2 + (size_t) pair * f, w1 + (size_t) pair * f, (size_t) pairs * f);
             // The gate is spent: its room takes the input of the last product.
             __half* mid = reinterpret_cast<__half*>(w1);
             act_to_f16_kernel<<<pairs, 256, 256 * sizeof(float), s>>>(w2 + (size_t) pair * f, f, pairs, mid + (size_t) pair * f, pair_scale + pair);
             ex_with_format(p.code[2], [&](auto fmt) {
-                ex_gemm_kernel<decltype(fmt)::value><<<dim3(e / kExBN, n_tiles), 256, ex_smem_bytes(), s>>>(
-                    t, p.at[2], 0, mid, pair_scale, nullptr, w3, w4, turn, f, e);
+                ex_launch<decltype(fmt)::value>(1, n_tiles, t, p.at[2], 0, mid, pair_scale, nullptr, w3, w4, turn, f, e, s);
             });
         };
         if (together) run_group(0, 0, here.empty() ? 0 : first[here.back()] + counts[here.back()]);
