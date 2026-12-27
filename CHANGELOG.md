@@ -1,15 +1,17 @@
 # Changelog
 
-## Unreleased
+## `DesireeIA` 0.5.0 · engine 0.5.0 (ABI 6)
 
+- Fixed: on a model with local-attention layers (windowed KV cache, such as Spark-X2.5) the attention probe captured
+  nothing on the GPU. While the probe is on and the GPU cannot capture, those layers are now attended where it can.
 - Multi-GPU: layer split across NVIDIA GPUs (`DESIREEIA_SPLIT_MODE`, `DESIREEIA_MAIN_GPU`, `DESIREEIA_TENSOR_SPLIT`);
   on by default when more than one GPU is visible. Tested with logical slots on one card only.
 - New architectures: DeepSeek V4, verified on synthetic models only, and Qwen4 (`qwen4exp`), verified on synthetic
   models and on the real 35B-A3B (UD-IQ3_XXS), text only and without its MTP block.
 - Qwen4 on a GPU smaller than the model: the dense part and the most used experts stay in VRAM, the CPU computes the
   others, and prompts stream the experts to the GPU while the CPU takes the rarely used ones. When they all fit in
-  free RAM, the experts are read in the background at load. On a 6 GB laptop GPU: prefill of 2,048 tokens about 830
-  tok/s, generation about 26 (comparison in the README).
+  free RAM, the experts are read in the background at load. On a 6 GB laptop GPU: prefill of 2,048 tokens about 1,100
+  tok/s, generation about 37 on new text and 135 on text that repeats the prompt (comparison in the README).
 - Qwen4 generation: an expert that earns a place in VRAM is computed by the GPU as it arrives, instead of by the CPU first
   and copied again later; the prompt buffers hold some 300 more experts while they are idle.
 - Speculative decoding (`set_speculation`) works on Qwen4 and Qwen3.5 on the GPU, up to 15 guesses a round. When only some

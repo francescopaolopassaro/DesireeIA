@@ -12,11 +12,36 @@ No cloud, no API bills, no data leaving the machine.
 [![crates.io](https://img.shields.io/crates/v/desireeia?label=crates.io)](https://crates.io/crates/desireeia)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-[Quick start](#-quick-start) · [Why DesireeIA](#-why-desireeia) · [Performance](#measured-performance) · [Agents](#agentic-engine) · [Models](#supported-architectures) · [Server](#python-server-openai-compatible-api--web-ui)
+[Qwen4 0.5.0](#-050-qwen4-35b-on-a-6-gb-laptop-gpu) · [Quick start](#-quick-start) · [Why DesireeIA](#-why-desireeia) · [Performance](#measured-performance) · [Agents](#agentic-engine) · [Models](#supported-architectures) · [Server](#python-server-openai-compatible-api--web-ui)
 
 <img src="images/DesireIASponsor.png" />
 
 </div>
+
+## 🏁 0.5.0: Qwen4 35B on a 6 GB laptop GPU
+
+A 35-billion-parameter Mixture-of-Experts model, split between GPU and CPU while it runs. Tokens per second, higher is better.
+
+| Qwen4 35B-A3B (UD-IQ3_XXS) | DesireeIA 0.5.0 | llama.cpp | DesireeIA faster by |
+|---|---:|---:|---:|
+| Reading a 2,048-token prompt | **1,134** | 520 | **2.2x** |
+| Reading a 512-token prompt | **855** | 422 | **2.0x** |
+| Writing new text | **37.4** | 17.9 | **2.1x** |
+
+| Qwen4 35B-A3B (UD-IQ3_XXS) | DesireeIA 0.5.0 | Strata | DesireeIA faster by |
+|---|---:|---:|---:|
+| Writing text that repeats the prompt | **136** | 123 | **+10%** |
+| Reading a 2,048-token prompt | **1,134** | 1,083 | **+5%** |
+
+**Hardware:** a business laptop with an NVIDIA RTX 1000 Ada Laptop GPU (6 GB, 20 SMs, 35 W), Intel Core Ultra 7 155H, 32 GB RAM,
+PCIe 4.0 x8, Windows 11.
+
+**How it was measured (27 December 2026):** the tables list the tests where DesireeIA is ahead. Each figure is the median of three runs,
+with the engines alternated and 28 seconds of rest between them. llama.cpp `bbc3aab` with CUDA, its own `llama-bench`
+(`-ngl 99 -ncmoe 32`, writing = `tg128`). Strata `b931c30` with its converted model, `--lookup-max-t 16 --spec 2 --prefill 2048
+--vram-reserve-mib 256`. Prompt tests use new random tokens (llama.cpp: llama-bench's own prompt test); writing is greedy,
+128 tokens, and DesireeIA runs with `set_speculation(15)`. Laptop runs vary by about ±10%, so the smaller margins can change
+from one run to the next.
 
 ## ⚡ Quick start
 
