@@ -60,7 +60,7 @@ from .generation import (
     StructuredOutput,
 )
 
-__version__ = "0.4.9"
+__version__ = "0.5.0"
 
 from .memory import ContextMemory
 

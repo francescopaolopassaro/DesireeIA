@@ -3964,7 +3964,9 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
             // stays the definition of record.
             static const bool layer_fused_enabled =
                 std::getenv("DESIREEIA_CUDA_NO_LAYER") == nullptr;
-            if (layer_fused_enabled &&
+            // The attention probe without a device capture buffer (windowed or FP16 cache): these paths would
+            // leave nothing to read, so the layer is attended where the weights can be stored.
+            if (layer_fused_enabled && !(attn_probe_on_ && !probe_gpu_) &&
                 g_active_backend == DESIREEIA_BACKEND_CUDA && cuda_kv_ready_ &&
                 kv_quantized_ && quirks_.ffn_gated && cfg_.n_expert == 0 &&
                 !quirks_.alibi && !quirks_.mla &&
@@ -4293,7 +4295,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
             // skipped. Spark X2.6 (attn_output in Q8_0, attn_gate in BF16) took
             // this path and generated garbage from the second token; Spark X2.5
             // never did only because its attn_output was Q4_K.
-            if (g_active_backend == DESIREEIA_BACKEND_CUDA && cuda_kv_ready_ &&
+            if (g_active_backend == DESIREEIA_BACKEND_CUDA && cuda_kv_ready_ && !(attn_probe_on_ && !probe_gpu_) &&
                 !quirks_.alibi && !quirks_.attn_gate &&
                 lw->wo.format == MatVecFormat::Q8_0 && lw->wo.cuda_qs &&
                 lw->wo.lora.empty() && lw->bo.empty() &&
