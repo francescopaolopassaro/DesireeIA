@@ -29,20 +29,63 @@ __device__ __forceinline__ int four_values(uint32_t v) {
 
 template <int FMT> __host__ __device__ constexpr int block_bytes() {
     return FMT == DESIREEIA_CUDA_FMT_IQ2_XXS ? 66 : FMT == DESIREEIA_CUDA_FMT_IQ2_XS ? 74 : FMT == DESIREEIA_CUDA_FMT_IQ2_S ? 82
+         : FMT == DESIREEIA_CUDA_FMT_Q6_K ? 210 : FMT == DESIREEIA_CUDA_FMT_Q5_0 ? 22 : FMT == DESIREEIA_CUDA_FMT_Q8_0_FILE ? 34
          : FMT == DESIREEIA_CUDA_FMT_IQ3_XXS ? 98 : FMT == DESIREEIA_CUDA_FMT_IQ3_S ? 110 : FMT == DESIREEIA_CUDA_FMT_IQ4_XS ? 136 : 18;
 }
-template <int FMT> __host__ __device__ constexpr int subs() { return FMT == DESIREEIA_CUDA_FMT_IQ4_NL ? 1 : 8; }
+template <int FMT> __host__ __device__ constexpr int subs() {
+    return FMT == DESIREEIA_CUDA_FMT_IQ4_NL || FMT == DESIREEIA_CUDA_FMT_Q4_0 || FMT == DESIREEIA_CUDA_FMT_Q5_0 || FMT == DESIREEIA_CUDA_FMT_Q8_0_FILE ? 1 : 8;
+}
 
 // The 32 weights of sub-block j as int8, four per word, and the scale of each half.
 template <int FMT>
 __device__ __forceinline__ void read_sub(const uint8_t* b, int j, int (&q)[8], float& s0, float& s1) {
-    const float d = __half2float(*reinterpret_cast<const __half*>(b));
-    if (FMT == DESIREEIA_CUDA_FMT_IQ4_NL || FMT == DESIREEIA_CUDA_FMT_IQ4_XS) {
-        const bool xs = FMT == DESIREEIA_CUDA_FMT_IQ4_XS;
-        const uint8_t* p = b + (xs ? 8 + j * 16 : 2);
+    const float d = __half2float(*reinterpret_cast<const __half*>(b + (FMT == DESIREEIA_CUDA_FMT_Q6_K ? 208 : 0)));
+    if constexpr (FMT == DESIREEIA_CUDA_FMT_Q6_K) {
+        // The bytes of a sub-block: low four bits at 0, high two at 128, two scales at 192.
+        const uint8_t *lo = b + (j / 4) * 64 + (j & 1) * 32, *hi = b + 128 + (j / 4) * 32;
+        const int half = (j >> 1) & 1, two = 2 * (j & 3);
+        uint32_t low[8], high[8];
+        load_pieces(lo, low);
+        load_pieces(hi, high);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t v = ((low[k] >> (4 * half)) & 0x0F0F0F0Fu) | (((high[k] >> two) & 0x03030303u) << 4);
+            q[k] = (int) ((v + 0x60606060u) ^ 0x80808080u);
+        }
+        s0 = d * (float) (int8_t) b[192 + 2 * j];
+        s1 = d * (float) (int8_t) b[193 + 2 * j];
+    } else if constexpr (FMT == DESIREEIA_CUDA_FMT_Q8_0_FILE) {
+        uint32_t v[8];
+        load_pieces(b + 2, v);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) q[k] = (int) v[k];
+        s0 = s1 = d;
+    } else if constexpr (FMT == DESIREEIA_CUDA_FMT_Q4_0 || FMT == DESIREEIA_CUDA_FMT_Q5_0) {
+        const bool five = FMT == DESIREEIA_CUDA_FMT_Q5_0;
+        const uint32_t high = five ? load2(b + 2) : 0u;
+        uint32_t nibbles[4];
+        load_pieces(b + (five ? 6 : 2), nibbles);
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            const uint32_t v = load2(p + 4 * k);
+            const uint32_t v = nibbles[k];
+            uint32_t a = v & 0x0F0F0F0Fu, z = (v >> 4) & 0x0F0F0F0Fu;
+            if (five) {
+                a |= ((((high >> (4 * k)) & 15u) * 0x00204081u) & 0x01010101u) << 4;
+                z |= ((((high >> (16 + 4 * k)) & 15u) * 0x00204081u) & 0x01010101u) << 4;
+            }
+            const uint32_t middle = five ? 0x70707070u : 0x78787878u;
+            q[k] = (int) ((a + middle) ^ 0x80808080u);
+            q[k + 4] = (int) ((z + middle) ^ 0x80808080u);
+        }
+        s0 = s1 = d;
+    } else if (FMT == DESIREEIA_CUDA_FMT_IQ4_NL || FMT == DESIREEIA_CUDA_FMT_IQ4_XS) {
+        const bool xs = FMT == DESIREEIA_CUDA_FMT_IQ4_XS;
+        const uint8_t* p = b + (xs ? 8 + j * 16 : 2);
+        uint32_t nibbles[4];
+        load_pieces(p, nibbles);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t v = nibbles[k];
             q[k] = four_values(v & 0x0F0F0F0Fu);
             q[k + 4] = four_values((v >> 4) & 0x0F0F0F0Fu);
         }

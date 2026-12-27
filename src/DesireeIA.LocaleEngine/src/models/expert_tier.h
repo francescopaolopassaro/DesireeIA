@@ -119,6 +119,11 @@ private:
 
     bool load(ModelReader& rd, const std::string& name, uint32_t rows, uint32_t cols, Matrix& out);
 
+    // Whether run() can keep experts of this layer in VRAM: every matrix in a format its products read.
+    static bool own_slots(const Layer& l) {
+        for (int f : l.format) if (!f || f == DESIREEIA_CUDA_FMT_Q8_0_FILE) return false;
+        return true;
+    }
     bool upload(uint32_t layer, uint32_t e);
     // One expert over n inputs, on the CPU or with its VRAM copy.
     void activate(const float* gate, float* up, size_t n) const;

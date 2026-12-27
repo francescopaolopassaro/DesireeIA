@@ -234,16 +234,17 @@ bool ExpertTier::open(ModelReader& rd, const std::vector<uint32_t>& layers, uint
         }
         l.slots.resize(n_expert);
         // VRAM slots only for formats the device reads as they are in the file.
-        l.format[0] = mv_device_code(l.gate.format);
-        l.format[1] = mv_device_code(l.up.format);
-        l.format[2] = mv_device_code(l.down.format);
+        const Matrix* const parts[3] = {&l.gate, &l.up, &l.down};
+        for (int part = 0; part < 3; ++part)
+            l.format[part] = parts[part]->format == MatVecFormat::Q8_0 && mv_device_code(MatVecFormat::Q4_K) ? DESIREEIA_CUDA_FMT_Q8_0_FILE
+                                                                                                          : mv_device_code(parts[part]->format);
     }
 
     // Slots are sized for the largest expert of the model.
     uint64_t blob = 0;
     for (uint32_t i : layers) {
         const Layer& l = layers_[i];
-        if (!l.format[0] || !l.format[1] || !l.format[2]) continue;
+        if (!own_slots(l)) continue;
         blob = std::max<uint64_t>(blob, (uint64_t) n_ff * (l.gate.row_bytes + l.up.row_bytes) +
                                         (uint64_t) n_embd * l.down.row_bytes);
     }
@@ -271,7 +272,7 @@ bool ExpertTier::open(ModelReader& rd, const std::vector<uint32_t>& layers, uint
 bool ExpertTier::upload(uint32_t layer, uint32_t e) {
 #ifdef DESIREEIA_CUDA_ENABLED
     Layer& l = layers_[layer];
-    if (!l.format[0] || !l.format[1] || !l.format[2]) return false;
+    if (!own_slots(l)) return false;
     Slot s;
     auto put = [&](const Matrix& m, int fmt, size_t first_row, size_t rows, size_t cols, std::shared_ptr<void>& out) {
         void* d = nullptr;

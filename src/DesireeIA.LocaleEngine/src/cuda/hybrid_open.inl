@@ -7,7 +7,7 @@
 HyDev* hy_dev_open(const HyConfig& c, const std::vector<HyLayer>& layers, const HyMat& head, const float* out_norm,
                    const HyMix* head_mix, HyExpertHost* experts) {
     slot_use(0);
-    if (cuda_sm_major() < 5 || (c.state_size != 64 && c.state_size != 128 && c.state_size != 256) || c.head_dim > 256 || c.head_dim % 32) return nullptr;
+    if (cuda_sm_major() < 5 || (!c.plain && c.state_size != 64 && c.state_size != 128 && c.state_size != 256) || c.head_dim > 256 || c.head_dim % 32) return nullptr;
     int limit = 0, dev = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
@@ -19,7 +19,7 @@ HyDev* hy_dev_open(const HyConfig& c, const std::vector<HyLayer>& layers, const 
                         cudaFuncSetAttribute(hy_state_kernel<kHyTok, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                              (int) hy_state_smem(kHyTok, st, true)) == cudaSuccess;
 
-    if (c.streams && (!head_mix || !experts || !c.n_expert || c.n_used > 16 || c.n_ff_expert % 32 || c.idx_heads > 16 || c.idx_dim > 256)) return nullptr;
+    if (c.streams && ((!head_mix && !c.plain) || !experts || !c.n_expert || c.n_used > 16 || c.n_ff_expert % 32 || c.idx_heads > 16 || c.idx_dim > 256)) return nullptr;
     HyMulti* multi = c.streams ? new HyMulti : nullptr;
     std::unique_ptr<HyDev> d(multi ? multi : new HyDev);
     d->c = c;
@@ -55,7 +55,8 @@ HyDev* hy_dev_open(const HyConfig& c, const std::vector<HyLayer>& layers, const 
         l.attn_norm = up(in.attn_norm, c.n_embd);
         l.ffn_norm = up(in.ffn_norm, c.n_embd);
         for (HyMat* x : {&l.m.router, &l.m.shared_gate, &l.m.index_q, &l.m.index_k, &l.m.ngram_key, &l.m.ngram_value}) own(*x);
-        if (multi) { l.attn_mix = mixer(in.attn_mix); l.ffn_mix = mixer(in.ffn_mix); }
+        if (c.plain) { l.attn_mix.norm = l.attn_norm; l.ffn_mix.norm = l.ffn_norm; }
+        else if (multi) { l.attn_mix = mixer(in.attn_mix); l.ffn_mix = mixer(in.ffn_mix); }
         l.index_q_norm = up(in.index_q_norm, c.idx_dim);
         l.index_k_norm = up(in.index_k_norm, c.idx_dim);
         if (in.ngram_conv) {
@@ -76,15 +77,20 @@ HyDev* hy_dev_open(const HyConfig& c, const std::vector<HyLayer>& layers, const 
             l.state_at = d->arena_floats;
             d->arena_floats += (size_t) c.v_heads * c.state_size * c.state_size;
         } else {
-            l.q_norm = up(in.q_norm, c.head_dim);
-            l.k_norm = up(in.k_norm, c.head_dim);
+            const size_t q_dim = (size_t) c.n_head * c.head_dim, kv_dim = (size_t) c.n_head_kv * c.head_dim;
+            l.q_norm = up(in.q_norm, c.full_norm ? q_dim : c.head_dim);
+            l.k_norm = up(in.k_norm, c.full_norm ? kv_dim : c.head_dim);
+            l.q_bias = up(in.q_bias, q_dim);
+            l.k_bias = up(in.k_bias, kv_dim);
+            l.v_bias = up(in.v_bias, kv_dim);
+            l.router_bias = up(in.router_bias, c.n_expert);
         }
         d->layers.push_back(l);
     }
     ok = ok && cudaMalloc(&d->at_pos, 2 * sizeof(uint32_t)) == cudaSuccess && cudaMalloc(&d->arena, std::max<size_t>(d->arena_floats, 1) * sizeof(float)) == cudaSuccess &&
          cudaMalloc(&d->logits, (size_t) c.n_vocab * sizeof(float)) == cudaSuccess && d->reserve(128);
     if (multi && ok) {
-        multi->head_mix = mixer(*head_mix);
+        if (c.plain) multi->head_mix.norm = d->out_norm; else multi->head_mix = mixer(*head_mix);
         multi->host = experts;
         if (c.ngram) {
             ok = cudaMalloc(&multi->tail, (size_t) (c.ngram_taps - 1) * c.ngram * flat * sizeof(float)) == cudaSuccess;
@@ -172,6 +178,28 @@ int hy_dev_candidates(HyDev* d, const float* x, size_t past, uint32_t kk, std::v
                       std::vector<float>& full) {
     if (!hy_dev_short_head(d, kk)) return 0;
     return d->candidates(x, past, kk, ids, values, full);
+}
+
+bool hy_dev_reserve(HyDev* d, size_t positions, size_t used) {
+    slot_use(0);
+    if (positions) return d->reserve_kv(positions, used, scratch_stream());
+    cudaDeviceSynchronize();
+    d->drop_graph();
+    for (HyDevLayer& l : d->layers) for (__half** p : {&l.kc, &l.vc}) { if (*p) cudaFree(*p); *p = nullptr; }
+    d->kv_cap = 0;
+    return true;
+}
+
+bool hy_dev_cache(HyDev* d, uint32_t layer, size_t n, uint16_t* k, uint16_t* v, bool write) {
+    slot_use(0);
+    if (layer >= d->layers.size() || n > d->kv_cap) return false;
+    HyDevLayer& l = d->layers[layer];
+    if (!l.kc || !l.vc) return false;
+    const size_t bytes = n * d->c.n_head_kv * d->c.head_dim * sizeof(__half);
+    cudaStream_t s = scratch_stream();
+    if (write) { cudaMemcpyAsync(l.kc, k, bytes, cudaMemcpyHostToDevice, s); cudaMemcpyAsync(l.vc, v, bytes, cudaMemcpyHostToDevice, s); }
+    else { cudaMemcpyAsync(k, l.kc, bytes, cudaMemcpyDeviceToHost, s); cudaMemcpyAsync(v, l.vc, bytes, cudaMemcpyDeviceToHost, s); }
+    return cudaStreamSynchronize(s) == cudaSuccess && cudaGetLastError() == cudaSuccess;
 }
 
 uint64_t hy_dev_bytes(const HyDev* d) {

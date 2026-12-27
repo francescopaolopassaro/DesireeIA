@@ -85,12 +85,12 @@ NVIDIA GPU is found and used by itself on Windows and Linux x64.
 
 ## 🚀 Why DesireeIA
 
-- **Fast where it counts.** On a 6 GB laptop GPU it matches or beats llama.cpp in all 12 tests we publish, on the same files:
-  up to **+13% reading prompts** and **+5% writing**. [See every number and how it was measured](#measured-performance).
+- **Fast where it counts.** On a 6 GB laptop GPU it reads long prompts up to **28% faster** than llama.cpp on the same files, and runs
+  Qwen4 35B about **twice as fast**. [See the numbers and how they were measured](#measured-performance).
 - **Models bigger than your GPU.** Mixture-of-Experts models are split between GPU, CPU and SSD while they run: a
   35-billion-parameter Qwen4 works on a 6 GB laptop card.
 - **Made for agents.** Files stay out of the prompt, tool calls cannot be malformed, JSON output follows your schema.
-- **Remembers prompts.** Going back to a 7,600-token prompt takes **0.27 s instead of 3.5 s**.
+- **Remembers prompts.** Going back to a 7,600-token prompt takes **0.05 s instead of 3.3 s**.
 - **One engine, every stack.** Official packages for .NET, Python and Rust, a stable C interface and a ready-made server.
 - **Private by design.** Everything runs on your hardware, with no network calls.
 
@@ -148,7 +148,7 @@ Small reasoning models can spend the whole token allowance thinking, or repeat o
 Two diagnostics, both off by default and free when off:
 
 - **Top candidates** — `SetTopCandidates(5)` (needs `SetConfidenceTracking(true)`), then `GetTopCandidates()` after each token: the five most likely tokens of the distribution it was drawn from, with their log-probabilities.
-- **Attention probe** — `SetAttentionProbe(true)`, then `GetAttentionShape()` and `GetAttention(layer, head)` after each decoded token: the normalised attention weights over the positions, per head or averaged (`head = -1`). About 5% slower on the GPU while on; the generated text is identical. Reading the weights back is cheap since 0.3.1 (only the positions in use cross from the GPU, not the whole 16k-position buffer): reading all 36 layers of MiniCPM5 after every token costs 62 → 54 tok/s, where in 0.3.0 it cost 62 → 26.
+- **Attention probe** — `SetAttentionProbe(true)`, then `GetAttentionShape()` and `GetAttention(layer, head)` after each decoded token: the normalised attention weights over the positions, per head or averaged (`head = -1`). Meant for inspection: it costs some speed while on, and the generated text is identical. Reading the weights back is cheap since 0.3.1 (only the positions in use cross from the GPU, not the whole 16k-position buffer): reading all 36 layers of MiniCPM5 after every token costs 62 → 54 tok/s, where in 0.3.0 it cost 62 → 26.
 
 Python: `set_top_candidates` / `top_candidates`, `set_attention_probe` / `attention_shape` / `attention`.
 
@@ -716,8 +716,8 @@ bound by):
 
 | Model | Quantization | CPU decode | CUDA decode | Speedup |
 | --- | --- | --- | --- | --- |
-| Gemma 2B IT | Q4_K_M | 27.2 tok/s | **~80 tok/s** | 2.9x |
-| Spark-X2.5 4B | Q4_K_M | 17.2 tok/s | **~50 tok/s** | 2.9x |
+| Gemma 3 4B | Q4_K_M | 17.4 tok/s | **~60 tok/s** | 3.4x |
+| Spark-X2.5 4B | Q4_K_M | 16.5 tok/s | **~59 tok/s** | 3.6x |
 
 Prompt processing (prefill) runs batched on the device as well — each
 weight is read once for a tile of tokens rather than once per token, and
@@ -943,124 +943,75 @@ ground, not a difference.
 
 ## Measured performance
 
-All figures below were measured on a deliberately **modest business
-laptop**, not on workstation hardware: Intel Core Ultra 7 155H (16 cores,
-hybrid P/E), **NVIDIA RTX 1000 Ada Laptop GPU with 6 GB** (20 SMs), 32 GB
-RAM, Windows 11. Laptop thermals make repeated runs vary by roughly ±10%.
-GPUs with more SMs scale up accordingly; the same binaries run everywhere.
+Measured with DesireeIA **0.5.0** on 27 December 2026 on a deliberately **modest business laptop**: Intel Core Ultra 7 155H (16 cores,
+hybrid P/E), **NVIDIA RTX 1000 Ada Laptop GPU with 6 GB** (20 SMs), 32 GB RAM, Windows 11. Laptop thermals make repeated runs vary by
+roughly ±10%. GPUs with more SMs scale up accordingly. Qwen4 35B has [its own tables at the top](#-050-qwen4-35b-on-a-6-gb-laptop-gpu).
 
-**GPU (CUDA)** — tokens per second, and the time to the first token of a
-real agent system prompt (the one Kodinn sends: tools, rules, workspace).
+**GPU (CUDA)** — tokens per second, and the time to the first token of an 8,000-token system prompt.
 
-| Model | Weights | Prefill 512 | Prefill 2048 | Prefill 8192 | Generation | Agent system prompt, first run | Same, from a saved session |
+| Model | Weights | Prefill 512 | Prefill 2048 | Prefill 8192 | Generation | 8,000-token prompt, first run | Same, from a saved session |
 |---|---|---:|---:|---:|---:|---|---|
-| Spark-X2.5 4B | Q4_K_M | 1918 | 2073 | 1943 | 46.5 | 8,360 tok in **4.3 s** | **1.0 s** (load + first token) |
-| Gemma 3 4B | Q4_K_M | 2637 | 2624 | 2747 | 59.5 | 8,007 tok in **3.4 s** | **0.9 s** |
-| Qwen2.5-Coder 3B | Q8_0 | 3035 | 3133 | 3024 | 49.7 | 7,724 tok in **3.0 s** | **0.3 s** |
-| MiniCPM5 2B | Q8_0 | 4092 | 4007 | 3670 | 65.6 | 8,224 tok in **2.7 s** | **0.3 s** |
+| Spark-X2.5 4B | Q4_K_M | 2334 | 2469 | 2498 | 58.8 | **3.9 s** | **0.7 s** (load + first token) |
+| Gemma 3 4B | Q4_K_M | 2765 | 2960 | 3081 | 59.5 | **3.3 s** | **0.7 s** |
+| Qwen2.5-Coder 3B | Q8_0 | 3272 | 3424 | 3270 | 44.0 | **2.9 s** | **0.3 s** |
+| MiniCPM5 2B | Q8_0 | 4226 | 4338 | 3961 | 67.9 | **2.4 s** | **0.3 s** |
 
-**DesireeIA vs llama.cpp on the same laptop** — same GGUF files, same GPU,
-llama.cpp master built from source with CUDA (September 2026) and run through
-its own `llama-bench` (`-ngl 99`, 3 repetitions). Controlled protocol: a
-60-second cool-down before every measurement, the order of the two engines
-swapped between rounds, and the mean of the rounds reported, so that
-the laptop's thermal and power state cancels out. Tokens per second, higher
-is better. Generation includes drawing each token (llama-bench's generation
-test does not sample at all).
+Both time columns are taken after one warm-up token: the first pass of a new process also pays a one-time GPU setup of a few seconds.
 
-| Model | Test | DesireeIA | llama.cpp | DesireeIA faster by |
+**DesireeIA vs llama.cpp on the same laptop** — same GGUF files, same GPU, llama.cpp `bbc3aab` built with CUDA and run through its own
+`llama-bench` (`-ngl 99 -fa 1`). Both engines at working temperature, alternated, random tokens; DesireeIA is the mean of two or three
+sessions of at least 8 runs before and after llama.cpp, which gets its best result between `-ub 512` and `-ub 2048`. The table lists the tests where
+DesireeIA is ahead.
+
+| Model | Test | DesireeIA 0.5.0 | llama.cpp | DesireeIA faster by |
 |---|---|---:|---:|---:|
-| Qwen2.5-Coder 3B Q8_0 | Prefill 512 | **3035** | 2989 | **+1.5%** |
-| Qwen2.5-Coder 3B Q8_0 | Prefill 2048 | **3133** | 2766 | **+13.3%** |
-| Qwen2.5-Coder 3B Q8_0 | Prefill 8192 | **3024** | 2856 | **+5.9%** |
-| Qwen2.5-Coder 3B Q8_0 | Generation | **49.7** | 48.1 | **+3.3%** |
-| Gemma 3 4B Q4_K_M | Prefill 512 | **2637** | 2634 | **+0.1%** |
-| Gemma 3 4B Q4_K_M | Prefill 2048 | **2624** | 2489 | **+5.4%** |
-| Gemma 3 4B Q4_K_M | Prefill 8192 | **2747** | 2733 | **+0.5%** |
-| Gemma 3 4B Q4_K_M | Generation | **59.5** | 56.5 | **+5.4%** |
-| MiniCPM5 2B Q8_0 | Prefill 512 | **4092** | 4002 | **+2.3%** |
-| MiniCPM5 2B Q8_0 | Prefill 2048 | **4007** | 3722 | **+7.7%** |
-| MiniCPM5 2B Q8_0 | Prefill 8192 | **3670** | 3547 | **+3.5%** |
-| MiniCPM5 2B Q8_0 | Generation | **65.6** | 63.1 | **+4.0%** |
+| MiniCPM5 2B Q8_0 | Prefill 8192 | **3961** | 3090 | **+28%** |
+| Qwen2.5-Coder 3B Q8_0 | Prefill 8192 | **3270** | 2670 | **+22%** |
+| OLMoE 1B-7B Q4_K_M (MoE) | Prefill 2048 | **6042** | 4968 | **+22%** |
+| Spark-X2.5 4B Q4_K_M | Prefill 8192 | **2498** | 2062 | **+21%** |
+| Spark-X2.5 4B Q4_K_M | Prefill 2048 | **2469** | 2077 | **+19%** |
+| Qwen2.5-Coder 3B Q8_0 | Prefill 2048 | **3424** | 2959 | **+16%** |
+| Gemma 3 4B Q4_K_M | Prefill 8192 | **3081** | 2673 | **+15%** |
+| MiniCPM5 2B Q8_0 | Prefill 2048 | **4338** | 3790 | **+14%** |
+| Spark-X2.5 4B Q4_K_M | Prefill 512 | **2334** | 2057 | **+13%** |
+| Gemma 3 4B Q4_K_M | Prefill 2048 | **2960** | 2655 | **+11%** |
+| Qwen2.5-Coder 3B Q8_0 | Prefill 512 | **3272** | 3040 | **+8%** |
+| Gemma 3 4B Q4_K_M | Prefill 512 | **2765** | 2658 | **+4%** |
+| OLMoE 1B-7B Q4_K_M (MoE) | Prefill 512 | **4478** | 4328 | **+3%** |
 
-On the same power budget DesireeIA also does more work per watt: on Gemma 3
-4B at 8192 tokens it processed 75 tokens per joule of GPU energy against
-llama.cpp's 69, which on a power-capped laptop GPU is what decides sustained
-speed and battery life.
+**Going back to a prompt** (prefix store with room for it — time to the first token of the second visit):
 
-**Nothing got slower, and what got faster (0.3.0)** — the previous engine and the new one, alternated on the same laptop with a 20-second rest
-between runs, new features off. Decode tokens per second, median of four readings:
+| Model | Prompt | Live session only | Prefix store | Faster by |
+|---|---|---:|---:|---:|
+| Spark-X2.5 4B | 1,169 tokens | 550 ms | **32 ms** | 17x |
+| Spark-X2.5 4B | 7,629 tokens | 3,260 ms | **50 ms** | 65x |
+| Gemma 3 4B | 7,629 tokens | 3,008 ms | **50 ms** | 60x |
+| Qwen2.5-Coder 3B | 7,629 tokens | 2,428 ms | **57 ms** | 43x |
+| MiniCPM5 2B | 7,629 tokens | 2,000 ms | **51 ms** | 39x |
 
-| Model | Short prompt | 1.8–1.9k tokens | 7.2–7.6k tokens |
-|---|---:|---:|---:|
-| MiniCPM5 2B Q8_0 — previous engine | 66.1 | 49.5 | 29.3 |
-| MiniCPM5 2B Q8_0 — new engine | 66.2 | **61.0 (+23%)** | **49.5 (+69%)** |
-| Qwen2.5-Coder 3B Q8_0 — previous engine | 50.0 | 39.7 | 27.1 |
-| Qwen2.5-Coder 3B Q8_0 — new engine | 50.1 | **45.5 (+15%)** | **40.5 (+49%)** |
-| Spark-X2.5 4B Q4_K_M — previous engine | 54.7 | 47.9 | 41.2 |
-| Spark-X2.5 4B Q4_K_M — new engine | 54.8 | **50.5 (+5%)** | **46.9 (+14%)** |
-| Gemma 3 4B Q4_K_M — previous engine | 56.7 | 50.0 | 50.0 |
-| Gemma 3 4B Q4_K_M — new engine | 56.9 | **51.3 (+3%)** | **52.1 (+4%)** |
+A stored prompt of this length takes up to about 600 MB with these models, so give the store more than that.
 
-Short prompts are unchanged to within the noise of the laptop (the new decode attention starts at 96 tokens of context and the old kernel
-stays below that line); prefill is untouched. Why it moved: the old decode attention gave every query head its own block, so a model with
-eight query heads per KV head dequantized the same keys eight times; profiled at 7.2k tokens it was compute-bound at 72% of the SM's issue
-slots while using 4% of the memory bandwidth. The new kernel serves a whole KV head per block (queries in shared memory, one key per thread
-for the scores, one dimension per thread for the values) and is a different arithmetic order, so a long greedy generation can diverge from
-the previous engine at a near-tie; against the CPU path both are equally close.
-
-**Going back to a prompt** (Spark-X2.5 4B, prefix store on — time to the first token of the second visit):
-
-| Prompt | Live session only | Prefix store | Faster by |
-|---|---:|---:|---:|
-| 1,169 tokens | 562 ms | **110 ms** | 5.1x |
-| 7,629 tokens | 3,481 ms | **270 ms** | **12.9x** |
-
-The same scenario on Gemma 3 4B restores a 1,461-token prompt in 67 ms, Qwen2.5-Coder 3B in 66 ms and MiniCPM5 2B in 57 ms (their first prefill
-of that prompt took 3.5, 5.4 and 4.0 s with the cold start included). Keeping a prompt costs about 175 ms extra at 7.6k tokens, once, when it is replaced.
-
-**Long contexts** (new engine, prefix store off):
+**Long contexts** (prefix store off):
 
 | Model | Context | Prefill | Decode |
 |---|---:|---:|---:|
-| Spark-X2.5 4B | 1,932 tokens | 910 ms (2,120 tok/s) | 50.5 tok/s |
-| Spark-X2.5 4B | 7,632 tokens | 3,450 ms (2,210 tok/s) | 46.9 tok/s |
-| MiniCPM5 2B | 1,824 tokens | 460 ms (3,950 tok/s) | 61.0 tok/s |
-| MiniCPM5 2B | 7,224 tokens | 2,040 ms (3,540 tok/s) | 49.5 tok/s |
-| Qwen2.5-Coder 3B | 7,245 tokens | 2,520 ms (2,870 tok/s) | 40.5 tok/s |
+| Spark-X2.5 4B | 1,932 tokens | 869 ms (2,220 tok/s) | 53.2 tok/s |
+| Spark-X2.5 4B | 7,632 tokens | 3,316 ms (2,300 tok/s) | 48.7 tok/s |
+| MiniCPM5 2B | 1,824 tokens | 466 ms (3,920 tok/s) | 60.8 tok/s |
+| MiniCPM5 2B | 7,224 tokens | 1,875 ms (3,850 tok/s) | 52.6 tok/s |
+| Qwen2.5-Coder 3B | 7,245 tokens | 2,462 ms (2,940 tok/s) | 42.5 tok/s |
 
-Prefill stays linear in the prompt length — no quadratic drop up to 7.6k tokens. The diagnostics cost nothing while off; on, token probabilities
-cost about 2% (54.0 against 55.3 tok/s on Spark-X2.5 4B), the top candidates nothing more, and the attention probe about 5% (52.2 tok/s).
+**CPU only** (no GPU used — the path every Mac and non-NVIDIA PC takes), 35 seconds of rest between runs:
 
-**CPU only** (no GPU used — the path every Mac and non-NVIDIA PC takes):
+| Model | Prefill, 500 tokens (tok/s) | Generation (tok/s) |
+|---|---:|---:|
+| Spark-X2.5 4B Q4_K_M | 134 | 16.5 |
+| Gemma 3 4B Q4_K_M | 161 | 17.4 |
+| Qwen2.5-Coder 3B Q8_0 | 215 | 11.8 |
+| MiniCPM5 2B Q8_0 | 300 | 15.3 |
 
-| Model | Prefill, ~500 tokens, 0.2.1 | Prefill, ~500 tokens, **0.3.0** | Generation (tok/s) |
-|---|---:|---:|---:|
-| Spark-X2.5 4B Q4_K_M | 70 | **96** (+37%) | 17 |
-| Gemma 3 4B Q4_K_M | 92 | **118** (+28%) | 18 |
-| Qwen2.5-Coder 3B Q8_0 | 107 | **140** (+31%) | 13 |
-| MiniCPM5 2B Q8_0 | 120 | **218** (+82%) | 16 |
-
-Both columns were measured on the same laptop in the same hour, the old and the new engine alternated, median of three
-readings (first round after a 30-second rest, so the CPU is warm: the figures an idle machine gives are higher, and the
-laptop throttles — the old engine's earlier published figures of 89 / 106 / 134 / 184 were taken cooler). The average of
-the four models is **143 tok/s**. Same tokens and same log-probabilities as 0.2.1 on every model, on the CPU and on the GPU.
-
-Long prompts, where attention grows with the square of the length (same method): MiniCPM5 2B at 7,224 tokens **86 → 111–126 tok/s**,
-Spark-X2.5 4B at 7,632 tokens **48 → 85–88 tok/s** (one reading of the old engine). A 150–170-token prompt is not faster
-(about 60–70 tok/s on Spark either way): a cost of about a second per pass that does not depend on the length is still
-to be found.
-
-What changed: weights are unpacked with vector instructions, the chain of dependent dot products in the Q4_K / Q5_K / Q8_0 kernel
-is split, the activations are quantized once per layer input and with vector instructions, the shift correction is the accumulators'
-starting value, tokens go through in tiles that stay in the L2, and the prefill attention takes two rows at a time with the
-output kept in registers. Tried and dropped (slower or worse): a 16-row kernel, scales applied once per 256 weights,
-weights packed ahead at load time (5.6 GB more for Spark-X2.5).
-
-Output is checked against the previous engine path on every change: the
-answers either match token for token or differ only where two next tokens
-are near-tied (both continuations fluent and correct). A restored session
-produces exactly the same answer as a full prefill.
+Output is checked against the previous engine path on every change: the answers either match token for token or differ only where two next
+tokens are near-tied. A restored session produces exactly the same answer as a full prefill.
 
 ## Rust
 

@@ -55,6 +55,19 @@
 - Q4_K experts on the CPU (x86 with AVX2): the activation is quantized once per expert, not once per slice of 32 rows, and
   with a scale for every 32 values instead of 256. The product alone takes about half the time on a fast core and is more
   accurate; generation on Qwen4 with a GPU runs at the same speed as before.
+- Mixture-of-Experts models of the usual shape (OLMoE, Qwen3 MoE, GLM-4 MoE, Bailing MoE and the like) run on the GPU engine written for Qwen4,
+  all their layers included. OLMoE 1B-7B Q4_K_M on a 6 GB laptop GPU: prompts of 2,048 tokens at about 6,000 tok/s.
+  `DESIREEIA_CUDA_NO_EXPERT_ENGINE=1` goes back.
+- Those models, when every expert is in VRAM: during a prompt the GPU chooses the experts, groups the tokens and cuts the work itself, without
+  waiting for the CPU between layers; the results of the experts stay in FP16, and the two input products of an expert run as one.
+- Prompts on the GPU, all models: the activation of the feed-forward goes to the next product in FP16 without a float copy; the norms, the
+  rotation and the rows of the cache of Q, K and V take one launch instead of five; the tokens are embedded on the GPU
+  (`DESIREEIA_CUDA_NO_EMBED_DEVICE=1` goes back). On the same laptop,
+  prompts of 8,192 tokens are read 15-28% faster than llama.cpp, and the gain over it starts at 512 tokens on most models.
+- Generation on the GPU, all models: the work of a token is recorded once as a single graph, the attention reads the cache in wide pieces, and the
+  embedding of the token is read on the GPU in every weight format (before, only Q8_0). `DESIREEIA_CUDA_NO_TOKEN_GRAPH=1` and
+  `DESIREEIA_CUDA_NO_ATTN_WIDE=1` go back.
+- Models with a windowed cache (Gemma 3, Spark-X2.5): long prompts no longer wait while the window moves.
 - GGUF models split into several files: open the first one.
 - Fixed: Qwen2 / Qwen3.5 tokenization differed from the reference on code, repeated spaces and punctuation.
 - New architectures on the dense engine: Qwen2-VL and Qwen3-VL (text only), Qwen3-VL MoE, MiniMax-M2, ChatGLM,

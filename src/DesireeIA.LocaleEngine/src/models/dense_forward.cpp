@@ -1292,6 +1292,7 @@ bool DenseForward::open(ModelReader& rd, const ModelMeta& meta, ArchKind arch, u
 }
 
 DenseForward::~DenseForward() {
+    moe_leave_(false);
 #ifdef DESIREEIA_CUDA_ENABLED
     // CUDA stream + scratch buffers shared by the process: freed here
     // because another model loaded afterward will want its own (different
@@ -1314,7 +1315,7 @@ void DenseForward::kv_set_base_(size_t base) {
     if (base == kv_local_base_) return;
     kv_local_base_ = base;
 #ifdef DESIREEIA_CUDA_ENABLED
-    if (cuda_kv_ready_ && g_active_backend == DESIREEIA_BACKEND_CUDA) cuda_drop_graphs();
+    if (cuda_kv_ready_ && g_active_backend == DESIREEIA_BACKEND_CUDA) cuda_drop_kv_offsets();
 #endif
 }
 
@@ -1334,12 +1335,18 @@ bool DenseForward::prefill_interrupted(uint32_t layers_done) {
 }
 
 bool DenseForward::reserve_positions(size_t n) {
+#ifdef DESIREEIA_CUDA_ENABLED
+    if (moe_dev_) return hy_dev_reserve(moe_dev_, n, cache_cols_);
+#endif
     if (n <= cache_capacity_) return true;
     grow_cache(n);
     return cache_capacity_ >= n;
 }
 
 void DenseForward::release_cache() {
+#ifdef DESIREEIA_CUDA_ENABLED
+    if (moe_dev_) hy_dev_reserve(moe_dev_, 0, 0);
+#endif
     cache_cols_ = 0;
     cache_capacity_ = 0;
     kv_set_base_(0);
@@ -1364,6 +1371,7 @@ bool DenseForward::export_kv(size_t n, std::vector<uint8_t>& k, std::vector<uint
     const size_t bpp = kv_bytes_per_pos();
     if (local_start) *local_start = 0;
     if (bpp == 0 || n > cache_cols_) return false;
+    if (moe_dev_) return moe_export_(n, k, v);
     claim_device_kv();
     // Windowed cache: a local layer holds the positions [kv_local_base_, n) only; the earlier rows of the blob stay
     // zero and the caller is told where the real rows start.
@@ -1403,6 +1411,7 @@ bool DenseForward::export_kv(size_t n, std::vector<uint8_t>& k, std::vector<uint
 bool DenseForward::import_kv(size_t n, const uint8_t* k, const uint8_t* v, size_t src_n) {
     const size_t bpp = kv_bytes_per_pos();
     if (bpp == 0) return false;
+    if (moe_dev_) return moe_import_(n, k, v, src_n);
     if (n > cache_capacity_) grow_cache(n);
     if (n > cache_capacity_) return false;
     claim_device_kv();
@@ -2014,6 +2023,7 @@ bool DenseForward::load_lora(const std::string& lora_gguf_path, float scale, std
     ad.reader->meta_f32("adapter.lora.alpha", ad.alpha);
     ad.user_scale = scale;
     lora_adapters_.push_back(std::move(ad));
+    moe_leave_(true);
     // The expert store holds base weights only; the stacked layers take deltas.
     if (tier_) { tier_.reset(); stack_experts_ = experts_fit_; }
 
@@ -2973,7 +2983,7 @@ void DenseForward::sync_host_kv() {
 }
 
 bool DenseForward::prefill_cuda_layers(ModelReader& rd, std::vector<float>& x,
-                                       uint32_t col0, size_t n_tokens, bool all_rows) {
+                                       uint32_t col0, size_t n_tokens, bool all_rows, const int32_t* ids) {
     if (g_active_backend != DESIREEIA_BACKEND_CUDA || !cuda_kv_ready_ || !kv_quantized_) return false;
     // DESIREEIA_CUDA_KV_MIRROR=1: copy the new rows to the host cache as well.
     static const bool kv_mirror = std::getenv("DESIREEIA_CUDA_KV_MIRROR") != nullptr;
@@ -3017,8 +3027,9 @@ bool DenseForward::prefill_cuda_layers(ModelReader& rd, std::vector<float>& x,
     // one unless every row's logits are wanted - 10 KB instead of the whole
     // prompt's activations).
     const uint32_t x_row0 = all_rows ? 0u : (uint32_t) (n_tokens - 1);
-    const std::vector<float> x_in(x.begin() + (size_t) x_row0 * cfg_.n_embd, x.end());
-    auto restore_x = [&] { std::copy(x_in.begin(), x_in.end(), x.begin() + (size_t) x_row0 * cfg_.n_embd); };
+    // With ids there are no embeddings on the host, and x is the row that comes back.
+    const std::vector<float> x_in = ids ? std::vector<float>() : std::vector<float>(x.begin() + (size_t) x_row0 * cfg_.n_embd, x.end());
+    auto restore_x = [&] { if (!ids) std::copy(x_in.begin(), x_in.end(), x.begin() + (size_t) x_row0 * cfg_.n_embd); };
 
     // Chunk size from the GPU's SM count (cuda_prefill_chunk_tokens);
     // DESIREEIA_CUDA_PREFILL_CHUNK overrides it.
@@ -3112,7 +3123,7 @@ bool DenseForward::prefill_cuda_layers(ModelReader& rd, std::vector<float>& x,
             a.post_ffn_norm_w = (quirks_.sandwich_norm && !lw->post_ffn_norm.empty())
                 ? lw->post_ffn_norm.data() : nullptr;
             a.x = (l > 0 && enters) ? hop.data() : x.data();
-            a.x_out = leaves ? hop.data() : x.data();
+            a.x_out = leaves ? hop.data() : ids ? x.data() - (size_t) x_row0 * n_embd : x.data();
             a.x_out_row0 = leaves ? 0u : x_row0;
             a.rope_caches = do_rope ? rope_tab.data() : nullptr;
             a.upload_rope = (upload_rope && ci == 0) ? 1 : 0;
@@ -3140,6 +3151,14 @@ bool DenseForward::prefill_cuda_layers(ModelReader& rd, std::vector<float>& x,
             a.fmt_down = cuda_fmt_of(lw->wff_down.format);
             a.upload_x = (enters && ci == 0) ? 1 : 0;
             a.download_x = ((leaves || l + 1 == n_layers) && ci + 1 == n_chunks) ? 1 : 0;
+            if (ids) {
+                a.ids = ids;
+                a.embd_qs = tok_embd_.cuda_qs.get();
+                a.embd_scale = tok_embd_.cuda_scale.get();
+                a.fmt_embd = cuda_fmt_of(tok_embd_.format);
+                a.embd_mul = cfg_.embd_mul;
+            }
+            if (more_blocks_ && !kv_mirror && a.download_x && !leaves) { a.download_x = 0; a.pace = 1; }
             a.prepare_weights = (ci == 0) ? 1 : 0;
             if (!kv_mirror) kv_host_stale_ = true;    // the device rows are ahead from here on
             if (cuda_layer_forward_batch(a) != DESIREEIA_OK) {
@@ -3158,7 +3177,8 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
     last_fail_.clear();
     if (n_tokens == 0 || tokens == nullptr) { last_fail_ = "bad args to step"; return false; }
     if (tok_embd_.empty()) { last_fail_ = "tok_embd_ empty"; return false; }
-    if (tier_) tier_->step_done();
+    const bool whole_on_dev = moe_ready_(rd);
+    if (tier_ && !whole_on_dev) tier_->step_done();
 
     // Windowed cache: a local layer holds a bounded number of positions, so a long prompt goes through in blocks, each
     // one through every layer before the next starts (the tail of a block is what the next block's window needs).
@@ -3167,6 +3187,8 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
         for (size_t off = 0; off < n_tokens; off += kKvBlock) {
             const size_t m = std::min(kKvBlock, n_tokens - off);
             std::vector<float> part;
+            more_blocks_ = !all_logits && off + m < n_tokens;
+            struct Last { bool& more; ~Last() { more = false; } } last{more_blocks_};
             if (!step(rd, tokens + off, m, last_logits, all_logits ? &part : nullptr)) return false;
             if (all_logits) all_logits->insert(all_logits->end(), part.begin(), part.end());
         }
@@ -3184,14 +3206,14 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
     // here — gemma3 alternates the RoPE base between local and global layers.
     const uint32_t col0 = (uint32_t) cache_cols_;
 
-    if (col0 + n_tokens > cache_capacity_) {
+    if (!whole_on_dev && col0 + n_tokens > cache_capacity_) {
         grow_cache(col0 + n_tokens);
     }
 #ifdef DESIREEIA_CUDA_ENABLED
     // Grouped decode attention from ~100 tokens of context (see cuda_set_attention_long).
     if (n_tokens == 1 && g_active_backend == DESIREEIA_BACKEND_CUDA) cuda_set_attention_long(col0 >= kGroupedAttnFromPos);
 #endif
-    claim_device_kv();
+    if (!whole_on_dev) claim_device_kv();
     kv_make_room_(col0, n_tokens);
     if (attn_probe_on_ && probe_dirty_) probe_configure_();
     if (attn_probe_on_) {
@@ -3201,7 +3223,16 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
         probe_pos_ = (uint32_t) (col0 + n_tokens - 1);
     }
 
-    std::vector<float> x((size_t) n_tokens * n_embd);
+    // A prompt whose embeddings the device can read from its own table: only the token numbers go there, and x holds the one row
+    // that comes back.
+    bool embed_dev = false;
+#ifdef DESIREEIA_CUDA_ENABLED
+    static const bool embed_dev_on = std::getenv("DESIREEIA_CUDA_NO_EMBED_DEVICE") == nullptr;
+    embed_dev = embed_dev_on && n_tokens > 1 && !all_logits && !whole_on_dev && !noncausal_ && g_active_backend == DESIREEIA_BACKEND_CUDA &&
+        cuda_kv_ready_ && gpu_split::slots() <= 1 && embd_override_.empty() && pos_embd_.empty() && !quirks_.embd_norm && tok_embd_.lora.empty() && tok_embd_.cuda_qs &&
+        (tok_embd_.format == MatVecFormat::Q8_0 ? (bool) tok_embd_.cuda_scale : cuda_embeds(cuda_fmt_of(tok_embd_.format), n_embd));
+#endif
+    std::vector<float> x((embed_dev ? 1 : n_tokens) * (size_t) n_embd);
 #ifdef DESIREEIA_CUDA_ENABLED
     // One decoded token with every layer on device: the output norm and head
     // run there too, right behind the last layer (cuda_head_forward), and x
@@ -3218,6 +3249,7 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
     // Long prompts without substituted embeddings: rows dequantized on the
     // worker threads (one thread took ~45 ms for 8k tokens while the GPU
     // waited). Same per-row arithmetic, so the same bits.
+    auto embed_host = [&]() -> bool {
     const bool embed_par = embd_override_.empty() && n_tokens >= 256;
     if (embed_par) {
         for (size_t p = 0; p < n_tokens; ++p) {
@@ -3279,6 +3311,16 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
             }
         }
     }
+    return true;
+    };
+    if (!embed_dev) {
+        if (!embed_host()) return false;
+    } else {
+        for (size_t p = 0; p < n_tokens; ++p) {
+            const int32_t t = tokens[p];
+            if (t < 0 || (uint32_t) t >= cfg_.n_vocab) { last_fail_ = "token out of range t=" + std::to_string(t) + " n_vocab=" + std::to_string(cfg_.n_vocab); return false; }
+        }
+    }
     // Initial norm applied to the embeddings (bloom, DenseQuirks::embd_norm):
     // ONCE only, before the first layer — not per-layer.
     if (quirks_.embd_norm) {
@@ -3289,6 +3331,8 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                     xp, n_embd, rms_eps);
         }
     }
+
+    if (whole_on_dev) return moe_step_(x, n_tokens, last_logits, all_logits);
 
     // Normalized input of the host layer path (not needed when the whole
     // prefill runs on the device: sized below once that is known).
@@ -3392,7 +3436,11 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
     // buffers: for an 8k-token prompt on a 4B model those were ~1.2 GB of
     // RAM allocated just to be filled one matrix at a time.
 #ifdef DESIREEIA_CUDA_ENABLED
-    const bool prefill_done = n_tokens > 1 && !noncausal_ && prefill_cuda_layers(rd, x, col0, n_tokens, all_logits != nullptr);
+    const bool prefill_done = n_tokens > 1 && !noncausal_ && prefill_cuda_layers(rd, x, col0, n_tokens, all_logits != nullptr, embed_dev ? tokens : nullptr);
+    if (embed_dev && !prefill_done) {                    // the path below starts from the embeddings
+        x.assign((size_t) n_tokens * n_embd, 0.0f);
+        if (!embed_host()) return false;
+    }
 #else
     const bool prefill_done = false;
 #endif
@@ -4053,7 +4101,9 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
                     la.x_from_token = 1;
                     la.embd_qs = tok_embd_.cuda_qs.get();
                     la.embd_scale = tok_embd_.cuda_scale.get();
+                    la.fmt_embd = cuda_fmt_of(tok_embd_.format);
                     la.embd_mul = cfg_.embd_mul;
+                    la.n_run = gpu_split::layer_slot(0, cfg_.n_layers) == gpu_split::layer_slot(cfg_.n_layers - 1, cfg_.n_layers) ? cfg_.n_layers : 0;
                 }
                 la.download_x = ((l + 1 == cfg_.n_layers && !head_dev) || leaves) ? 1 : 0;
                 la.upload_dyn = send_dyn ? 1 : 0;
@@ -4617,7 +4667,8 @@ bool DenseForward::step(ModelReader& rd, const int32_t* tokens, size_t n_tokens,
     }
 #endif
 
-    const float* xlast = x.data() + (size_t) (n_tokens - 1) * n_embd;
+    if (more_blocks_ && prefill_done) return true;
+    const float* xlast = x.data() + (embed_dev && prefill_done ? 0 : (size_t) (n_tokens - 1) * n_embd);
     norm_vec(quirks_.layer_norm, xlast, out_norm_.data(),
             out_norm_b_.empty() ? nullptr : out_norm_b_.data(),
             hn.data(), n_embd, rms_eps);
@@ -4685,7 +4736,9 @@ bool DenseForward::pipeline_supported() const {
     const bool head_ok = !quirks_.layer_norm && out_norm_b_.empty() && head_m.cuda_qs && head_m.lora.empty() &&
         (head_m.format == MatVecFormat::Q8_0 ? (bool) head_m.cuda_scale : cuda_fmt_of(head_m.format) != 0) &&
         cfg_.logit_scale >= 0.0f;
-    const bool embd_ok = tok_embd_.format == MatVecFormat::Q8_0 && tok_embd_.cuda_qs && tok_embd_.cuda_scale &&
+    const int embd_fmt = cuda_fmt_of(tok_embd_.format);
+    const bool embd_ok = tok_embd_.cuda_qs &&
+        (tok_embd_.format == MatVecFormat::Q8_0 ? (bool) tok_embd_.cuda_scale : embd_fmt != 0 && cuda_embeds(embd_fmt, cfg_.n_embd)) &&
         tok_embd_.lora.empty() && pos_embd_.empty() && !quirks_.embd_norm && embd_override_.empty() &&
         cfg_.n_embd % 32 == 0;
     // The model-level shape of the fused device layer (per-layer checks

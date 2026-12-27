@@ -519,6 +519,8 @@ DESIREEIA_INTERNAL int matmul_q8_0(const uint8_t* q8_data, size_t rows, size_t c
                                  const float* x, float* y);
 
 constexpr size_t kHyStreamBlock = 2048;    // tokens of a prompt block when experts pass through the device
+// Device format code of Q8_0 as it is in the file, scale and weights together: experts only. Elsewhere Q8_0 is 0, in two buffers.
+#define DESIREEIA_CUDA_FMT_Q8_0_FILE 16
 // Who enters and who leaves the slots of a layer.
 struct HySwap { uint32_t layer, in, out; };
 // The experts as the device engine sees them: their bytes, which of them have a slot in VRAM, and the CPU for the others.
@@ -742,6 +744,11 @@ struct HyConfig {
     uint32_t streams = 0, mix_rank = 0, n_expert = 0, n_used = 0, n_ff_expert = 0;
     uint32_t idx_heads = 0, idx_dim = 0, pool = 0, top_k = 0, ngram = 0, ngram_taps = 0, ngram_cols = 0;
     float weight_scale = 0.0f;
+    // The usual mixture of experts: one stream, norms and residuals in place of the mixers, attention without a gate.
+    bool plain = false;
+    bool full_norm = false;            // the norms of queries and keys span all the heads
+    bool raw_weights = false;          // the weights of the chosen experts are not brought to a sum of one
+    bool sigmoid_router = false;       // each expert is scored by itself
 };
 struct HyMix { HyMat down, inject, up; const float* norm = nullptr; bool joined = false; };
 struct HyLayer {                       // the vectors are host memory, copied by hy_dev_open
@@ -752,6 +759,8 @@ struct HyLayer {                       // the vectors are host memory, copied by
     bool joined = false;               // qkv holds qkv and z, beta holds beta and alpha
     HyMix attn_mix, ffn_mix;
     HyMat router, shared_gate, index_q, index_k, ngram_key, ngram_value;
+    const float *q_bias = nullptr, *k_bias = nullptr, *v_bias = nullptr;   // optional
+    const float* router_bias = nullptr;                                    // host memory: moves the choice, not the weights
     const float *index_q_norm = nullptr, *index_k_norm = nullptr, *ngram_norm_key = nullptr, *ngram_norm_query = nullptr,
                 *ngram_norm_conv = nullptr, *ngram_conv = nullptr;
 };
@@ -781,8 +790,14 @@ DESIREEIA_INTERNAL int hy_dev_guess(HyDev* d, const float* x, size_t n, size_t p
 DESIREEIA_INTERNAL int hy_dev_candidates(HyDev* d, const float* x, size_t past, uint32_t kk, std::vector<int32_t>& ids,
                                          std::vector<float>& values, std::vector<float>& full);
 DESIREEIA_INTERNAL uint64_t hy_dev_bytes(const HyDev* d);
+// Room for that many positions in the key/value cache; 0 gives all of it back. `used` positions are kept.
+DESIREEIA_INTERNAL bool hy_dev_reserve(HyDev* d, size_t positions, size_t used);
+// The first n positions of a layer's cache, FP16 [position][kv heads][head_dim], to host memory or from it. Waits.
+DESIREEIA_INTERNAL bool hy_dev_cache(HyDev* d, uint32_t layer, size_t n, uint16_t* k, uint16_t* v, bool write);
 // Drops every captured graph (another model is taking over the device).
 DESIREEIA_INTERNAL void cuda_drop_graphs();
+// Only what holds the offsets of the KV cache: the norms and biases of the layers stay.
+DESIREEIA_INTERNAL void cuda_drop_kv_offsets();
 // Tells the decode attention which kernel to use for the next step: grouped (long contexts) or per head (short ones).
 DESIREEIA_INTERNAL void cuda_set_attention_long(bool long_context);
 // Device -> host for a byte range (waits): snapshot of the first positions of each layer without moving the rest.
@@ -866,12 +881,17 @@ struct CudaLayerArgs {
     const uint32_t* dyn_all; const float* rope_all;
     uint32_t n_slots; uint32_t rope_stride; uint32_t layer_slot;
     // With upload_x: build x on the device from the token the previous step
-    // drew (pipelined decode) instead of copying a.x. Q8_0 embedding rows
-    // (int8 [rows][n_embd], fp16 scales [rows][n_embd/32]), times embd_mul
-    // when that is non-zero.
-    int x_from_token;
+    // drew (pipelined decode) instead of copying a.x. Embedding rows in the
+    // format fmt_embd (0 = Q8_0: int8 [rows][n_embd], fp16 scales
+    // [rows][n_embd/32]), times embd_mul when that is non-zero.
+    int x_from_token; int fmt_embd;
     const void* embd_qs; const void* embd_scale; float embd_mul;
+    // Layers of the token when all of them run on this device and none can leave it (pipelined decode); 0 otherwise.
+    // Their graphs are then launched as one with the first layer, and the calls of the others only keep count.
+    uint32_t n_run;
 };
+// Whether x_from_token can read an embedding table of this format.
+DESIREEIA_INTERNAL bool cuda_embeds(int fmt, size_t n_embd);
 DESIREEIA_INTERNAL int cuda_layer_forward(const CudaLayerArgs& args);
 
 // Same layer as CudaLayerArgs, for n_tok consecutive tokens of a prefill
@@ -912,6 +932,12 @@ struct CudaLayerBatchArgs {
     int fmt_q; int fmt_k; int fmt_v; int fmt_o;
     int fmt_gate; int fmt_up; int fmt_down; int fmt_ag;
     int upload_x; int download_x; int upload_rope; int prepare_weights;
+    // With upload_x: the tokens [n_total] whose embeddings are x, read on the device from the table (as CudaLayerArgs has it)
+    // instead of copying a.x. Null: a.x.
+    const int32_t* ids;
+    const void* embd_qs; const void* embd_scale; int fmt_embd; float embd_mul;
+    // Last call of a block that others follow: nothing comes back. Waits for the block before, so that one is queued at most.
+    int pace;
     // Which of up to 4 device RoPE tables this layer uses: a model that
     // alternates bases (local/global layers) builds and sends each distinct
     // table once per prompt instead of at every change.

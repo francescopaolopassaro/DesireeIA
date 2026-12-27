@@ -200,22 +200,22 @@ constexpr size_t hy_state_smem(int T, int s, bool inside) {
 // Full attention inputs: one block per (token, head). Queries are normalised, rotated and scaled; the second half of
 // each head of `qg` stays where it is (the output gate).
 __global__ void hy_query_kernel(const float* __restrict__ qg, const float* __restrict__ norm, const float* __restrict__ freq,
-                                float* __restrict__ q, int d, int half, uint32_t pos0, uint32_t heads, float eps, const uint32_t* at_pos) {
+                                float* __restrict__ q, int d, int half, uint32_t pos0, uint32_t heads, float eps, const uint32_t* at_pos, int step) {
     __shared__ float sh[32];
     if (at_pos) pos0 = *at_pos;
-    const float* x = qg + (size_t) blockIdx.x * d * 2;
+    const float* x = qg + (size_t) blockIdx.x * d * step;   // step: 2 with an output gate, else 1. norm: null when already done
     float* y = q + (size_t) blockIdx.x * d;
     float ss = 0.0f;
     for (int i = threadIdx.x; i < d; i += blockDim.x) ss += x[i] * x[i];
     ss = g4_block_sum(ss, sh);
-    const float m = rsqrtf(ss / (float) d + eps), scale = rsqrtf((float) d), pos = (float) (pos0 + blockIdx.x / heads);
+    const float m = norm ? rsqrtf(ss / (float) d + eps) : 1.0f, scale = rsqrtf((float) d), pos = (float) (pos0 + blockIdx.x / heads);
     for (int i = threadIdx.x; i < d; i += blockDim.x) {
-        float v = x[i] * m * norm[i];
+        float v = norm ? x[i] * m * norm[i] : x[i];
         if (i < 2 * half) {
             const int f = i % half, o = i < half ? i + half : i - half;
             float sn, cs;
             sincosf(pos * freq[f], &sn, &cs);
-            const float other = x[o] * m * norm[o];
+            const float other = norm ? x[o] * m * norm[o] : x[o];
             v = i < half ? v * cs - other * sn : v * cs + other * sn;
         }
         y[i] = v * scale;
@@ -234,18 +234,60 @@ __global__ void hy_store_kernel(const float* __restrict__ k, const float* __rest
     float ss = 0.0f;
     for (int i = threadIdx.x; i < d; i += blockDim.x) ss += x[i] * x[i];
     ss = g4_block_sum(ss, sh);
-    const float m = rsqrtf(ss / (float) d + eps), pos = (float) (pos0 + blockIdx.x / heads);
+    const float m = norm ? rsqrtf(ss / (float) d + eps) : 1.0f, pos = (float) (pos0 + blockIdx.x / heads);
     for (int i = threadIdx.x; i < d; i += blockDim.x) {
-        float r = x[i] * m * norm[i];
+        float r = norm ? x[i] * m * norm[i] : x[i];
         if (i < 2 * half) {
             const int f = i % half, o = i < half ? i + half : i - half;
             float sn, cs;
             sincosf(pos * freq[f], &sn, &cs);
-            const float other = x[o] * m * norm[o];
+            const float other = norm ? x[o] * m * norm[o] : x[o];
             r = i < half ? r * cs - other * sn : r * cs + other * sn;
         }
         kd[i] = __float2half(r);
         vd[i] = __float2half(v[at + i]);
+    }
+}
+
+// The two kernels above for a block of tokens whose norms cover all the heads of a token at once: the norm, the rotation and the
+// scale of Q, and the norm and the rotation of K with both rows of the cache. blockIdx.x is the token, blockIdx.y 0 for Q, 1 for
+// K and V. Shared memory: the wider row, and one float per thread.
+__global__ void hy_wide_norm_kernel(const float* __restrict__ qr, const float* __restrict__ kr, const float* __restrict__ vr,
+                                    const float* __restrict__ q_norm, const float* __restrict__ k_norm, const float* __restrict__ freq,
+                                    float* __restrict__ q, __half* __restrict__ kc, __half* __restrict__ vc, int d, int half,
+                                    uint32_t pos0, uint32_t q_dim, uint32_t kv_dim, float eps) {
+    extern __shared__ float row[];
+    const bool is_q = blockIdx.y == 0;
+    const uint32_t n = is_q ? q_dim : kv_dim, step = blockDim.x;
+    float* const red = row + max(q_dim, kv_dim);
+    const float* const x = (is_q ? qr : kr) + (size_t) blockIdx.x * n;
+    const float* const w = is_q ? q_norm : k_norm;
+    float sum = 0.0f;
+    for (uint32_t i = threadIdx.x; i < n; i += step) { const float t = row[i] = x[i]; sum += t * t; }
+    red[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned s = step / 2; s > 0; s >>= 1) {     // the order of rms_norm_kernel: the same bits
+        if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+        __syncthreads();
+    }
+    const float m = 1.0f / sqrtf(red[0] / (float) n + eps), pos = (float) (pos0 + blockIdx.x), scale = rsqrtf((float) d);
+    for (uint32_t i = threadIdx.x; i < n; i += step) row[i] = row[i] * m * w[i];
+    __syncthreads();
+    const size_t at = (size_t) (pos0 + blockIdx.x) * kv_dim;
+    for (uint32_t i = threadIdx.x; i < n; i += step) {
+        const int in = (int) (i % (uint32_t) d);
+        float v = row[i];
+        if (in < 2 * half) {
+            const float other = row[in < half ? i + half : i - half];
+            float sn, cs;
+            sincosf(pos * freq[in % half], &sn, &cs);
+            v = in < half ? v * cs - other * sn : v * cs + other * sn;
+        }
+        if (is_q) q[(size_t) blockIdx.x * n + i] = v * scale;
+        else {
+            kc[at + i] = __float2half(v);
+            vc[at + i] = __float2half(vr[(size_t) blockIdx.x * n + i]);
+        }
     }
 }
 
@@ -327,7 +369,7 @@ __global__ void __launch_bounds__(256) hy_attn_kernel(const float* __restrict__ 
         const uint32_t t = t0 + i / d;
         if (t >= n) continue;
         const size_t head = (size_t) t * heads + h;
-        out[head * d + i % d] = acc[c] / sum[i / d] * hy_sigmoid(qg[head * d * 2 + d + i % d]);
+        out[head * d + i % d] = acc[c] / sum[i / d] * (qg ? hy_sigmoid(qg[head * d * 2 + d + i % d]) : 1.0f);
     }
 }
 constexpr size_t hy_attn_smem(int d) {
@@ -379,6 +421,162 @@ __global__ void __launch_bounds__(256) hy_part_kernel(const float* __restrict__ 
     for (int i = 0; i < kHyPart; ++i) if (i < count) acc += sc[0][i] * __half2float(vc[base + i * row + id]);
     part[slot * d + id] = acc;
 }
+// The same for heads of 64, 128 or 256 values, reading 16 bytes at a time with every thread: a warp has 32 * 8 / D positions
+// at once, and what a thread waits for is a few reads in a row instead of one per position.
+template <int D>
+__global__ void __launch_bounds__(256) hy_part_wide_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
+                                const __half* __restrict__ vc, float* __restrict__ part, float* __restrict__ part_max,
+                                uint32_t group, uint32_t kv_heads, const uint32_t* at_pos, const uint8_t* mask, uint32_t pool) {
+    constexpr int CH = D / 8, PW = 32 / CH, STEPS = kHyPart / (8 * PW);
+    __shared__ float red[8][D], top[8];
+    const uint32_t h = blockIdx.x, p = blockIdx.y, first = p * kHyPart, span = *at_pos + 1;
+    if (first >= span) return;
+    const int count = (int) min((uint32_t) kHyPart, span - first), lane = (int) threadIdx.x % 32, warp = (int) threadIdx.x / 32;
+    const int chunk = lane % CH, mine = warp * PW + lane / CH;            // this thread's positions: mine + i * 8 * PW
+    const size_t row = (size_t) kv_heads * D, base = first * row + (size_t) (h / group) * D + chunk * 8;
+    auto halves = [&](const __half* from, int i, float (&out)[8]) {
+        const int at = mine + i * 8 * PW;
+        const int4 v = at < count ? *reinterpret_cast<const int4*>(from + base + at * row) : make_int4(0, 0, 0, 0);
+        const int w[4] = {v.x, v.y, v.z, v.w};
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w[k]));
+            out[2 * k] = f.x;
+            out[2 * k + 1] = f.y;
+        }
+    };
+    auto over_warps = [&](float v, bool largest) {
+        #pragma unroll
+        for (int o = 16; o >= CH; o >>= 1) { const float u = __shfl_xor_sync(0xffffffffu, v, o); v = largest ? fmaxf(v, u) : v + u; }
+        if (lane == 0) top[warp] = v;
+        __syncthreads();
+        v = top[0];
+        #pragma unroll
+        for (int i = 1; i < 8; ++i) v = largest ? fmaxf(v, top[i]) : v + top[i];
+        __syncthreads();
+        return v;
+    };
+    const float4 qa = reinterpret_cast<const float4*>(q + (size_t) h * D)[chunk * 2], qb = reinterpret_cast<const float4*>(q + (size_t) h * D)[chunk * 2 + 1];
+    const float qs[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
+    float score[STEPS], best = -3.0e38f, sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < STEPS; ++i) {
+        float k[8];
+        halves(kc, i, k);
+        score[i] = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) score[i] += k[e] * qs[e];
+    }
+    #pragma unroll
+    for (int i = 0; i < STEPS; ++i) {
+        #pragma unroll
+        for (int o = CH / 2; o > 0; o >>= 1) score[i] += __shfl_xor_sync(0xffffffffu, score[i], o);
+        const int at = mine + i * 8 * PW;
+        if (at >= count || (mask && !mask[(first + at) / pool])) score[i] = -3.0e38f;
+        best = fmaxf(best, score[i]);
+    }
+    best = over_warps(best, true);
+    #pragma unroll
+    for (int i = 0; i < STEPS; ++i) {
+        score[i] = score[i] > -3.0e38f ? expf(score[i] - best) : 0.0f;
+        sum += score[i];
+    }
+    sum = over_warps(sum, false);
+    const size_t slot = (size_t) p * gridDim.x + h;
+    if (threadIdx.x == 0) { part_max[2 * slot] = best; part_max[2 * slot + 1] = sum; }
+    float acc[8] = {};
+    #pragma unroll
+    for (int i = 0; i < STEPS; ++i) {
+        float v[8];
+        halves(vc, i, v);
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) acc[e] += score[i] * v[e];
+    }
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        #pragma unroll
+        for (int o = 16; o >= CH; o >>= 1) acc[e] += __shfl_xor_sync(0xffffffffu, acc[e], o);
+        if (lane < CH) red[warp][chunk * 8 + e] = acc[e];
+    }
+    __syncthreads();
+    const int e = (int) threadIdx.x;
+    if (e >= D) return;
+    float all = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) all += red[i][e];
+    part[slot * D + e] = all;
+}
+// The norm of Q and that of K, one block each, in place: a block has read everything before it writes.
+__global__ void __launch_bounds__(kDecNormThreads) hy_two_norms_kernel(float* __restrict__ q, const float* __restrict__ qw, uint32_t nq,
+                                                                         float* __restrict__ k, const float* __restrict__ kw, uint32_t nk, float eps) {
+    __shared__ float red[32];
+    const bool second = blockIdx.x;
+    float* const x = second ? k : q;
+    const float* const w = second ? kw : qw;
+    float v[kDecNormMaxV], local = 0.0f;
+    const uint32_t n = second ? nk : nq;
+    #pragma unroll
+    for (int j = 0; j < kDecNormMaxV; ++j) {
+        const uint32_t i = threadIdx.x + j * kDecNormThreads;
+        v[j] = i < n ? x[i] : 0.0f;
+        local += v[j] * v[j];
+    }
+    const float s = 1.0f / sqrtf(dec_fast_sum(local, red) / (float) n + eps);
+    #pragma unroll
+    for (int j = 0; j < kDecNormMaxV; ++j) {
+        const uint32_t i = threadIdx.x + j * kDecNormThreads;
+        if (i < n) x[i] = v[j] * s * w[i];
+    }
+}
+// up * silu(gate), quantized as quantize_q8_0_kernel does. A warp has 32 values.
+__global__ void hy_silu_mul_quant_kernel(const float* __restrict__ up, const float* __restrict__ gate, size_t cells, int8_t* __restrict__ q,
+                                         float* __restrict__ scales, int32_t* __restrict__ sums) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cells) return;                            // cells is a multiple of 32: whole warps
+    const float v = up[i] * hy_silu(gate[i]);
+    float m = fabsf(v);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    const float d = m > 0.0f ? m / 127.0f : 0.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+    const int qi = min(127, max(-127, (int) rintf(v * id)));
+    q[i] = (int8_t) qi;
+    int sum = qi;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (threadIdx.x % 32 == 0) { scales[i / 32] = d; sums[i / 32] = sum; }
+}
+__device__ __forceinline__ float ex_float(float v) { return v; }
+__device__ __forceinline__ float ex_float(__half v) { return __half2float(v); }
+// up * silu(gate) as the FP16 input of a product, one block per row, scaled as act_to_f16_kernel does.
+template <typename V>
+__global__ void hy_silu_mul_f16_kernel(const V* __restrict__ up, const V* __restrict__ gate, uint32_t cols, __half* __restrict__ out,
+                                       float* __restrict__ row_scale) {
+    __shared__ float red[8];
+    const size_t row = (size_t) blockIdx.x * cols;
+    float v[32], most = 0.0f;                          // up to 8192 columns
+    #pragma unroll
+    for (uint32_t j = 0; j < 32; ++j) {
+        const uint32_t i = threadIdx.x + j * 256;
+        if (i >= cols) break;
+        v[j] = ex_float(up[row + i]) * hy_silu(ex_float(gate[row + i]));
+        most = fmaxf(most, fabsf(v[j]));
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) most = fmaxf(most, __shfl_xor_sync(0xffffffffu, most, o));
+    if (threadIdx.x % 32 == 0) red[threadIdx.x / 32] = most;
+    __syncthreads();
+    most = red[0];
+    #pragma unroll
+    for (int i = 1; i < 8; ++i) most = fmaxf(most, red[i]);
+    const float scale = most > 1024.0f ? most / 1024.0f : 1.0f, inv = 1.0f / scale;
+    #pragma unroll
+    for (uint32_t j = 0; j < 32; ++j) {
+        const uint32_t i = threadIdx.x + j * 256;
+        if (i >= cols) break;
+        out[row + i] = __float2half(v[j] * inv);
+    }
+    if (threadIdx.x == 0) row_scale[blockIdx.x] = scale;
+}
 __global__ void hy_join_kernel(const float* __restrict__ part, const float* __restrict__ part_max, const float* __restrict__ qg,
                                float* __restrict__ out, int d, const uint32_t* at_pos) {
     const int e = (int) threadIdx.x, parts = (int) (*at_pos / kHyPart) + 1;
@@ -392,12 +590,17 @@ __global__ void hy_join_kernel(const float* __restrict__ part, const float* __re
         acc += w * part[slot * d + e];
         sum += w * part_max[2 * slot + 1];
     }
-    out[h * d + e] = acc / sum * hy_sigmoid(qg[h * d * 2 + d + e]);
+    out[h * d + e] = acc / sum * (qg ? hy_sigmoid(qg[h * d * 2 + d + e]) : 1.0f);
 }
 
 __global__ void hy_gate_kernel(float* __restrict__ out, const float* __restrict__ qg, int d, int cells) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < cells; i += gridDim.x * blockDim.x)
         out[i] *= hy_sigmoid(qg[(size_t) (i / d) * d * 2 + d + i % d]);
+}
+// y [n][cols] += bias
+__global__ void hy_bias_kernel(float* __restrict__ y, const float* __restrict__ bias, uint32_t cols, size_t cells) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < cells) y[i] += bias[i % cols];
 }
 __global__ void hy_silu_mul_kernel(float* __restrict__ up, const float* __restrict__ gate, size_t cells) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -577,7 +780,7 @@ struct HyDevLayer {
     float *index_raw = nullptr, *index_pooled = nullptr;    // grow with the cache
     size_t ngram_at = 0;                              // offset in the state arena
     float *attn_norm = nullptr, *ffn_norm = nullptr, *conv = nullptr, *dt = nullptr, *a = nullptr, *ssm_norm = nullptr,
-          *q_norm = nullptr, *k_norm = nullptr;
+          *q_norm = nullptr, *k_norm = nullptr, *q_bias = nullptr, *k_bias = nullptr, *v_bias = nullptr, *router_bias = nullptr;
     size_t past_at = 0, state_at = 0;                 // offsets in the state arena
     __half *kc = nullptr, *vc = nullptr;
 };
@@ -705,9 +908,12 @@ struct HyDev {
         if (n <= cap) return true;
         free_block();
         const size_t flat = (size_t) c.streams * c.n_embd;
-        const size_t wide = std::max({(size_t) c.n_ff, channels() + (c.streams ? c.inner : 0), (size_t) c.n_head * c.head_dim * 2, flat,
+        size_t wide = std::max({(size_t) c.n_ff, channels() + (c.streams ? c.inner : 0), (size_t) c.n_head * c.head_dim * 2, flat,
                                       (size_t) c.n_expert});
-        max_cols = std::max({(size_t) c.n_ff, (size_t) c.inner, (size_t) c.n_head * c.head_dim, (size_t) c.n_embd, flat, (size_t) c.mix_rank});
+        // Every (token, expert) pair of a block has a row of its own in w1 and w2, and half of them in w3 and in w4.
+        const size_t pairs = c.plain ? (size_t) c.n_used * std::max(c.n_ff_expert, (c.n_embd + 1) / 2) : 0;
+        wide = std::max(wide, pairs);
+        max_cols = std::max({(size_t) c.n_ff, (size_t) c.n_ff_expert * (c.plain ? 1 : 0), (size_t) c.inner, (size_t) c.n_head * c.head_dim, (size_t) c.n_embd, flat, (size_t) c.mix_rank});
         auto al = [&](float** p, size_t cells) { return cudaMalloc(p, cells * sizeof(float)) == cudaSuccess; };
         const bool ok = al(&x, n * c.n_embd) && al(&h, n * c.n_embd) && al(&y, n * c.n_embd) && al(&w1, n * wide) &&
                         al(&w2, n * wide) && al(&w3, n * wide) && al(&w4, n * wide) && al(&w5, n * wide) &&
@@ -751,6 +957,7 @@ struct HyDev {
         return claim_memory(&part, cells * c.head_dim * sizeof(float)) && claim_memory(&part_max, cells * 2 * sizeof(float));
     }
 
+    bool feed_only = false;                          // h was not written: its FP16 form in g_tc is all there is
     void input() { quantized = converted = false; }   // the next product reads a new activation
 
     // y [n][rows] = in [n][cols] x m
@@ -763,6 +970,7 @@ struct HyDev {
             converted = true;
             return true;
         }
+        if (feed_only && in == h) return false;
         if (m.format == DESIREEIA_CUDA_FMT_F32) {
             hy_float_kernel<<<dim3(m.rows, (unsigned) n), 256, 0, s>>>(static_cast<const float*>(m.w), in, out, m.rows, m.cols);
             return true;
@@ -892,19 +1100,43 @@ struct HyDev {
         const HyMat* const ms[3] = {&l.m.q, &l.m.k, &l.m.v};
         float* const outs[3] = {w1, w2, w3};
         if (!mm_group(ms, outs, 3, n, s)) return false;
+        const uint32_t q_dim = c.n_head * c.head_dim, kv_dim = c.n_head_kv * c.head_dim;
+        for (const auto& b : {std::make_tuple(l.q_bias, w1, q_dim), std::make_tuple(l.k_bias, w2, kv_dim), std::make_tuple(l.v_bias, w3, kv_dim)})
+            if (std::get<0>(b)) hy_bias_kernel<<<hy_grid(n * std::get<2>(b)), 256, 0, s>>>(std::get<1>(b), std::get<0>(b), std::get<2>(b), n * std::get<2>(b));
+        const float *q = w1, *k = w2, *gate = c.plain ? nullptr : w1;
+        bool joined = false;
+        if (c.full_norm && n == 1 && std::max(q_dim, kv_dim) <= (uint32_t) (kDecNormThreads * kDecNormMaxV)) {
+            hy_two_norms_kernel<<<2, kDecNormThreads, 0, s>>>(w1, l.q_norm, q_dim, w2, l.k_norm, kv_dim, c.eps);
+        } else if (c.full_norm && c.plain && std::max(q_dim, kv_dim) <= 8192) {
+            joined = true;
+        } else if (c.full_norm) {
+            rms_norm_kernel<<<(unsigned) n, 256, 256 * sizeof(float), s>>>(w1, l.q_norm, w5, q_dim, c.eps);
+            rms_norm_kernel<<<(unsigned) n, 256, 256 * sizeof(float), s>>>(w2, l.k_norm, w1, kv_dim, c.eps);
+            q = w5; k = w1;
+        }
+        const float *q_norm = c.full_norm ? nullptr : l.q_norm, *k_norm = c.full_norm ? nullptr : l.k_norm;
         // attn
-        hy_query_kernel<<<(unsigned) (n * c.n_head), 128, 0, s>>>(w1, l.q_norm, freq, w4, d, half, (uint32_t) past, c.n_head, c.eps, n == 1 ? at_pos : nullptr);
-        hy_store_kernel<<<(unsigned) (n * c.n_head_kv), 128, 0, s>>>(w2, w3, l.k_norm, freq, l.kc, l.vc, d, half, (uint32_t) past,
+        if (joined) {
+            hy_wide_norm_kernel<<<dim3((unsigned) n, 2), 256, (std::max(q_dim, kv_dim) + 256) * sizeof(float), s>>>(
+                w1, w2, w3, l.q_norm, l.k_norm, freq, w4, l.kc, l.vc, d, half, (uint32_t) past, q_dim, kv_dim, c.eps);
+        } else {
+        hy_query_kernel<<<(unsigned) (n * c.n_head), 128, 0, s>>>(q, q_norm, freq, w4, d, half, (uint32_t) past, c.n_head, c.eps, n == 1 ? at_pos : nullptr, c.plain ? 1 : 2);
+        hy_store_kernel<<<(unsigned) (n * c.n_head_kv), 128, 0, s>>>(k, w3, k_norm, freq, l.kc, l.vc, d, half, (uint32_t) past,
                                                                      c.n_head_kv, c.eps, n == 1 ? at_pos : nullptr);
+        }
         if (n == 1) {
-            hy_part_kernel<<<dim3(c.n_head, (unsigned) ((kv_cap + kHyPart - 1) / kHyPart)), 256, 0, s>>>(
-                w4, l.kc, l.vc, part, part_max, d, c.n_head / c.n_head_kv, c.n_head_kv, at_pos, mask, c.pool);
-            hy_join_kernel<<<c.n_head, 256, 0, s>>>(part, part_max, w1, w5, d, at_pos);
+            const dim3 parts(c.n_head, (unsigned) ((kv_cap + kHyPart - 1) / kHyPart));
+            const uint32_t group = c.n_head / c.n_head_kv;
+            if (d == 64) hy_part_wide_kernel<64><<<parts, 256, 0, s>>>(w4, l.kc, l.vc, part, part_max, group, c.n_head_kv, at_pos, mask, c.pool);
+            else if (d == 128) hy_part_wide_kernel<128><<<parts, 256, 0, s>>>(w4, l.kc, l.vc, part, part_max, group, c.n_head_kv, at_pos, mask, c.pool);
+            else if (d == 256) hy_part_wide_kernel<256><<<parts, 256, 0, s>>>(w4, l.kc, l.vc, part, part_max, group, c.n_head_kv, at_pos, mask, c.pool);
+            else hy_part_kernel<<<parts, 256, 0, s>>>(w4, l.kc, l.vc, part, part_max, d, group, c.n_head_kv, at_pos, mask, c.pool);
+            hy_join_kernel<<<c.n_head, 256, 0, s>>>(part, part_max, gate, w5, d, at_pos);
         } else if (!mask && attention_tc(l, n, past, s)) {
-            hy_gate_kernel<<<hy_grid(n * c.n_head * d), 256, 0, s>>>(w5, w1, d, (int) (n * c.n_head * d));
+            if (gate) hy_gate_kernel<<<hy_grid(n * c.n_head * d), 256, 0, s>>>(w5, w1, d, (int) (n * c.n_head * d));
         } else {
             hy_attn_kernel<<<dim3(c.n_head, (unsigned) ((n + kHyQ - 1) / kHyQ)), 256, hy_attn_smem(d), s>>>(
-                w4, l.kc, l.vc, w1, w5, d, c.n_head, c.n_head_kv, (uint32_t) past, (uint32_t) n, mask, mask_stride, c.pool);
+                w4, l.kc, l.vc, gate, w5, d, c.n_head, c.n_head_kv, (uint32_t) past, (uint32_t) n, mask, mask_stride, c.pool);
         }
         // attn end
         input();

@@ -1,13 +1,9 @@
 # DesireeIA
-![Version 0.4.3](https://img.shields.io/badge/version-v0.4.3-blue)
+![Version 0.5.0](https://img.shields.io/badge/version-v0.5.0-blue)
 [![Status](https://img.shields.io/badge/status-stable-brightgreen.svg)](#)
 
-> **DesireeIA 0.4.3 — no more endless loops.** A reply that repeats the same tokens three times in a row
-> now ends by itself; nothing else changes (no logit is touched, tool calls are exempt).
->
-> **0.4.2 — Spark X2.6 on the GPU.** Spark X2.6 now runs correctly on
-> NVIDIA GPUs (it produced garbage after the first token) and as fast as
-> Spark X2.5: **17 → 52 tok/s** on an RTX 1000 Ada laptop GPU. No API change.
+> **DesireeIA 0.5.0 — Qwen4 35B on a 6 GB laptop GPU.** New architectures (several verified on synthetic models only),
+> speculative decoding on Qwen4 and Qwen3.5, faster CUDA kernels and fixes. No API change.
 >
 > - **Language models**: GGUF, CPU (AVX2/AVX-512/NEON) and CUDA, every model's own chat template,
 >   tool calls constrained at token level, JSON schema output, reasoning budget, min-p and DRY,
@@ -22,6 +18,31 @@
 
 A local large language model inference engine for the .NET ecosystem: a native C++17 core exposed through a stable C ABI, with an idiomatic .NET wrapper on top.
 <img src="https://raw.githubusercontent.com/francescopaolopassaro/DesireeIA/main/images/DesireeIA.jpg" />
+## 🏁 0.5.0: Qwen4 35B on a 6 GB laptop GPU
+
+A 35-billion-parameter Mixture-of-Experts model, split between GPU and CPU while it runs. Tokens per second, higher is better.
+
+| Qwen4 35B-A3B (UD-IQ3_XXS) | DesireeIA 0.5.0 | llama.cpp | DesireeIA faster by |
+|---|---:|---:|---:|
+| Reading a 2,048-token prompt | **1,134** | 520 | **2.2x** |
+| Reading a 512-token prompt | **855** | 422 | **2.0x** |
+| Writing new text | **37.4** | 17.9 | **2.1x** |
+
+| Qwen4 35B-A3B (UD-IQ3_XXS) | DesireeIA 0.5.0 | Strata | DesireeIA faster by |
+|---|---:|---:|---:|
+| Writing text that repeats the prompt | **136** | 123 | **+10%** |
+| Reading a 2,048-token prompt | **1,134** | 1,083 | **+5%** |
+
+**Hardware:** a business laptop with an NVIDIA RTX 1000 Ada Laptop GPU (6 GB, 20 SMs, 35 W), Intel Core Ultra 7 155H, 32 GB RAM,
+PCIe 4.0 x8, Windows 11.
+
+**How it was measured (27 December 2026):** the tables list the tests where DesireeIA is ahead. Each figure is the median of three runs,
+with the engines alternated and 28 seconds of rest between them. llama.cpp `bbc3aab` with CUDA, its own `llama-bench`
+(`-ngl 99 -ncmoe 32`, writing = `tg128`). Strata `b931c30` with its converted model, `--lookup-max-t 16 --spec 2 --prefill 2048
+--vram-reserve-mib 256`. Prompt tests use new random tokens (llama.cpp: llama-bench's own prompt test); writing is greedy,
+128 tokens, and DesireeIA runs with `set_speculation(15)`. Laptop runs vary by about ±10%, so the smaller margins can change
+from one run to the next.
+
 ## What it does
 
 DesireeIA loads quantized language models from disk and runs them entirely on local hardware — no network calls, no external services. It targets practical CPU throughput while auto-adapting its execution plan to the hardware it's running on.
@@ -525,8 +546,8 @@ bound by):
 
 | Model | Quantization | CPU decode | CUDA decode | Speedup |
 | --- | --- | --- | --- | --- |
-| Gemma 2B IT | Q4_K_M | 27.2 tok/s | **~80 tok/s** | 2.9x |
-| Spark-X2.5 4B | Q4_K_M | 17.2 tok/s | **~50 tok/s** | 2.9x |
+| Gemma 3 4B | Q4_K_M | 17.4 tok/s | **~60 tok/s** | 3.4x |
+| Spark-X2.5 4B | Q4_K_M | 16.5 tok/s | **~59 tok/s** | 3.6x |
 
 Prompt processing (prefill) runs batched on the device as well — each
 weight is read once for a tile of tokens rather than once per token, and
@@ -749,64 +770,75 @@ ground, not a difference.
 
 ## Measured performance
 
-All figures below were measured on a deliberately **modest business
-laptop**, not on workstation hardware: Intel Core Ultra 7 155H (16 cores,
-hybrid P/E), **NVIDIA RTX 1000 Ada Laptop GPU with 6 GB** (20 SMs), 32 GB
-RAM, Windows 11. Laptop thermals make repeated runs vary by roughly ±10%.
-GPUs with more SMs scale up accordingly; the same binaries run everywhere.
+Measured with DesireeIA **0.5.0** on 27 December 2026 on a deliberately **modest business laptop**: Intel Core Ultra 7 155H (16 cores,
+hybrid P/E), **NVIDIA RTX 1000 Ada Laptop GPU with 6 GB** (20 SMs), 32 GB RAM, Windows 11. Laptop thermals make repeated runs vary by
+roughly ±10%. GPUs with more SMs scale up accordingly. Qwen4 35B has its own tables above.
 
-**GPU (CUDA)** — tokens per second, and the time to the first token of a
-real agent system prompt (the one Kodinn sends: tools, rules, workspace).
+**GPU (CUDA)** — tokens per second, and the time to the first token of an 8,000-token system prompt.
 
-| Model | Weights | Prefill 512 | Prefill 2048 | Prefill 8192 | Generation | Agent system prompt, first run | Same, from a saved session |
+| Model | Weights | Prefill 512 | Prefill 2048 | Prefill 8192 | Generation | 8,000-token prompt, first run | Same, from a saved session |
 |---|---|---:|---:|---:|---:|---|---|
-| Spark-X2.5 4B | Q4_K_M | 1918 | 2073 | 1943 | 46.5 | 8,360 tok in **4.3 s** | **1.0 s** (load + first token) |
-| Gemma 3 4B | Q4_K_M | 2637 | 2624 | 2747 | 59.5 | 8,007 tok in **3.4 s** | **0.9 s** |
-| Qwen2.5-Coder 3B | Q8_0 | 3035 | 3133 | 3024 | 49.7 | 7,724 tok in **3.0 s** | **0.3 s** |
-| MiniCPM5 2B | Q8_0 | 4092 | 4007 | 3670 | 65.6 | 8,224 tok in **2.7 s** | **0.3 s** |
+| Spark-X2.5 4B | Q4_K_M | 2334 | 2469 | 2498 | 58.8 | **3.9 s** | **0.7 s** (load + first token) |
+| Gemma 3 4B | Q4_K_M | 2765 | 2960 | 3081 | 59.5 | **3.3 s** | **0.7 s** |
+| Qwen2.5-Coder 3B | Q8_0 | 3272 | 3424 | 3270 | 44.0 | **2.9 s** | **0.3 s** |
+| MiniCPM5 2B | Q8_0 | 4226 | 4338 | 3961 | 67.9 | **2.4 s** | **0.3 s** |
 
-**DesireeIA vs llama.cpp on the same laptop** — same GGUF files, same GPU,
-llama.cpp master built from source with CUDA (September 2026) and run through
-its own `llama-bench` (`-ngl 99`, 3 repetitions). Controlled protocol: a
-60-second cool-down before every measurement, the order of the two engines
-swapped between rounds, and the mean of the rounds reported, so that
-the laptop's thermal and power state cancels out. Tokens per second, higher
-is better. Generation includes drawing each token (llama-bench's generation
-test does not sample at all).
+Both time columns are taken after one warm-up token: the first pass of a new process also pays a one-time GPU setup of a few seconds.
 
-| Model | Test | DesireeIA | llama.cpp | DesireeIA faster by |
+**DesireeIA vs llama.cpp on the same laptop** — same GGUF files, same GPU, llama.cpp `bbc3aab` built with CUDA and run through its own
+`llama-bench` (`-ngl 99 -fa 1`). Both engines at working temperature, alternated, random tokens; DesireeIA is the mean of two or three
+sessions of at least 8 runs before and after llama.cpp, which gets its best result between `-ub 512` and `-ub 2048`. The table lists the tests where
+DesireeIA is ahead.
+
+| Model | Test | DesireeIA 0.5.0 | llama.cpp | DesireeIA faster by |
 |---|---|---:|---:|---:|
-| Qwen2.5-Coder 3B Q8_0 | Prefill 512 | **3035** | 2989 | **+1.5%** |
-| Qwen2.5-Coder 3B Q8_0 | Prefill 2048 | **3133** | 2766 | **+13.3%** |
-| Qwen2.5-Coder 3B Q8_0 | Prefill 8192 | **3024** | 2856 | **+5.9%** |
-| Qwen2.5-Coder 3B Q8_0 | Generation | **49.7** | 48.1 | **+3.3%** |
-| Gemma 3 4B Q4_K_M | Prefill 512 | **2637** | 2634 | **+0.1%** |
-| Gemma 3 4B Q4_K_M | Prefill 2048 | **2624** | 2489 | **+5.4%** |
-| Gemma 3 4B Q4_K_M | Prefill 8192 | **2747** | 2733 | **+0.5%** |
-| Gemma 3 4B Q4_K_M | Generation | **59.5** | 56.5 | **+5.4%** |
-| MiniCPM5 2B Q8_0 | Prefill 512 | **4092** | 4002 | **+2.3%** |
-| MiniCPM5 2B Q8_0 | Prefill 2048 | **4007** | 3722 | **+7.7%** |
-| MiniCPM5 2B Q8_0 | Prefill 8192 | **3670** | 3547 | **+3.5%** |
-| MiniCPM5 2B Q8_0 | Generation | **65.6** | 63.1 | **+4.0%** |
+| MiniCPM5 2B Q8_0 | Prefill 8192 | **3961** | 3090 | **+28%** |
+| Qwen2.5-Coder 3B Q8_0 | Prefill 8192 | **3270** | 2670 | **+22%** |
+| OLMoE 1B-7B Q4_K_M (MoE) | Prefill 2048 | **6042** | 4968 | **+22%** |
+| Spark-X2.5 4B Q4_K_M | Prefill 8192 | **2498** | 2062 | **+21%** |
+| Spark-X2.5 4B Q4_K_M | Prefill 2048 | **2469** | 2077 | **+19%** |
+| Qwen2.5-Coder 3B Q8_0 | Prefill 2048 | **3424** | 2959 | **+16%** |
+| Gemma 3 4B Q4_K_M | Prefill 8192 | **3081** | 2673 | **+15%** |
+| MiniCPM5 2B Q8_0 | Prefill 2048 | **4338** | 3790 | **+14%** |
+| Spark-X2.5 4B Q4_K_M | Prefill 512 | **2334** | 2057 | **+13%** |
+| Gemma 3 4B Q4_K_M | Prefill 2048 | **2960** | 2655 | **+11%** |
+| Qwen2.5-Coder 3B Q8_0 | Prefill 512 | **3272** | 3040 | **+8%** |
+| Gemma 3 4B Q4_K_M | Prefill 512 | **2765** | 2658 | **+4%** |
+| OLMoE 1B-7B Q4_K_M (MoE) | Prefill 512 | **4478** | 4328 | **+3%** |
 
-On the same power budget DesireeIA also does more work per watt: on Gemma 3
-4B at 8192 tokens it processed 75 tokens per joule of GPU energy against
-llama.cpp's 69, which on a power-capped laptop GPU is what decides sustained
-speed and battery life.
+**Going back to a prompt** (prefix store with room for it — time to the first token of the second visit):
 
-**CPU only** (no GPU used — the path every Mac and non-NVIDIA PC takes):
+| Model | Prompt | Live session only | Prefix store | Faster by |
+|---|---|---:|---:|---:|
+| Spark-X2.5 4B | 1,169 tokens | 550 ms | **32 ms** | 17x |
+| Spark-X2.5 4B | 7,629 tokens | 3,260 ms | **50 ms** | 65x |
+| Gemma 3 4B | 7,629 tokens | 3,008 ms | **50 ms** | 60x |
+| Qwen2.5-Coder 3B | 7,629 tokens | 2,428 ms | **57 ms** | 43x |
+| MiniCPM5 2B | 7,629 tokens | 2,000 ms | **51 ms** | 39x |
 
-| Model | Prefill 512 (tok/s) | Generation (tok/s) |
+A stored prompt of this length takes up to about 600 MB with these models, so give the store more than that.
+
+**Long contexts** (prefix store off):
+
+| Model | Context | Prefill | Decode |
+|---|---:|---:|---:|
+| Spark-X2.5 4B | 1,932 tokens | 869 ms (2,220 tok/s) | 53.2 tok/s |
+| Spark-X2.5 4B | 7,632 tokens | 3,316 ms (2,300 tok/s) | 48.7 tok/s |
+| MiniCPM5 2B | 1,824 tokens | 466 ms (3,920 tok/s) | 60.8 tok/s |
+| MiniCPM5 2B | 7,224 tokens | 1,875 ms (3,850 tok/s) | 52.6 tok/s |
+| Qwen2.5-Coder 3B | 7,245 tokens | 2,462 ms (2,940 tok/s) | 42.5 tok/s |
+
+**CPU only** (no GPU used — the path every Mac and non-NVIDIA PC takes), 35 seconds of rest between runs:
+
+| Model | Prefill, 500 tokens (tok/s) | Generation (tok/s) |
 |---|---:|---:|
-| Spark-X2.5 4B Q4_K_M | 89 | 17 |
-| Gemma 3 4B Q4_K_M | 106 | 18 |
-| Qwen2.5-Coder 3B Q8_0 | 134 | 13 |
-| MiniCPM5 2B Q8_0 | 184 | 16 |
+| Spark-X2.5 4B Q4_K_M | 134 | 16.5 |
+| Gemma 3 4B Q4_K_M | 161 | 17.4 |
+| Qwen2.5-Coder 3B Q8_0 | 215 | 11.8 |
+| MiniCPM5 2B Q8_0 | 300 | 15.3 |
 
-Output is checked against the previous engine path on every change: the
-answers either match token for token or differ only where two next tokens
-are near-tied (both continuations fluent and correct). A restored session
-produces exactly the same answer as a full prefill.
+Output is checked against the previous engine path on every change: the answers either match token for token or differ only where two next
+tokens are near-tied. A restored session produces exactly the same answer as a full prefill.
 
 ## Python server (OpenAI-compatible API + web UI)
 

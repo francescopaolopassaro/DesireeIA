@@ -630,8 +630,9 @@ private:
     // has a shape the device layer does not cover. See dense_forward.cpp.
     // all_rows: the caller needs every row of x back (all logits), not
     // only the last one.
+    // ids: the tokens, when x is empty and the device reads the embeddings itself.
     bool prefill_cuda_layers(ModelReader& rd, std::vector<float>& x, uint32_t col0, size_t n_tokens,
-                             bool all_rows);
+                             bool all_rows, const int32_t* ids = nullptr);
 #endif
 
     // Stores one position's freshly computed K and V (kv_dim floats each,
@@ -793,6 +794,7 @@ private:
     std::vector<uint8_t> kv_is_local_;
     std::vector<size_t> kv_start_;  // byte start of each layer's region (n_layers + 1 entries)
     static constexpr size_t kKvBlock = 1024;       // tokens per forward block when the cache is windowed
+    bool more_blocks_ = false;                      // the block running is not the last of its prompt: nobody reads its logits
     size_t kv_pos_bytes_() const { return (size_t) cfg_.n_head_kv * kv_q_row_bytes_; }
     size_t kv_layer_cap_(uint32_t l) const { return (kv_windowed_ && kv_is_local_[l]) ? kv_local_cap_ : cache_capacity_; }
     bool reserve_device_kv_(size_t bytes);
@@ -819,6 +821,18 @@ private:
     std::vector<uint8_t> probe_src_;         // per layer: 0 nothing, 1 CPU buffer, 2 device buffer
     bool probe_gpu_ = false;                 // the device probe is configured (quantized KV cache on CUDA)
     void probe_configure_();
+
+    // A mixture of experts of the usual shape runs whole on the device, on the engine written for Qwen4: attention, router
+    // and resident experts there, the others on the CPU or through the bus. That engine then owns the key/value cache.
+    // Whatever it does not do (the attention probe, LoRA) takes the cache back here and goes on with the code of step().
+    struct HyDev* moe_dev_ = nullptr;
+    bool moe_refused_ = false;               // this model does not have the shape, or did not fit
+    bool moe_ready_(ModelReader& rd);
+    void moe_open_(ModelReader& rd);
+    void moe_leave_(bool keep_cache);
+    bool moe_step_(const std::vector<float>& x, size_t n, std::vector<float>& last, std::vector<float>* all);
+    bool moe_export_(size_t n, std::vector<uint8_t>& k, std::vector<uint8_t>& v);
+    bool moe_import_(size_t n, const uint8_t* k, const uint8_t* v, size_t src_n);
 
     // Q8_0-quantized KV cache, used instead of k_cache_/v_cache_ when
     // kv_quantized_ is set (see open()'s kv_quantized parameter). Roughly

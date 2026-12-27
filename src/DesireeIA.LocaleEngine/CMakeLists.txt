@@ -58,6 +58,7 @@ add_library(DesireeIALocaleEngine SHARED
     src/models/ssm_forward.cpp
     src/models/hybrid_forward.cpp
     src/models/expert_tier.cpp
+    src/models/dense_experts.cpp
     src/models/dsv4_forward.cpp
     src/models/gemma4_forward.cpp
     src/models/bert_forward.cpp
