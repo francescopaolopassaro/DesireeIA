@@ -58,6 +58,8 @@ void parallel_units(size_t units, Fn&& fn) {
 using LogFn = std::function<void(int32_t, const char*)>;
 
 desireeia_error probe_hardware(desireeia_hw_info& out);
+// The most this board and this system can move over PCIe together, in GB/s, as the driver declares it; 0 when unknown.
+double nvidia_link_speed(const char* pci_bus_id);
 desireeia_plan build_plan(const desireeia_hw_info& hw, const std::string& model_path);
 
 // Applies DESIREEIA_SSD_TIER=off|auto|always to `mode`, returning true when

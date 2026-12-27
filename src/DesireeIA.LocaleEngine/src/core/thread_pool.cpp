@@ -3,6 +3,14 @@
 // Licensed under the MIT License - see LICENSE.
 
 #include "thread_pool.h"
+#include <algorithm>
+#include <cstdlib>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include "profile.h"
 #include <algorithm>
 #include <chrono>
@@ -25,6 +33,64 @@ static inline void desireeia_cpu_relax() {
     std::this_thread::yield();
 #endif
 }
+
+#if defined(_WIN32)
+namespace {
+// Of one group of processors, those alone on their core that share the largest last-level cache. None when there are fewer
+// than two, or when every core is like that: then there is no neighbour to avoid.
+KAFFINITY find_quiet(WORD group) {
+    auto each = [](LOGICAL_PROCESSOR_RELATIONSHIP what, auto&& fn) {
+        DWORD bytes = 0;
+        GetLogicalProcessorInformationEx(what, nullptr, &bytes);
+        std::vector<unsigned char> buf(bytes);
+        if (!bytes || !GetLogicalProcessorInformationEx(what, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &bytes)) return;
+        for (DWORD at = 0; at < bytes;) {
+            const auto* one = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + at);
+            if (!one->Size) return;
+            fn(*one);
+            at += one->Size;
+        }
+    };
+    auto count = [](KAFFINITY m) { int n = 0; for (; m; m &= m - 1) ++n; return n; };
+    KAFFINITY alone = 0, shared = 0, cache = 0;
+    each(RelationProcessorCore, [&](const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX& r) {
+        const GROUP_AFFINITY& m = r.Processor.GroupMask[0];
+        if (m.Group == group) (count(m.Mask) == 1 ? alone : shared) |= m.Mask;
+    });
+    each(RelationCache, [&](const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX& r) {
+        const GROUP_AFFINITY& m = r.Cache.GroupMask;
+        if (r.Cache.Level == 3 && m.Group == group && count(m.Mask) > count(cache)) cache = m.Mask;
+    });
+    const KAFFINITY quiet = alone & cache;
+    return shared && count(quiet) >= 2 ? quiet : 0;
+}
+} // namespace
+
+QuietCore::QuietCore(bool wanted) {
+    static const char* const off = std::getenv("DESIREEIA_NO_QUIET_CORE");
+    if (!wanted || (off && off[0] != '0')) return;
+    GROUP_AFFINITY now{};
+    if (!GetThreadGroupAffinity(GetCurrentThread(), &now)) return;
+    static const WORD group = now.Group;
+    static const KAFFINITY quiet = find_quiet(group);
+    if (now.Group != group || !(now.Mask & quiet)) return;
+    group_ = now.Group;
+    before_ = now.Mask;
+    now.Mask &= quiet;
+    moved_ = SetThreadGroupAffinity(GetCurrentThread(), &now, nullptr) != 0;
+}
+
+QuietCore::~QuietCore() {
+    if (!moved_) return;
+    GROUP_AFFINITY back{};
+    back.Group = group_;
+    back.Mask = (KAFFINITY) before_;
+    SetThreadGroupAffinity(GetCurrentThread(), &back, nullptr);
+}
+#else
+QuietCore::QuietCore(bool) {}
+QuietCore::~QuietCore() {}
+#endif
 
 size_t& ThreadPool::desired_threads() {
     static size_t v = 0; // 0 = not configured, use the hardware default

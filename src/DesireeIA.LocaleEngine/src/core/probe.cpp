@@ -207,6 +207,41 @@ void detect_gpu(desireeia_hw_info& out) {
 
 }
 
+double nvidia_link_speed(const char* pci_bus_id) {
+#if defined(__APPLE__)
+    (void) pci_bus_id;
+    return 0.0;
+#else
+#if defined(_WIN32)
+    HMODULE lib = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto find = [&](const char* name) { return reinterpret_cast<void*>(GetProcAddress(lib, name)); };
+    auto close = [&] { FreeLibrary(lib); };
+#else
+    void* lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
+    auto find = [&](const char* name) { return dlsym(lib, name); };
+    auto close = [&] { dlclose(lib); };
+#endif
+    if (!lib) return 0.0;
+    using Call = int (*)();
+    using ByBus = int (*)(const char*, void**);
+    using Get = int (*)(void*, unsigned*);
+    const auto init = reinterpret_cast<Call>(find("nvmlInit_v2")), done = reinterpret_cast<Call>(find("nvmlShutdown"));
+    const auto by_bus = reinterpret_cast<ByBus>(find("nvmlDeviceGetHandleByPciBusId_v2"));
+    const auto gen_of = reinterpret_cast<Get>(find("nvmlDeviceGetMaxPcieLinkGeneration"));
+    const auto width_of = reinterpret_cast<Get>(find("nvmlDeviceGetMaxPcieLinkWidth"));
+    double speed = 0.0;
+    if (init && done && by_bus && gen_of && width_of && init() == 0) {
+        void* board = nullptr;
+        unsigned gen = 0, width = 0;
+        if (by_bus(pci_bus_id, &board) == 0 && gen_of(board, &gen) == 0 && width_of(board, &width) == 0 && gen >= 1 && gen <= 8)
+            speed = 0.25 * (double) (1u << (gen - 1)) * (double) width;   // a lane of the first generation: 0.25 GB/s
+        done();
+    }
+    close();
+    return speed;
+#endif
+}
+
 desireeia_error probe_hardware(desireeia_hw_info& out) {
     std::memset(&out, 0, sizeof(out));
 

@@ -22,7 +22,13 @@
   pass, its weights could be written over those of the other. The less VRAM for experts, the more often it happened.
 - Qwen4 prompts on the GPU: the mixes of the four streams run as fused kernels that keep the wide values out of memory
   (`DESIREEIA_CUDA_NO_STREAM_MIX=1` goes back), and the experts in IQ3_XXS, IQ3_S, IQ4_XS and Q4_K are unpacked in registers.
-  On an RTX 1000 Ada, prompts of 2,048 tokens went from 980 to 1,072 tokens/s and of 512 from 703 to about 740.
+- Qwen4 prompts on the GPU: the experts cross the bus in pieces of 4 MB instead of 32, so the GPU starts on the first ones
+  while the others travel; buffers that a block of up to 512 tokens leaves free hold experts; only the rows the CPU worked
+  on come back from it, and its inputs leave while the GPU goes on.
+- The split of the experts between CPU and GPU follows the machine: at load the engine asks the driver for the speed of
+  the PCIe link and times the CPU on real experts (`DESIREEIA_EXPERT_LOG=1` prints it, `DESIREEIA_NO_PACE=1` keeps the fixed values). Only tried on one PC so far.
+- Windows, processors with cores of two kinds: during a prompt block the thread that feeds the GPU stays on a core it does
+  not share with a worker (`DESIREEIA_NO_QUIET_CORE=1` turns it off). Before, one start in three was about 10% slower.
 - Q6_K matrices multiplied by several tokens on the GPU: the weights are read 16 bytes at a time instead of 2, and up to 12
   tokens share a read. The output head of Qwen4 takes 3 ms for 12 tokens instead of 13; copied text with guesses is about
   19% faster. Same results.

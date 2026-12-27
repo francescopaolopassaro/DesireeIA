@@ -34,6 +34,9 @@
 #include <cstring>
 #include <deque>
 #include <future>
+#include <chrono>
+#include <cmath>
+#include <atomic>
 #include <numeric>
 #include <vector>
 #include <unordered_map>

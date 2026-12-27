@@ -24,6 +24,23 @@ namespace desireeia {
 #endif
 #endif
 
+// The thread that hands the work of a block to the device does little, but the device waits whenever it is late: next to a
+// worker of the pool on the same physical core it loses a tenth of a prompt. Where some cores run one thread only and
+// share the last-level cache with the others, it stays on those for as long as this object lives, within the affinity the
+// program gave it, which comes back at the end. Elsewhere, and on other systems than Windows, it does nothing.
+// DESIREEIA_NO_QUIET_CORE=1 turns it off.
+class DESIREEIA_INTERNAL QuietCore {
+public:
+    explicit QuietCore(bool wanted);
+    ~QuietCore();
+    QuietCore(const QuietCore&) = delete;
+    QuietCore& operator=(const QuietCore&) = delete;
+private:
+    unsigned long long before_ = 0;
+    unsigned short group_ = 0;
+    bool moved_ = false;
+};
+
 // Persistent thread pool for matmul kernels: threads are created once and
 // reused for the whole process lifetime, instead of spawning/joining on
 // every matmul call.
