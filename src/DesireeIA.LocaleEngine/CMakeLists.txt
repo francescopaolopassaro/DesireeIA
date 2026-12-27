@@ -20,10 +20,10 @@ option(DESIREEIA_ENABLE_CUDA "Build the CUDA backend" OFF)
 # "native", i.e. only the GPU of the machine that ran the build: the packaged
 # DLL then worked on that one card and failed with "no kernel image is
 # available" on every other NVIDIA generation. The list covers what CUDA 13
-# supports - Turing (75), Ampere (80, 86), Ada (89), Hopper (90) - and the
+# supports - Turing (75), Ampere (80, which every Ampere GPU runs, 86 included), Ada (89), Hopper (90) - and the
 # plain "90" also embeds PTX, which newer GPUs compile at load time.
 # -DDESIREEIA_CUDA_ARCH=native keeps the fast single-GPU build for local work.
-set(DESIREEIA_CUDA_ARCH "75-real;80-real;86-real;89-real;90" CACHE STRING
+set(DESIREEIA_CUDA_ARCH "75-real;80-real;89-real;90" CACHE STRING
     "CUDA architectures to build (release: every supported generation; dev: native)")
 if(DESIREEIA_ENABLE_CUDA)
     enable_language(CUDA)
@@ -101,7 +101,8 @@ target_link_libraries(DesireeIALocaleEngine PRIVATE brotlienc brotlidec brotlico
 
 if(DESIREEIA_ENABLE_CUDA)
     target_sources(DesireeIALocaleEngine PRIVATE src/cuda/backend_cuda.cu src/cuda/encoder_cuda.cu)
-    set_target_properties(DesireeIALocaleEngine PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
+    # The two .cu files share no device code: compiled whole, the library does not carry a second, linkable copy of every kernel.
+    set_target_properties(DesireeIALocaleEngine PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
     # Linux carries the CUDA runtime inside the library: nothing to install or to
     # ship beside it, and it still loads on a machine without an NVIDIA driver.
     if(WIN32)
@@ -111,6 +112,10 @@ if(DESIREEIA_ENABLE_CUDA)
         target_link_libraries(DesireeIALocaleEngine PRIVATE CUDA::cudart_static)
     endif()
     target_compile_definitions(DesireeIALocaleEngine PRIVATE DESIREEIA_CUDA_ENABLED)
+    # The kernels of all those GPU generations packed as small as nvcc can: about a tenth of the size, unpacked by the driver at load.
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+        target_compile_options(DesireeIALocaleEngine PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-compress-mode=size>)
+    endif()
 endif()
 
 target_include_directories(DesireeIALocaleEngine PUBLIC include)

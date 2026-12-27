@@ -911,7 +911,7 @@ struct HyDev {
         size_t wide = std::max({(size_t) c.n_ff, channels() + (c.streams ? c.inner : 0), (size_t) c.n_head * c.head_dim * 2, flat,
                                       (size_t) c.n_expert});
         // Every (token, expert) pair of a block has a row of its own in w1 and w2, and half of them in w3 and in w4.
-        const size_t pairs = c.plain ? (size_t) c.n_used * std::max(c.n_ff_expert, (c.n_embd + 1) / 2) : 0;
+        const size_t pairs = c.plain ? ((size_t) c.n_used * std::max(c.n_ff_expert, (c.n_embd + 1) / 2) + (slim ? 1 : 0)) / (slim ? 2 : 1) : 0;
         wide = std::max(wide, pairs);
         max_cols = std::max({(size_t) c.n_ff, (size_t) c.n_ff_expert * (c.plain ? 1 : 0), (size_t) c.inner, (size_t) c.n_head * c.head_dim, (size_t) c.n_embd, flat, (size_t) c.mix_rank});
         auto al = [&](float** p, size_t cells) { return cudaMalloc(p, cells * sizeof(float)) == cudaSuccess; };
@@ -925,6 +925,7 @@ struct HyDev {
         return true;
     }
     size_t wide_cells = 0;                            // floats in each of w1 to w5
+    bool slim = false;                                // the products of the experts are all FP16: half the room
 
     bool reserve_kv(size_t positions, size_t used, cudaStream_t s) {
         if (positions <= kv_cap) return true;

@@ -9271,7 +9271,7 @@ int cuda_layer_forward_batch(const CudaLayerBatchArgs& a) {
     ScopedTimer prof_t(profile_counters().ns_cuda_attn);
     profile_counters().calls_cuda_attn.fetch_add(a.n_tok, std::memory_order_relaxed);
 
-    const uint32_t n_tok = a.n_tok;
+    uint32_t n_tok = a.n_tok;
     const uint32_t nblk = a.head_dim / 32;
     const size_t kv_row_bytes = (size_t) nblk * 34;
     const size_t pos_bytes = (size_t) a.n_head_kv * kv_row_bytes;
@@ -9385,7 +9385,7 @@ int cuda_layer_forward_batch(const CudaLayerBatchArgs& a) {
     };
     // Every consumer of a norm on the FP16 tensor cores: the norm writes
     // their FP16 input itself.
-    const uint32_t m_pad16 = (n_tok + kGemmBM - 1) / kGemmBM * kGemmBM;
+    uint32_t m_pad16 = (n_tok + kGemmBM - 1) / kGemmBM * kGemmBM;
     static const bool norm_f16 = std::getenv("DESIREEIA_CUDA_NO_NORM_F16") == nullptr;
     auto f16_slot = [](int slot) { return norm_f16 && g_tc.ready[slot] && !g_tc.is_i8[slot]; };
     auto f16_input = [&](size_t cols) {
@@ -9495,6 +9495,20 @@ int cuda_layer_forward_batch(const CudaLayerBatchArgs& a) {
         s.k, g_scratch.d_kcache + a.kv_layer_off, s.v, g_scratch.d_vcache + a.kv_layer_off,
         a.head_dim, kv_row_bytes, kvgrid, pos_bytes, a.kv_dim, a.pos0);
 
+    // The rows somebody still reads, in whole tiles of the products: the others have left all they had to, in the cache.
+    const float *q_in = s.q, *gate_in = s.gatev;
+    uint32_t pos0 = a.pos0;
+    const bool over = a.tail == 2;
+    if (a.tail == 1 && n_tok > (uint32_t) kGemmBM) {
+        const uint32_t skip = n_tok - (uint32_t) kGemmBM;
+        q_in += (size_t) skip * a.q_dim;
+        gate_in += (size_t) skip * a.n_head;
+        x += (size_t) skip * a.n_embd;
+        pos0 += skip;
+        n_tok = (uint32_t) kGemmBM;
+        m_pad16 = n_tok;
+    }
+    if (!over) {
     __half* attn_out_h = nullptr;         // set when the attention writes the O input in FP16
     {
         static const bool tiled = std::getenv("DESIREEIA_CUDA_NO_TILED_ATTN") == nullptr;
@@ -9520,7 +9534,7 @@ int cuda_layer_forward_batch(const CudaLayerBatchArgs& a) {
         bool fa16_ready = false;
         {
             if (kh) {
-                kv16_up_to(a.pos0 + n_tok);
+                kv16_up_to(pos0 + n_tok);
                 const float q_scale = inv_d * 1.4426950408889634f;
                 // The output projection on the stored-block FP16 kernel takes the
                 // attention output as FP16: written directly (a weighted mean of
@@ -9529,49 +9543,49 @@ int cuda_layer_forward_batch(const CudaLayerBatchArgs& a) {
                 static const bool attn_h = std::getenv("DESIREEIA_CUDA_NO_ATTN_F16_OUT") == nullptr;
                 if (attn_h && !a.wag_qs && g_tc.ready[kO] && g_tc.w_hkq[kO] && f16_input(a.q_dim)) attn_out_h = g_tc.a;
                 switch (a.head_dim) {
-                    case 64:  fa16_ready = attention_prefill_fa16_launch<64>(s.q, kh, vh, s.attn, hpk, a.n_head_kv, (uint32_t) a.q_dim, a.pos0, n_tok, a.n_swa, q_scale, stream, attn_out_h); break;
-                    case 128: fa16_ready = attention_prefill_fa16_launch<128>(s.q, kh, vh, s.attn, hpk, a.n_head_kv, (uint32_t) a.q_dim, a.pos0, n_tok, a.n_swa, q_scale, stream, attn_out_h); break;
-                    default:  fa16_ready = attention_prefill_fa16_launch<256>(s.q, kh, vh, s.attn, hpk, a.n_head_kv, (uint32_t) a.q_dim, a.pos0, n_tok, a.n_swa, q_scale, stream, attn_out_h); break;
+                    case 64:  fa16_ready = attention_prefill_fa16_launch<64>(q_in, kh, vh, s.attn, hpk, a.n_head_kv, (uint32_t) a.q_dim, pos0, n_tok, a.n_swa, q_scale, stream, attn_out_h); break;
+                    case 128: fa16_ready = attention_prefill_fa16_launch<128>(q_in, kh, vh, s.attn, hpk, a.n_head_kv, (uint32_t) a.q_dim, pos0, n_tok, a.n_swa, q_scale, stream, attn_out_h); break;
+                    default:  fa16_ready = attention_prefill_fa16_launch<256>(q_in, kh, vh, s.attn, hpk, a.n_head_kv, (uint32_t) a.q_dim, pos0, n_tok, a.n_swa, q_scale, stream, attn_out_h); break;
                 }
                 if (!fa16_ready) attn_out_h = nullptr;
             }
         }
         if (fa16_ready) {
             // single-pass kernel on the FP16 K/V ran
-        } else if (attention_prefill_fa(s.q, g_scratch.d_kcache, g_scratch.d_vcache, s.attn, a.head_dim, hpk,
+        } else if (attention_prefill_fa(q_in, g_scratch.d_kcache, g_scratch.d_vcache, s.attn, a.head_dim, hpk,
                                  a.n_head_kv, (uint32_t) a.q_dim, kv_row_bytes, pos_bytes, a.kv_layer_off,
-                                 a.pos0, n_tok, a.n_swa, inv_d, stream)) {
+                                 pos0, n_tok, a.n_swa, inv_d, stream)) {
             // single-pass kernel ran
         } else if (gqa_attn && gqa_smem_granted == 1 && a.head_dim % 32 == 0 && a.head_dim <= 256 &&
             hpk > 0 && hpk <= (uint32_t) kGqaRows && kGqaRows % hpk == 0) {
             const uint32_t tpb = kGqaRows / hpk;
             attention_prefill_gqa_kernel<<<dim3(a.n_head_kv, (n_tok + tpb - 1) / tpb), 256,
                                            attention_prefill_gqa_smem(a.head_dim), stream>>>(
-                s.q, g_scratch.d_kcache, g_scratch.d_vcache, s.attn,
+                q_in, g_scratch.d_kcache, g_scratch.d_vcache, s.attn,
                 a.head_dim, hpk, (uint32_t) a.q_dim, kv_row_bytes, pos_bytes, a.kv_layer_off,
-                a.pos0, n_tok, a.n_swa, inv_d);
+                pos0, n_tok, a.n_swa, inv_d);
         } else if (tc_attn && tc_smem_granted == 1 && a.head_dim % 16 == 0 && a.head_dim <= 256 &&
             tc_smem <= attention_prefill_smem_cap()) {
             attention_prefill_tc_kernel<<<dim3(a.n_head, (n_tok + kTcaQ - 1) / kTcaQ), 128, tc_smem, stream>>>(
-                s.q, g_scratch.d_kcache, g_scratch.d_vcache, s.attn,
+                q_in, g_scratch.d_kcache, g_scratch.d_vcache, s.attn,
                 a.head_dim, a.heads_per_kv, (uint32_t) a.q_dim, kv_row_bytes, pos_bytes, a.kv_layer_off,
-                a.pos0, n_tok, a.n_swa, inv_d);
+                pos0, n_tok, a.n_swa, inv_d);
         } else if (tiled && a.head_dim <= 256) {
             attention_prefill_q8_kernel<<<dim3(a.n_head, (n_tok + kFaTQ - 1) / kFaTQ), 256,
                                           attention_prefill_smem(a.head_dim), stream>>>(
-                s.q, g_scratch.d_kcache, g_scratch.d_vcache, s.attn,
+                q_in, g_scratch.d_kcache, g_scratch.d_vcache, s.attn,
                 a.head_dim, a.heads_per_kv, (uint32_t) a.q_dim, kv_row_bytes, pos_bytes, a.kv_layer_off,
-                a.pos0, n_tok, a.n_swa, inv_d);
+                pos0, n_tok, a.n_swa, inv_d);
         } else {
             attention_batch_kernel_q8<<<dim3(a.n_head, n_tok), athr, 2 * athr * sizeof(float), stream>>>(
-                s.q, g_scratch.d_kcache, g_scratch.d_vcache, s.attn,
+                q_in, g_scratch.d_kcache, g_scratch.d_vcache, s.attn,
                 a.head_dim, a.heads_per_kv, (uint32_t) a.q_dim, kv_row_bytes, pos_bytes, a.kv_layer_off,
-                a.pos0, a.n_swa, inv_d);
+                pos0, a.n_swa, inv_d);
         }
     }
 
     if (a.wag_qs) {
-        attn_gate_apply_kernel<<<n_tok * a.n_head, 64, 0, stream>>>(s.attn, s.gatev, a.head_dim);
+        attn_gate_apply_kernel<<<n_tok * a.n_head, 64, 0, stream>>>(s.attn, gate_in, a.head_dim);
     }
 
     // The int8 copy of the attention output only feeds the dp4a fallback of
@@ -9686,6 +9700,7 @@ int cuda_layer_forward_batch(const CudaLayerBatchArgs& a) {
             add2_kernel<<<(unsigned) ((n + nthr - 1) / nthr), nthr, 0, stream>>>(x, s.out, s.y, (uint32_t) n);
         }
     }
+    }
     if (lost) return DESIREEIA_ERR_IO;
     if (cudaGetLastError() != cudaSuccess) return DESIREEIA_ERR_IO;
 
@@ -9699,7 +9714,7 @@ int cuda_layer_forward_batch(const CudaLayerBatchArgs& a) {
     if (a.host_kcache && a.host_vcache) {
         const size_t off = a.kv_layer_off + (size_t) a.pos0 * pos_bytes;
         g_lb_mirror.push_back({ static_cast<uint8_t*>(a.host_kcache) + off,
-                                static_cast<uint8_t*>(a.host_vcache) + off, off, (size_t) n_tok * pos_bytes });
+                                static_cast<uint8_t*>(a.host_vcache) + off, off, (size_t) a.n_tok * pos_bytes });
     }
     if (a.pace) {
         if (s.paced) cudaEventSynchronize(s.paced);

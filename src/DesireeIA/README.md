@@ -24,20 +24,24 @@ A 35-billion-parameter Mixture-of-Experts model, split between GPU and CPU while
 
 | Qwen4 35B-A3B (UD-IQ3_XXS) | DesireeIA 0.5.0 | llama.cpp | DesireeIA faster by |
 |---|---:|---:|---:|
-| Reading a 2,048-token prompt | **1,134** | 520 | **2.2x** |
-| Reading a 512-token prompt | **855** | 422 | **2.0x** |
-| Writing new text | **37.4** | 17.9 | **2.1x** |
+| Writing new text | **45.1** | 17.9 | **2.5x** |
+| Reading a 2,048-token prompt | **1,226** | 520 | **2.4x** |
+| Reading a 512-token prompt | **942** | 422 | **2.2x** |
 
 | Qwen4 35B-A3B (UD-IQ3_XXS) | DesireeIA 0.5.0 | Strata | DesireeIA faster by |
 |---|---:|---:|---:|
-| Writing text that repeats the prompt | **136** | 123 | **+10%** |
-| Reading a 2,048-token prompt | **1,134** | 1,083 | **+5%** |
+| Writing new text | **45.1** | 39.3 | **+15%** |
+| Reading a 2,048-token prompt | **1,226** | 1,093 | **+12%** |
+| Writing text that repeats the prompt | **139.5** | 132 | **+6%** |
+| Reading a 512-token prompt | **942** | 885 | **+6%** |
 
 **Hardware:** a business laptop with an NVIDIA RTX 1000 Ada Laptop GPU (6 GB, 20 SMs, 35 W), Intel Core Ultra 7 155H, 32 GB RAM,
 PCIe 4.0 x8, Windows 11.
 
-**How it was measured (27 December 2026):** the tables list the tests where DesireeIA is ahead. Each figure is the median of three runs,
-with the engines alternated and 28 seconds of rest between them. llama.cpp `bbc3aab` with CUDA, its own `llama-bench`
+**How it was measured (26-27 December 2026):** the tables list the tests where DesireeIA is ahead. For DesireeIA, the median of five separate
+runs with 28 seconds of rest between them; for llama.cpp and Strata, the best result of all our sessions on the same laptop, not repeated beside
+the final DesireeIA runs. The laptop was rested, with nothing else running: when it is hot or short of RAM, our own figures drop too, by up to a
+quarter. llama.cpp `bbc3aab` with CUDA, its own `llama-bench`
 (`-ngl 99 -ncmoe 32`, writing = `tg128`). Strata `b931c30` with its converted model, `--lookup-max-t 16 --spec 2 --prefill 2048
 --vram-reserve-mib 256`. Prompt tests use new random tokens (llama.cpp: llama-bench's own prompt test); writing is greedy,
 128 tokens, and DesireeIA runs with `set_speculation(15)`. Laptop runs vary by about ±10%, so the smaller margins can change
@@ -812,6 +816,7 @@ DesireeIA was ahead in both. "After 2,048 tokens" means with that much context a
 | Model | Test | DesireeIA 0.5.0 | llama.cpp | DesireeIA faster by |
 |---|---|---:|---:|---:|
 | OLMoE 1B-7B Q4_K_M (MoE) | Generation, from the start | **200.7** | 172.1 | **+17%** |
+| OLMoE 1B-7B Q4_K_M (MoE) | Generation, after 2,048 tokens | **148** | 131 | **+13%** |
 | Spark-X2.5 4B Q4_K_M | Generation, from the start | **59.5** | 54.9 | **+8%** |
 | Gemma 3 4B Q4_K_M | Generation, after 2,048 tokens | **58.5** | 54.4 | **+8%** |
 | Gemma 3 4B Q4_K_M | Generation, from the start | **62.3** | 58.9 | **+6%** |
@@ -821,18 +826,19 @@ DesireeIA was ahead in both. "After 2,048 tokens" means with that much context a
 | Qwen2.5-Coder 3B Q8_0 | Generation, after 2,048 tokens | **48.4** | 47.6 | **+2%** |
 | Qwen2.5-Coder 3B Q8_0 | Generation, from the start | **50.5** | 49.7 | **+2%** |
 
-OLMoE: three alternated runs of 160 tokens from a short prompt, every expert on the GPU (`llama-bench -p 0 -n 160`). The table lists the tests
+OLMoE, every expert on the GPU: from the start, three alternated runs of 160 tokens (`llama-bench -p 0 -n 160`); after 2,048 tokens, our run
+against llama.cpp's best from an earlier session. The table lists the tests
 where DesireeIA is ahead.
 
 **Mixture-of-Experts models that do not fit on the GPU** — OLMoE 1B-7B Q4_K_M with only 1.8 GB of VRAM for its experts, the rest in RAM
-(`DESIREEIA_EXPERT_VRAM_MB=1800`), writing new text, 160 tokens, greedy, median of three runs on the same laptop:
+(`DESIREEIA_EXPERT_VRAM_MB=1800`), writing new text, 160 tokens, greedy, median of five starts on the same laptop:
 
 | OLMoE 1B-7B Q4_K_M, 1.8 GB of experts on the GPU | Before | DesireeIA 0.5.0 | Faster by |
 |---|---:|---:|---:|
-| Writing new text (tok/s) | 97 | **146** | **+51%** |
+| Writing new text (tok/s) | 97 | **165** | **+70%** |
 
-The GPU no longer waits for an expert to cross the bus: the CPU computes the ones that are missing, and those that earn a place in VRAM
-get there in the background, for the next token.
+The GPU no longer waits for an expert to cross the bus: it picks the experts it holds by itself and starts at once, the CPU computes the ones
+that are missing, and those that earn a place in VRAM get there in the background, for the next token.
 
 **Going back to a prompt** (prefix store with room for it — time to the first token of the second visit):
 

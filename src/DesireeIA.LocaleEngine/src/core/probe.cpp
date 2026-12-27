@@ -207,7 +207,8 @@ void detect_gpu(desireeia_hw_info& out) {
 
 }
 
-double nvidia_link_speed(const char* pci_bus_id) {
+double nvidia_link_speed(const char* pci_bus_id, double* memory) {
+    if (memory) *memory = 0.0;
 #if defined(__APPLE__)
     (void) pci_bus_id;
     return 0.0;
@@ -235,6 +236,11 @@ double nvidia_link_speed(const char* pci_bus_id) {
         unsigned gen = 0, width = 0;
         if (by_bus(pci_bus_id, &board) == 0 && gen_of(board, &gen) == 0 && width_of(board, &width) == 0 && gen >= 1 && gen <= 8)
             speed = 0.25 * (double) (1u << (gen - 1)) * (double) width;   // a lane of the first generation: 0.25 GB/s
+        const auto bits_of = reinterpret_cast<Get>(find("nvmlDeviceGetMemoryBusWidth"));
+        const auto clock_of = reinterpret_cast<int (*)(void*, int, unsigned*)>(find("nvmlDeviceGetMaxClockInfo"));
+        unsigned bits = 0, mhz = 0;
+        if (memory && board && bits_of && clock_of && bits_of(board, &bits) == 0 && clock_of(board, 2, &mhz) == 0)   // 2: the memory
+            *memory = (double) mhz * 1e6 * 2 * bits / 8 / 1e9;
         done();
     }
     close();

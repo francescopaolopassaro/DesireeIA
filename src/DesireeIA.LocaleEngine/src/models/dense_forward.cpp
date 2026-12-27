@@ -3159,6 +3159,9 @@ bool DenseForward::prefill_cuda_layers(ModelReader& rd, std::vector<float>& x,
                 a.embd_mul = cfg_.embd_mul;
             }
             if (more_blocks_ && !kv_mirror && a.download_x && !leaves) { a.download_x = 0; a.pace = 1; }
+            // Past the cache of the last layer only the row the logits come from is worth computing.
+            static const bool tail_on = std::getenv("DESIREEIA_CUDA_NO_TAIL") == nullptr;
+            if (tail_on && l + 1 == n_layers && !all_rows) a.tail = a.download_x ? 1 : 2;
             a.prepare_weights = (ci == 0) ? 1 : 0;
             if (!kv_mirror) kv_host_stale_ = true;    // the device rows are ahead from here on
             if (cuda_layer_forward_batch(a) != DESIREEIA_OK) {

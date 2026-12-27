@@ -59,7 +59,7 @@ using LogFn = std::function<void(int32_t, const char*)>;
 
 desireeia_error probe_hardware(desireeia_hw_info& out);
 // The most this board and this system can move over PCIe together, in GB/s, as the driver declares it; 0 when unknown.
-double nvidia_link_speed(const char* pci_bus_id);
+double nvidia_link_speed(const char* pci_bus_id, double* memory = nullptr);
 desireeia_plan build_plan(const desireeia_hw_info& hw, const std::string& model_path);
 
 // Applies DESIREEIA_SSD_TIER=off|auto|always to `mode`, returning true when
@@ -937,6 +937,7 @@ struct CudaLayerBatchArgs {
     const int32_t* ids;
     const void* embd_qs; const void* embd_scale; int fmt_embd; float embd_mul;
     // Last call of a block that others follow: nothing comes back. Waits for the block before, so that one is queued at most.
+    int tail;                 // the last layer, when not all of its rows are read: 1 only the last row of the block is, 2 none (0: all)
     int pace;
     // Which of up to 4 device RoPE tables this layer uses: a model that
     // alternates bases (local/global layers) builds and sends each distinct

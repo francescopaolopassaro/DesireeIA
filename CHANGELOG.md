@@ -10,8 +10,8 @@
   models and on the real 35B-A3B (UD-IQ3_XXS), text only and without its MTP block.
 - Qwen4 on a GPU smaller than the model: the dense part and the most used experts stay in VRAM, the CPU computes the
   others, and prompts stream the experts to the GPU while the CPU takes the rarely used ones. When they all fit in
-  free RAM, the experts are read in the background at load. On a 6 GB laptop GPU: prefill of 2,048 tokens about 1,100
-  tok/s, generation about 37 on new text and 135 on text that repeats the prompt (comparison in the README).
+  free RAM, the experts are read in the background at load. On a 6 GB laptop GPU: prefill of 2,048 tokens about 1,200
+  tok/s, generation about 45 on new text and 139 on text that repeats the prompt (comparison in the README).
 - Qwen4 generation: an expert that earns a place in VRAM is computed by the GPU as it arrives, instead of by the CPU first
   and copied again later; the prompt buffers hold some 300 more experts while they are idle.
 - Speculative decoding (`set_speculation`) works on Qwen4 and Qwen3.5 on the GPU, up to 15 guesses a round. When only some
@@ -59,7 +59,14 @@
   all their layers included. OLMoE 1B-7B Q4_K_M on a 6 GB laptop GPU: prompts of 2,048 tokens at about 6,000 tok/s.
   `DESIREEIA_CUDA_NO_EXPERT_ENGINE=1` goes back.
 - Mixture-of-Experts models larger than the VRAM: while writing, the GPU no longer waits for experts on the bus. The CPU computes the missing
-  ones, and those that earn a slot are copied in the background for the next token. OLMoE 1B-7B Q4_K_M with 1.8 GB for its experts: 97 -> 146 tok/s.
+  ones, and those that earn a slot are copied in the background for the next token, as many as the bus has room for: the engine works it out from
+  the speed of the bus and of the GPU memory. The GPU picks the experts it holds by itself, without waiting for the CPU. OLMoE 1B-7B Q4_K_M with
+  1.8 GB for its experts: 97 -> 165 tok/s; Qwen4 35B on a 6 GB GPU, new text: 37 -> 45 tok/s.
+- Those models, writing with guesses (`set_speculation`): the router of the next layer is asked early which experts it will want, and they are
+  sent ahead. For prompts of 256 to 1,024 tokens fewer experts are sent on a guess: Qwen4, 512 tokens, about 3% faster.
+- Prompts on the GPU: past the cache of the last layer, only the rows somebody reads are computed (`DESIREEIA_CUDA_NO_TAIL=1` goes back).
+- Mixture-of-Experts models that nearly fit: the buffers take half the room when their products are all FP16, so OLMoE 1B-7B Q4_K_M keeps every
+  expert on a 6 GB GPU with a context of 6,400 tokens too.
 - Those models, when every expert is in VRAM: during a prompt the GPU chooses the experts, groups the tokens and cuts the work itself, without
   waiting for the CPU between layers; the results of the experts stay in FP16, and the two input products of an expert run as one.
 - Prompts on the GPU, all models: the activation of the feed-forward goes to the next product in FP16 without a float copy; the norms, the
@@ -71,6 +78,8 @@
   `DESIREEIA_CUDA_NO_ATTN_WIDE=1` go back.
 - Models with a windowed cache (Gemma 3, Spark-X2.5): long prompts no longer wait while the window moves.
 - GGUF models split into several files: open the first one.
+- The Windows library went from 40 to 17 MB: the kernels are packed smaller (`-compress-mode=size`) and no longer carried twice. It now also
+  holds PTX for GPUs newer than the ones it has kernels for (such as the RTX 50 series), which the earlier builds left out; not tried on one yet.
 - Fixed: Qwen2 / Qwen3.5 tokenization differed from the reference on code, repeated spaces and punctuation.
 - New architectures on the dense engine: Qwen2-VL and Qwen3-VL (text only), Qwen3-VL MoE, MiniMax-M2, ChatGLM,
   DeepSeek, dots1, Bailing MoE 1 and 2, GLM-4 MoE, Hunyuan MoE and VL (text only), Maincoder. Verified on synthetic models only.
