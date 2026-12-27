@@ -806,6 +806,16 @@ DesireeIA is ahead.
 | Gemma 3 4B Q4_K_M | Prefill 512 | **2765** | 2658 | **+4%** |
 | OLMoE 1B-7B Q4_K_M (MoE) | Prefill 512 | **4478** | 4328 | **+3%** |
 
+**Mixture-of-Experts models that do not fit on the GPU** — OLMoE 1B-7B Q4_K_M with only 1.8 GB of VRAM for its experts, the rest in RAM
+(`DESIREEIA_EXPERT_VRAM_MB=1800`), writing new text, 160 tokens, greedy, median of three runs on the same laptop:
+
+| OLMoE 1B-7B Q4_K_M, 1.8 GB of experts on the GPU | Before | DesireeIA 0.5.0 | Faster by |
+|---|---:|---:|---:|
+| Writing new text (tok/s) | 97 | **146** | **+51%** |
+
+The GPU no longer waits for an expert to cross the bus: the CPU computes the ones that are missing, and those that earn a place in VRAM
+get there in the background, for the next token.
+
 **Going back to a prompt** (prefix store with room for it — time to the first token of the second visit):
 
 | Model | Prompt | Live session only | Prefix store | Faster by |

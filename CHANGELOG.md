@@ -58,6 +58,8 @@
 - Mixture-of-Experts models of the usual shape (OLMoE, Qwen3 MoE, GLM-4 MoE, Bailing MoE and the like) run on the GPU engine written for Qwen4,
   all their layers included. OLMoE 1B-7B Q4_K_M on a 6 GB laptop GPU: prompts of 2,048 tokens at about 6,000 tok/s.
   `DESIREEIA_CUDA_NO_EXPERT_ENGINE=1` goes back.
+- Mixture-of-Experts models larger than the VRAM: while writing, the GPU no longer waits for experts on the bus. The CPU computes the missing
+  ones, and those that earn a slot are copied in the background for the next token. OLMoE 1B-7B Q4_K_M with 1.8 GB for its experts: 97 -> 146 tok/s.
 - Those models, when every expert is in VRAM: during a prompt the GPU chooses the experts, groups the tokens and cuts the work itself, without
   waiting for the CPU between layers; the results of the experts stay in FP16, and the two input products of an expert run as one.
 - Prompts on the GPU, all models: the activation of the feed-forward goes to the next product in FP16 without a float copy; the norms, the
