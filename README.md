@@ -951,8 +951,8 @@ roughly ±10%. GPUs with more SMs scale up accordingly. Qwen4 35B has [its own t
 
 | Model | Weights | Prefill 512 | Prefill 2048 | Prefill 8192 | Generation | 8,000-token prompt, first run | Same, from a saved session |
 |---|---|---:|---:|---:|---:|---|---|
-| Spark-X2.5 4B | Q4_K_M | 2334 | 2469 | 2498 | 58.8 | **3.9 s** | **0.7 s** (load + first token) |
-| Gemma 3 4B | Q4_K_M | 2765 | 2960 | 3081 | 59.5 | **3.3 s** | **0.7 s** |
+| Spark-X2.5 4B | Q4_K_M | 2334 | 2469 | 2498 | 59.5 | **3.9 s** | **0.7 s** (load + first token) |
+| Gemma 3 4B | Q4_K_M | 2765 | 2960 | 3081 | 62.3 | **3.3 s** | **0.7 s** |
 | Qwen2.5-Coder 3B | Q8_0 | 3272 | 3424 | 3270 | 44.0 | **2.9 s** | **0.3 s** |
 | MiniCPM5 2B | Q8_0 | 4226 | 4338 | 3961 | 67.9 | **2.4 s** | **0.3 s** |
 
@@ -978,6 +978,24 @@ DesireeIA is ahead.
 | Qwen2.5-Coder 3B Q8_0 | Prefill 512 | **3272** | 3040 | **+8%** |
 | Gemma 3 4B Q4_K_M | Prefill 512 | **2765** | 2658 | **+4%** |
 | OLMoE 1B-7B Q4_K_M (MoE) | Prefill 512 | **4478** | 4328 | **+3%** |
+
+**Writing text, DesireeIA vs llama.cpp** — same setup, both engines alternated on a warm GPU; each figure is the mean of two sessions, and
+DesireeIA was ahead in both. "After 2,048 tokens" means with that much context already read. Tokens per second.
+
+| Model | Test | DesireeIA 0.5.0 | llama.cpp | DesireeIA faster by |
+|---|---|---:|---:|---:|
+| OLMoE 1B-7B Q4_K_M (MoE) | Generation, from the start | **200.7** | 172.1 | **+17%** |
+| Spark-X2.5 4B Q4_K_M | Generation, from the start | **59.5** | 54.9 | **+8%** |
+| Gemma 3 4B Q4_K_M | Generation, after 2,048 tokens | **58.5** | 54.4 | **+8%** |
+| Gemma 3 4B Q4_K_M | Generation, from the start | **62.3** | 58.9 | **+6%** |
+| Spark-X2.5 4B Q4_K_M | Generation, after 2,048 tokens | **55.7** | 53.1 | **+5%** |
+| MiniCPM5 2B Q8_0 | Generation, after 2,048 tokens | **63.5** | 61.6 | **+3%** |
+| MiniCPM5 2B Q8_0 | Generation, from the start | **67.7** | 65.9 | **+3%** |
+| Qwen2.5-Coder 3B Q8_0 | Generation, after 2,048 tokens | **48.4** | 47.6 | **+2%** |
+| Qwen2.5-Coder 3B Q8_0 | Generation, from the start | **50.5** | 49.7 | **+2%** |
+
+OLMoE: three alternated runs of 160 tokens from a short prompt, every expert on the GPU (`llama-bench -p 0 -n 160`). The table lists the tests
+where DesireeIA is ahead.
 
 **Mixture-of-Experts models that do not fit on the GPU** — OLMoE 1B-7B Q4_K_M with only 1.8 GB of VRAM for its experts, the rest in RAM
 (`DESIREEIA_EXPERT_VRAM_MB=1800`), writing new text, 160 tokens, greedy, median of three runs on the same laptop:
