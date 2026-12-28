@@ -8,9 +8,9 @@
 > - **Language models**: GGUF, CPU (AVX2/AVX-512/NEON) and CUDA, every model's own chat template,
 >   tool calls constrained at token level, JSON schema output, reasoning budget, min-p and DRY,
 >   session KV reuse, speculative decoding from the text.
-> - **Decision models** (0.4.0–0.4.1): Laya, English and multilingual, typed answers with a probability
+> - **Decision models**: Laya, English and multilingual, typed answers with a probability
 >   for every option, on the GPU or the CPU.
-> - **Platforms**: win-x64 (CPU + CUDA), linux-x64, linux-arm64 native libraries in this package.
+> - **Platforms**: win-x64 (CPU + CUDA), linux-x64 (CPU + CUDA) and linux-arm64 (CPU) native libraries in this package.
 >
 > Full notes: [CHANGELOG.md](https://github.com/francescopaolopassaro/DesireeIA/blob/main/CHANGELOG.md).
 
@@ -47,6 +47,82 @@ quarter. llama.cpp `bbc3aab` with CUDA, its own `llama-bench`
 128 tokens, and DesireeIA runs with `set_speculation(15)`. Laptop runs vary by about ±10%, so the smaller margins can change
 from one run to the next.
 
+## Install and use
+
+### Packages
+
+The engine is inside every package: nothing to compile, no CUDA Toolkit to install. An NVIDIA GPU is found and used by itself on Windows
+and Linux x64 (it needs a driver supporting CUDA 13); without one, the CPU is used.
+
+| For | Download | Where | Needs |
+|---|---|---|---|
+| .NET | `dotnet add package DesireeIA` | [NuGet](https://www.nuget.org/packages/DesireeIA) | .NET 10 |
+| Python | `pip install desireeia` | [PyPI](https://pypi.org/project/desireeia/) | Python 3.10 or newer |
+| Rust | `cargo add desireeia` | [crates.io](https://crates.io/crates/desireeia) | a Rust toolchain (edition 2021) |
+| Server and web UI | `pip install desireeia-server` | [PyPI](https://pypi.org/project/desireeia-server/) | Python 3.10 or newer |
+
+Already installed? Move to the latest version with `dotnet add package DesireeIA` (again), `pip install -U desireeia desireeia-server` or,
+for Rust, `cargo add desireeia@0.5`.
+
+| Engine in the packages | GPU |
+|---|---|
+| Windows x64 | CUDA |
+| Linux x64 (glibc 2.35 or newer) | CUDA |
+| Linux ARM64 | CPU only |
+| macOS | not included: [build it from source](#building) |
+
+### First program
+
+Put a GGUF model next to it, or write its full path.
+
+**C#**
+
+```csharp
+using DesireeIA;
+
+using var model = LocalModel.LoadAuto("model.gguf", out var config);
+await foreach (var piece in model.ChatStreamAsync([("user", "Explain black holes in two sentences.")]))
+    Console.Write(piece);
+```
+
+**Python**
+
+```python
+from desireeia import LocalModel
+
+model, config = LocalModel.load_auto("model.gguf")
+for piece in model.chat_stream([("user", "Explain black holes in two sentences.")]):
+    print(piece, end="", flush=True)
+```
+
+**Rust**
+
+```bash
+cargo new hello && cd hello
+cargo add desireeia
+```
+
+```rust
+// src/main.rs
+use desireeia::{GenerateOptions, LocalModel};
+use std::io::Write;
+
+fn main() -> desireeia::Result<()> {
+    // Picks GPU, threads and memory for your machine.
+    let (mut model, config) = LocalModel::load_auto("model.gguf", None)?;
+    let options = GenerateOptions { max_tokens: config.max_tokens, ..Default::default() };
+    model.chat_stream(&[("user", "Explain black holes in two sentences.")], &options, |piece| {
+        print!("{piece}");
+        std::io::stdout().flush().is_ok() // false stops the generation
+    })?;
+    Ok(())
+}
+```
+
+```bash
+cargo run --release
+```
+
 ## What it does
 
 DesireeIA loads quantized language models from disk and runs them entirely on local hardware — no network calls, no external services. It targets practical CPU throughput while auto-adapting its execution plan to the hardware it's running on.
@@ -80,7 +156,7 @@ DesireeIA is designed to provide high-performance AI integration tailored for pr
 
 ---
 
-## Decision models — Laya (since 0.4.0)
+## Decision models — Laya
 
 `LocalModel` also runs **decision models**: pass the folder of a [Laya](https://huggingface.co/convaiinnovations/laya) checkpoint (as downloaded from Hugging Face) instead of a GGUF file. They never generate text: you give a state and typed questions, and get a probability for every option.
 
@@ -873,6 +949,30 @@ A stored prompt of this length takes up to about 600 MB with these models, so gi
 
 Output is checked against the previous engine path on every change: the answers either match token for token or differ only where two next
 tokens are near-tied. A restored session produces exactly the same answer as a full prefill.
+
+## Rust
+
+The [`desireeia`](https://crates.io/crates/desireeia) crate wraps the whole C interface of the engine: chat and streaming, JSON schema and
+tool constraints, session and prefix caches, embeddings, decision models, vision. A complete first program is in
+[Quick start](#first-program).
+
+`cargo add desireeia` also downloads the engine for the platform you build for, as a separate crate you never name yourself, and puts it
+inside your program:
+
+| Target | Engine crate | GPU |
+|---|---|---|
+| Windows x64 | [`desireeia-native-win-x64`](https://crates.io/crates/desireeia-native-win-x64) | CUDA |
+| Linux x64 | [`desireeia-native-linux-x64`](https://crates.io/crates/desireeia-native-linux-x64) | CUDA |
+| Linux ARM64 | [`desireeia-native-linux-arm64`](https://crates.io/crates/desireeia-native-linux-arm64) | CPU only |
+
+To use an engine you built yourself (or on macOS), leave the bundled one out and say where the library is:
+
+```bash
+cargo add desireeia --no-default-features
+export DESIREEIA_NATIVE_LIB=/path/to/the/engine/library      # PowerShell: $env:DESIREEIA_NATIVE_LIB = "C:\path\to\DesireeIALocaleEngine.dll"
+```
+
+More in the [crate's guide](https://github.com/francescopaolopassaro/DesireeIA/blob/main/rust/README.md) and in the [chat example](https://github.com/francescopaolopassaro/DesireeIA/blob/main/rust/examples/chat.rs).
 
 ## Python server (OpenAI-compatible API + web UI)
 

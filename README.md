@@ -49,6 +49,32 @@ from one run to the next.
 
 ## ⚡ Quick start
 
+### Packages
+
+The engine is inside every package: nothing to compile, no CUDA Toolkit to install. An NVIDIA GPU is found and used by itself on Windows
+and Linux x64 (it needs a driver supporting CUDA 13); without one, the CPU is used.
+
+| For | Download | Where | Needs |
+|---|---|---|---|
+| .NET | `dotnet add package DesireeIA` | [NuGet](https://www.nuget.org/packages/DesireeIA) | .NET 10 |
+| Python | `pip install desireeia` | [PyPI](https://pypi.org/project/desireeia/) | Python 3.10 or newer |
+| Rust | `cargo add desireeia` | [crates.io](https://crates.io/crates/desireeia) | a Rust toolchain (edition 2021) |
+| Server and web UI | `pip install desireeia-server` | [PyPI](https://pypi.org/project/desireeia-server/) | Python 3.10 or newer |
+
+Already installed? Move to the latest version with `dotnet add package DesireeIA` (again), `pip install -U desireeia desireeia-server` or,
+for Rust, `cargo add desireeia@0.5`.
+
+| Engine in the packages | GPU |
+|---|---|
+| Windows x64 | CUDA |
+| Linux x64 (glibc 2.35 or newer) | CUDA |
+| Linux ARM64 | CPU only |
+| macOS | not included: [build it from source](#building) |
+
+### First program
+
+Put a GGUF model next to it, or write its full path.
+
 **Python**
 
 ```bash
@@ -77,15 +103,40 @@ await foreach (var piece in model.ChatStreamAsync([("user", "Explain black holes
     Console.Write(piece);
 ```
 
+**Rust**
+
+```bash
+cargo new hello && cd hello
+cargo add desireeia
+```
+
+```rust
+// src/main.rs
+use desireeia::{GenerateOptions, LocalModel};
+use std::io::Write;
+
+fn main() -> desireeia::Result<()> {
+    // Picks GPU, threads and memory for your machine.
+    let (mut model, config) = LocalModel::load_auto("model.gguf", None)?;
+    let options = GenerateOptions { max_tokens: config.max_tokens, ..Default::default() };
+    model.chat_stream(&[("user", "Explain black holes in two sentences.")], &options, |piece| {
+        print!("{piece}");
+        std::io::stdout().flush().is_ok() // false stops the generation
+    })?;
+    Ok(())
+}
+```
+
+```bash
+cargo run --release
+```
+
 **An OpenAI-compatible server with a web UI**
 
 ```bash
 pip install desireeia-server
 desireeia-server --model model.gguf --port 8080        # open http://127.0.0.1:8080
 ```
-
-**Rust**: `cargo add desireeia` ([guide](rust/README.md)). The engine is inside every package: nothing to compile, and an
-NVIDIA GPU is found and used by itself on Windows and Linux x64.
 
 ## 🚀 Why DesireeIA
 
@@ -105,7 +156,7 @@ NVIDIA GPU is found and used by itself on Windows and Linux x64.
 | 🧠 **Context memory on SSD** | Files and big tool results never enter the prompt: the model searches them and reads only the lines it needs. Edits go straight to the real file. | A 1 MB source file worth **470,000 prompt tokens** analysed and fixed by a 4B model within **5,000** |
 | 🎯 **Tool calls that cannot break** | Once the model opens a tool call, the engine lets it write only valid JSON naming a tool that exists. | Zero malformed calls in every agent run, at full speed |
 | 📜 **The right prompt format, always** | The chat template inside the model file runs natively, tool roles included. | **Byte-identical to jinja2** on 23 real templates |
-| ⚖️ **Typed decisions** | Runs [Laya](#decision-models--typed-answers-no-generated-text-040) models: a probability per option instead of text, in many languages. | About **17 ms** a decision on the GPU |
+| ⚖️ **Typed decisions** | Runs [Laya](#decision-models--typed-answers-no-generated-text) models: a probability per option instead of text, in many languages. | About **17 ms** a decision on the GPU |
 
 ---
 
@@ -174,7 +225,7 @@ Three calls that make the engine usable as a building block, not only as a chat 
 
 `desireeia-server` also honours `response_format` (`json_object` and `json_schema`) with the engine's schema constraint instead of a prompt instruction, and answers `n` > 1 (up to 8, not streamed): the prompt is prefilled once and the answers are drawn one after the other.
 
-### Decision models — typed answers, no generated text (0.4.0)
+### Decision models — typed answers, no generated text
 
 A decision model reads a *state* (an email, a ticket, a JSON record) and a list of typed *questions*, and returns a probability for every option you define. It never generates text, so there is nothing to parse and nothing to hallucinate. The engine runs [Laya](https://huggingface.co/convaiinnovations/laya) (a ModernBERT encoder with a typed decision head) from its Hugging Face folder as it is: `model.safetensors`, `tokenizer/tokenizer.json`, `encoder/config.json` and `rl_agent_config.json`. Point `--model`, `LocalModel.Load` or `LocalModel.load` at that folder, or drop the folder into the server's models directory.
 
@@ -801,7 +852,7 @@ today and why the rest are placeholders.
 | --- | --- | --- |
 | Windows x64 | `Build/dist/DesireeIA-<version>-win-x64.zip` | `desireeia-cli.exe chat model.gguf ...` |
 | Linux x64 | `Build/dist/DesireeIA-<version>-linux-x64.zip` | `./desireeia-cli chat model.gguf ...` |
-| Linux ARM64 | `Build/runtimes/linux-arm64/native` (inside the NuGet and PyPI packages) | built by `Build\build.ps1` through Docker and tested on an emulated aarch64 container; not run on real hardware |
+| Linux ARM64 | `Build/runtimes/linux-arm64/native` (inside the NuGet, PyPI and crates.io packages) | built by `Build\build.ps1` through Docker and tested on an emulated aarch64 container; not run on real hardware |
 | macOS (x64 / Apple Silicon) | not built from this environment — the `native-macos` GitHub Actions workflow builds and self-tests it on Apple hardware (never run yet), or build from source (below) | — |
 
 Building your own archives:
@@ -1049,8 +1100,27 @@ tokens are near-tied. A restored session produces exactly the same answer as a f
 
 ## Rust
 
-The [`desireeia`](https://crates.io/crates/desireeia) crate (folder [`rust/`](rust/README.md)) wraps the whole C interface of
-the engine. On Windows x64 and Linux (x64, ARM64) the engine is bundled: `cargo add desireeia` is all it takes.
+The [`desireeia`](https://crates.io/crates/desireeia) crate wraps the whole C interface of the engine: chat and streaming, JSON schema and
+tool constraints, session and prefix caches, embeddings, decision models, vision. A complete first program is in
+[Quick start](#first-program).
+
+`cargo add desireeia` also downloads the engine for the platform you build for, as a separate crate you never name yourself, and puts it
+inside your program:
+
+| Target | Engine crate | GPU |
+|---|---|---|
+| Windows x64 | [`desireeia-native-win-x64`](https://crates.io/crates/desireeia-native-win-x64) | CUDA |
+| Linux x64 | [`desireeia-native-linux-x64`](https://crates.io/crates/desireeia-native-linux-x64) | CUDA |
+| Linux ARM64 | [`desireeia-native-linux-arm64`](https://crates.io/crates/desireeia-native-linux-arm64) | CPU only |
+
+To use an engine you built yourself (or on macOS), leave the bundled one out and say where the library is:
+
+```bash
+cargo add desireeia --no-default-features
+export DESIREEIA_NATIVE_LIB=/path/to/the/engine/library      # PowerShell: $env:DESIREEIA_NATIVE_LIB = "C:\path\to\DesireeIALocaleEngine.dll"
+```
+
+More in the [crate's guide](rust/README.md) and in the [chat example](rust/examples/chat.rs).
 
 ## Python server (OpenAI-compatible API + web UI)
 
