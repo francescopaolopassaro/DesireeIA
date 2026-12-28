@@ -35,14 +35,14 @@ The usual case, with the engine inside your program (`cargo add desireeia`):
 
 ```toml
 [dependencies]
-desireeia = "0.4"
+desireeia = "0.5"
 ```
 
 Without the bundled engine (a smaller program, your own build of the engine, or macOS):
 
 ```toml
 [dependencies]
-desireeia = { version = "0.4", default-features = false }
+desireeia = { version = "0.5", default-features = false }
 ```
 
 and then point `DESIREEIA_NATIVE_LIB` to the library, or call `desireeia::load_library("path/to/library")` first.
