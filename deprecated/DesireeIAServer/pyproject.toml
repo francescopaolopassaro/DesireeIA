@@ -4,14 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "desireeia-server"
-version = "0.5.1"
-description = "OpenAI-compatible API server and web UI for the DesireeIA local LLM engine"
+version = "0.5.2"
+description = "DEPRECATED: the DesireeIA server is moving to Rust. This Python package is no longer developed."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
 authors = [
     {name = "Passaro Francesco Paolo"},
 ]
+classifiers = ["Development Status :: 7 - Inactive"]
 keywords = ["llm", "inference", "local", "desireeia", "openai", "server"]
 dependencies = [
     "desireeia>=0.5.1",

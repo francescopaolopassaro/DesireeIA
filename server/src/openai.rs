@@ -22,6 +22,7 @@ use crate::http::{sse, Body_};
 use crate::pool::{Group, Target};
 use crate::state::{lock, unix_now, App, StoredResponse};
 use crate::tools::{self, Call};
+use crate::web;
 
 type Fields = Map<String, Value>;
 
@@ -154,15 +155,30 @@ fn tool_choice(v: Option<&Value>) -> ApiResult<ToolChoice> {
 fn tool_list(b: &Fields) -> ApiResult<Vec<Value>> {
     let Some(v) = field(b, "tools") else { return Ok(Vec::new()) };
     let list = v.as_array().ok_or_else(|| ApiError::param("tools", "field 'tools' must be a list"))?;
-    for t in list {
+    let list: Vec<Value> = list.iter().filter(|t| !is_search(t)).cloned().collect();
+    for t in &list {
         if t["type"].as_str().is_some_and(|k| k != "function") {
-            return Err(ApiError::unsupported(format!("tool type {} is not supported: only functions run here", t["type"])).with("tools"));
+            return Err(ApiError::unsupported(format!("tool type {} is not supported: only functions and web search are", t["type"])).with("tools"));
         }
         if tools::function(t)["name"].as_str().is_none_or(str::is_empty) {
             return Err(ApiError::param("tools", "every tool needs a function name"));
         }
     }
-    Ok(list.clone())
+    Ok(list)
+}
+
+fn is_search(tool: &Value) -> bool {
+    tool["type"].as_str().is_some_and(|t| t.starts_with("web_search"))
+}
+
+/// Web search, asked for with `web_search_options` or with a tool of type `web_search`.
+async fn searched(app: &App, who: &Identity, b: &Fields, r: &mut Request) -> ApiResult<Vec<web::Found>> {
+    let tool = b.get("tools").and_then(Value::as_array).is_some_and(|t| t.iter().any(is_search));
+    if !tool && field(b, "web_search_options").is_none() {
+        return Ok(Vec::new());
+    }
+    app.access.admit(who)?;
+    web::ground(&app.settings().search_url, r).await
 }
 
 /// `data:image/...;base64,` only: the server does not fetch addresses chosen by a client.
@@ -243,7 +259,10 @@ fn failed(e: &ApiError) -> SseEvent {
     event(&e.body())
 }
 
-pub async fn chat(State(app): State<Arc<App>>, who: Identity, Body_(b): Body_) -> ApiResult<Response> {
+pub async fn chat(State(app): State<Arc<App>>, who: Identity, Body_(mut b): Body_) -> ApiResult<Response> {
+    if let Some(list) = b.get_mut("messages").and_then(Value::as_array_mut) {
+        crate::documents::inline(list).await?;
+    }
     let list = field(&b, "messages").and_then(Value::as_array).ok_or_else(|| ApiError::param("messages", "field 'messages' must be a non-empty list"))?;
     let mut images = Vec::new();
     let mut r = Request::new(Input::Chat(messages(list, &mut images)?));
@@ -260,6 +279,11 @@ pub async fn chat(State(app): State<Arc<App>>, who: Identity, Body_(b): Body_) -
     if let Some(on) = field(&b, "think").and_then(Value::as_bool).or(b.get("chat_template_kwargs").and_then(|k| k["enable_thinking"].as_bool())) {
         r.think = Some(on);
     }
+    if let Some(on) = &who.think {
+        r.think = Some(on.load(std::sync::atomic::Ordering::Relaxed));
+        // A whole file goes in one call.
+        r.max_tokens.get_or_insert(16384);
+    }
     let top = integer(&b, "top_logprobs")?;
     if top.is_some_and(|n| !(0..=16).contains(&n)) {
         return Err(ApiError::param("top_logprobs", "field 'top_logprobs' must be an integer from 0 to 16"));
@@ -275,6 +299,7 @@ pub async fn chat(State(app): State<Arc<App>>, who: Identity, Body_(b): Body_) -
     }
     let raw = text(&b, "reasoning_format")? == Some("none");
     let target = app.pool.resolve(text(&b, "model")?, &who)?;
+    let found = searched(&app, &who, &b, &mut r).await?;
     let (id, created) = (format!("chatcmpl-{}", random_hex(12)), unix_now());
 
     if flag(&b, "stream", false)? {
@@ -283,7 +308,7 @@ pub async fn chat(State(app): State<Arc<App>>, who: Identity, Body_(b): Body_) -
         }
         let usage = b.get("stream_options").and_then(|o| o["include_usage"].as_bool()).unwrap_or(false);
         let events = gen::start(&app, &who, &target, r).await?;
-        return Ok(sse(chat_stream(events, id, created, target.id, usage, raw)));
+        return Ok(sse(chat_stream(events, id, created, target.id, usage, raw, found)));
     }
     let mut choices = Vec::new();
     let mut total = Stats::default();
@@ -296,6 +321,9 @@ pub async fn chat(State(app): State<Arc<App>>, who: Identity, Body_(b): Body_) -
             message["content"] = json!(format!("<think>{}</think>\n\n{}", a.reasoning, a.text));
         } else if !a.reasoning.is_empty() {
             message["reasoning_content"] = json!(a.reasoning);
+        }
+        if !found.is_empty() {
+            message["annotations"] = web::annotations(&found);
         }
         if !a.calls.is_empty() {
             message["tool_calls"] = a.calls.iter().map(|(id, c)| call_json(id, c)).collect();
@@ -324,21 +352,27 @@ fn fingerprint() -> String {
     format!("desireeia-{}", desireeia::version().unwrap_or_default())
 }
 
-fn chat_stream(events: gen::Events, id: String, created: u64, model: String, usage: bool, raw: bool) -> impl futures_util::Stream<Item = SseEvent> {
+fn chat_stream(events: gen::Events, id: String, created: u64, model: String, usage: bool, raw: bool, found: Vec<web::Found>) -> impl futures_util::Stream<Item = SseEvent> {
     let chunk = move |delta: Value, finish: Value, logprobs: Value| {
         json!({ "id": id, "object": "chat.completion.chunk", "created": created, "model": model, "system_fingerprint": fingerprint(),
                 "choices": [{ "index": 0, "delta": delta, "logprobs": logprobs, "finish_reason": finish }] })
     };
     // Position in the stream: calls sent, whether a raw reasoning block is open, whether it ended.
     stream::unfold((events, 0, false, false), move |(mut events, mut calls, mut open, ended)| {
-        let chunk = chunk.clone();
+        let (chunk, found) = (chunk.clone(), found.clone());
         async move {
             if ended {
                 return None;
             }
             let null = Value::Null;
             let out = match events.next().await? {
-                Event::Started => vec![event(&chunk(json!({ "role": "assistant", "content": "" }), null.clone(), null))],
+                Event::Started => {
+                    let mut first = json!({ "role": "assistant", "content": "" });
+                    if !found.is_empty() {
+                        first["annotations"] = web::annotations(&found);
+                    }
+                    vec![event(&chunk(first, null.clone(), null))]
+                }
                 Event::Text(t, logprobs) => {
                     let t = if std::mem::take(&mut open) { format!("</think>\n\n{t}") } else { t };
                     let lp = if logprobs.is_empty() { Value::Null } else { json!({ "content": logprobs }) };
@@ -673,7 +707,10 @@ impl Response_ {
     }
 }
 
-pub async fn responses(State(app): State<Arc<App>>, who: Identity, Body_(b): Body_) -> ApiResult<Response> {
+pub async fn responses(State(app): State<Arc<App>>, who: Identity, Body_(mut b): Body_) -> ApiResult<Response> {
+    if let Some(list) = b.get_mut("input").and_then(Value::as_array_mut) {
+        crate::documents::inline(list).await?;
+    }
     if flag(&b, "background", false)? {
         return Err(ApiError::unsupported("'background' is not available: stream the answer instead").with("background"));
     }
@@ -703,6 +740,7 @@ pub async fn responses(State(app): State<Arc<App>>, who: Identity, Body_(b): Bod
     r.parallel_tools = flag(&b, "parallel_tool_calls", true)?;
     effort(b.get("reasoning").and_then(|v| v["effort"].as_str()), &mut r)?;
     let target = app.pool.resolve(text(&b, "model")?, &who)?;
+    searched(&app, &who, &b, &mut r).await?;
     let or = |k: &str, d: Value| field(&b, k).cloned().unwrap_or(d);
     let id = format!("resp_{}", random_hex(16));
     let input_items = match input {
@@ -738,6 +776,21 @@ pub async fn responses(State(app): State<Arc<App>>, who: Identity, Body_(b): Bod
         Some((stream::iter(out), (events, s)))
     });
     Ok(sse(out.flatten_()))
+}
+
+/// The tokens a request would read.
+pub async fn count_input(State(app): State<Arc<App>>, who: Identity, Body_(b): Body_) -> ApiResult<Json<Value>> {
+    let input = field(&b, "input").ok_or_else(|| ApiError::param("input", "field 'input' is required"))?;
+    let mut list = response_input(input, &mut Vec::new())?;
+    if let Some(i) = text(&b, "instructions")? {
+        list.insert(0, json!({ "role": "system", "content": i }));
+    }
+    let mut r = Request::new(Input::Chat(list));
+    r.tools = tool_list(&b)?;
+    app.access.admit(&who)?;
+    let target = app.pool.resolve(text(&b, "model")?, &who)?;
+    let n = gen::count(&app, &who, &target, r).await?;
+    Ok(Json(json!({ "object": "response.input_tokens", "input_tokens": n })))
 }
 
 struct ResponseStream {

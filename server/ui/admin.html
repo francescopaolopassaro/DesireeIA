@@ -4,14 +4,13 @@ DesireeIA
 Copyright (c) 2026 Passaro Francesco Paolo
 Licensed under the MIT License - see LICENSE.
 
-Administration pages. In the preview the machine figures come from the server
-(/admin/api/monitor); users, keys, models and tests are sample data.
+Administration pages. A text between double braces is translated by the server: see src/pages.rs.
 -->
-<html lang="it">
+<html lang="{{lang}}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DesireeIA, amministrazione</title>
+<title>{{DesireeIA administration}}</title>
 <link rel="icon" href="icon-96.png">
 <link rel="stylesheet" href="base.css">
 <style>
@@ -21,7 +20,7 @@ aside :focus-visible{outline-color:#fff}
 .brand{display:flex;gap:10px;align-items:center;padding:0 6px 18px}.brand img{display:block;width:224px;height:auto;margin:4px auto 6px}
 aside a{display:flex;gap:12px;align-items:center;min-height:46px;padding:0 12px;border-radius:10px;text-decoration:none;color:#fff}
 aside a:hover{background:#1c1c1c}aside a[aria-current=page]{background:#fff;color:#000;font-weight:600}
-aside .end{margin-top:auto}
+aside .end{margin-top:auto}.ver{margin:6px 12px 0;font-size:13px;line-height:1.35;color:#a8a8a8}
 main{overflow-y:auto;padding:28px clamp(16px,3vw,44px) 60px}
 main>*{max-width:1180px}
 h1{font-size:34px;line-height:1.1;margin:0}h2{font-size:20px;margin:36px 0 12px}
@@ -53,16 +52,23 @@ input:not(.sw):focus,select:focus{border-color:var(--key);outline:0}
 .door{background:#000;color:#fff;border-radius:18px;padding:24px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:18px;align-items:center}
 .door h2{margin:0 0 6px;font-size:24px}.door p{margin:0;color:#c9c9c9;max-width:62ch}.door .line{justify-content:flex-end}
 .door .b{background:#fff;color:#000}.door .b.q{background:none;color:#fff;border-color:#666}.door select{background:#000;color:#fff;border-color:#666}
-.door.open{background:var(--hot);color:light-dark(#fff,#000)}.door.open p{color:inherit}.door code{font:600 17px "Cascadia Code",Consolas,monospace;overflow-wrap:anywhere}
-.tips{margin:0;padding:0;list-style:none}.tips li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 18px;padding:14px 0;border-bottom:1px solid var(--line)}.tips span{color:var(--dim);grid-column:1}.tips b+em{font-style:normal;font-weight:600;white-space:nowrap}
+.door p+p{margin-top:12px}.door code{font:600 17px "Cascadia Code",Consolas,monospace;overflow-wrap:anywhere}
 .log{background:#111;color:#e9e9e9;border-radius:14px;padding:16px;font:14.5px/1.75 "Cascadia Code",Consolas,monospace;overflow-x:auto;white-space:pre}
 .log .w{color:#ff9a78}
 dialog{border:0;border-radius:18px;padding:24px;background:var(--bg);color:var(--ink);width:min(560px,94vw)}dialog::backdrop{background:#000a}dialog h2{margin:0 0 16px}dialog .line{justify-content:flex-end;margin-top:22px}
 .mark{font-size:14px;color:var(--dim);margin:0 0 18px}
+.key{display:flex;gap:20px;margin:0 0 14px;color:var(--dim)}.key span{display:flex;gap:8px;align-items:center}.key i{width:14px;height:14px;border-radius:4px}
+.gpu{background:var(--ink)}.ram{background:var(--dim)}.ssd{background:var(--hot)}
+.place{margin:0 0 26px}.place>p{display:flex;justify-content:space-between;gap:14px;flex-wrap:wrap;margin:0 0 8px}.place>p span{color:var(--dim)}
+.bar3{display:flex;gap:3px;height:30px;border-radius:9px;overflow:hidden;background:var(--soft)}
+dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px 20px;margin:12px 0 0}dt{font-size:14px;color:var(--dim)}dd{margin:0;font-weight:600}
+.pull{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px;align-items:center}.bad{color:var(--red)}
+fieldset.f{border:0;padding:0;margin:0}.ck{display:flex;gap:10px;align-items:center;font-weight:400;min-height:36px}.ck input:not(.sw){width:auto;min-height:0}
+#off{position:fixed;top:0;left:0;right:0;margin:0;padding:8px;text-align:center;background:var(--hot);color:light-dark(#fff,#000);z-index:9}
 #toast{position:fixed;bottom:26px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:11px 20px;border-radius:12px;z-index:9}
 @media(max-width:900px){
   #app{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
-  aside{flex-direction:row;align-items:center;overflow-x:auto;padding:8px 12px}.brand{padding:0 8px 0 0}.brand{flex:none}.brand img{width:170px}aside a{flex:none;min-height:44px}aside a svg{display:none}aside .end{margin:0}
+  aside{flex-direction:row;align-items:center;overflow-x:auto;padding:8px 12px}.brand{padding:0 8px 0 0}.brand{flex:none}.brand img{width:170px}aside a{flex:none;min-height:44px}aside a svg{display:none}aside .end{margin:0}.ver{flex:none;margin:0 8px}
   .two,.door{grid-template-columns:minmax(0,1fr)}.door .line{justify-content:flex-start}.nums{grid-template-columns:repeat(2,minmax(0,1fr))}.nums div{border-bottom:1px solid #333;padding:16px}.nums b{font-size:32px}
 }
 @media(max-width:640px){.stack thead{display:none}.stack tr{display:grid;padding:12px 0;border-bottom:1px solid var(--line)}.stack td{display:flex;justify-content:space-between;gap:16px;border:0;padding:5px 0;text-align:right}.stack td::before{content:attr(data-l);color:var(--dim)}.stack td:first-child{text-align:left;font-size:17px}.stack td:first-child::before{content:none}.stack td:empty{display:none}h1{font-size:28px}}
@@ -82,153 +88,242 @@ dialog{border:0;border-radius:18px;padding:24px;background:var(--bg);color:var(-
 <div id="app">
   <aside>
     <div class="brand"><img src="logo.png" alt="DesireeIA"></div>
-    <a href="#stato"><svg class="i"><use href="#a"/></svg>Stato</a>
-    <a href="#accessi"><svg class="i"><use href="#u"/></svg>Utenti e accessi</a>
-    <a href="#modelli"><svg class="i"><use href="#m"/></svg>Modelli</a>
-    <a href="#motore"><svg class="i"><use href="#d"/></svg>Motore</a>
-    <a href="#registro"><svg class="i"><use href="#l"/></svg>Registro</a>
-    <a href="#impostazioni"><svg class="i"><use href="#s"/></svg>Impostazioni</a>
-    <a class="end" href="./"><svg class="i"><use href="#c"/></svg>Torna alla chat</a>
+    <a href="#status"><svg class="i"><use href="#a"/></svg>{{Status}}</a>
+    <a href="#users"><svg class="i"><use href="#u"/></svg>{{Users and access}}</a>
+    <a href="#models"><svg class="i"><use href="#m"/></svg>{{Models}}</a>
+    <a href="#engine"><svg class="i"><use href="#d"/></svg>{{Engine}}</a>
+    <a href="#log"><svg class="i"><use href="#l"/></svg>{{Log}}</a>
+    <a href="#settings"><svg class="i"><use href="#s"/></svg>{{Settings}}</a>
+    <a class="end" href="./"><svg class="i"><use href="#c"/></svg>{{Back to the chat}}</a>
+    <p class="ver" data-live="ver"></p>
   </aside>
   <main id="page" tabindex="-1"></main>
 </div>
 <dialog id="dlg"></dialog>
+<p id="off" role="alert" hidden>{{The server does not answer. Trying again.}}</p>
 <div id="toast" role="status" hidden></div>
 
 <script>
 {
 const $ = (id) => document.getElementById(id);
-const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const n = (x, d = 0) => Number(x).toLocaleString('it-IT', { maximumFractionDigits: d, minimumFractionDigits: d });
-let tt; const toast = (t) => { $('toast').textContent = t; $('toast').hidden = false; clearTimeout(tt); tt = setTimeout(() => $('toast').hidden = true, 2600); };
-const table = (head, rows) => `<div class="tab"><table class="stack"><thead><tr>${head.map((h) => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c, i) => `<td data-l="${head[i]}">${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const T = (s, ...a) => s.replace(/%(\d)/g, (_, i) => a[i - 1]);
+const n = (x, d = 0) => Number(x || 0).toLocaleString('{{lang}}', { maximumFractionDigits: d });
+const gb = (mb) => mb < 1024 ? `${n(mb)} MB` : `${n(mb / 1024, 1)} GB`;
+const when = (t) => !t ? '{{never}}' : new Date(t * 1000).toLocaleString('{{lang}}', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+let tt; const toast = (t) => { $('toast').textContent = t; $('toast').hidden = false; clearTimeout(tt); tt = setTimeout(() => $('toast').hidden = true, 3200); };
+const table = (head, rows, none) => rows.length ? `<div class="tab"><table class="stack"><thead><tr>${head.map((h) => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c, i) => `<td data-l="${head[i]}">${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : `<p class="lead">${none}</p>`;
 const meter = (l, v, k) => `<div class="meter"><p><b>${l}</b><span>${v}</span></p><i><i class="${k > .9 ? 'hot' : ''}" style="width:${Math.min(100, k * 100)}%"></i></i></div>`;
-const sw = (on, label, d) => `<input class="sw" type="checkbox" role="switch" aria-label="${esc(label)}" ${on ? 'checked' : ''} data-sw="${d}">`;
+const sw = (on, label, act) => `<input class="sw" type="checkbox" role="switch" aria-label="${esc(label)}" ${on ? 'checked' : ''} data-sw="${act}">`;
+async function api(path, method = 'GET', body) {
+  const r = await fetch('admin/api/' + path, { method, ...(body && { body: body instanceof Blob ? body : JSON.stringify(body) }) });
+  if (r.status === 401) { location.replace('login.html'); return new Promise(() => {}); }
+  if (r.status === 403 && method === 'GET') { location.replace('./'); return new Promise(() => {}); }
+  if (!r.ok) throw new Error((await r.json().catch(() => null))?.error?.message || `HTTP ${r.status}`);
+  return r.status === 204 ? null : r.json();
+}
+const D = { state: null, users: [], keys: [], settings: {}, tuning: null, log: [], up: null };
+const chatModels = () => D.state.models.filter((m) => !m.info.decision);
 
-// ---- sample data (the machine figures are real when the server gives them) --
-const D = {
-  mon: null, speed: Array.from({ length: 60 }, (_, i) => 46 + 14 * Math.sin(i / 5) + 6 * Math.sin(i * 1.7)),
-  users: [
-    { name: 'Giulia Ferri', group: 'Amministratori', web: true, api: true, used: 18400, max: 0, seen: 'ora' },
-    { name: 'Marco Rinaldi', group: 'Produzione', web: true, api: false, used: 61200, max: 200000, seen: '4 minuti fa' },
-    { name: 'Sara Conti', group: 'Produzione', web: true, api: true, used: 187900, max: 200000, seen: 'ora' },
-    { name: 'Luca Greco', group: 'Ufficio tecnico', web: false, api: true, used: 9300, max: 500000, seen: 'ieri' },
-  ],
-  keys: [
-    { name: 'Agente di programmazione', by: 'Luca Greco', kind: 'OpenAI e Anthropic', models: 'Qwen4 35B', rate: '60 al minuto', seen: '2 minuti fa', on: true },
-    { name: 'Smistamento ticket', by: 'Sara Conti', kind: 'OpenAI', models: 'Tutti', rate: '20 al minuto', seen: 'ora', on: true },
-    { name: 'Prova vecchio gestionale', by: 'Marco Rinaldi', kind: 'OpenAI', models: 'Gemma 4 12B', rate: '5 al minuto', seen: '12 novembre', on: false },
-  ],
-  models: [
-    { name: 'Qwen3 VL 8B', q: 'Q4_K_M', gb: 5.2, sees: 'Testo e immagini', state: 'on', use: '2 risposte in corso' },
-    { name: 'Qwen4 35B', q: 'Q4_K_M', gb: 21.4, sees: 'Testo', state: 'wait', use: 'Si carica alla prima richiesta' },
-    { name: 'Gemma 4 12B', q: 'Q6_K', gb: 9.8, sees: 'Testo', state: '', use: 'Non in memoria' },
-  ],
-  pull: { name: 'Qwen3-Embedding-0.6B', k: .34 }, door: null,
+// ---- parts redrawn at every reading ------------------------------------------
+const KINDS = { cpu: '{{Processor}}', gpu: '{{Graphics card}}', npu: 'NPU' };
+const STATES = { loaded: ['on', '{{Ready}}'], loading: ['wait', '{{Loading}}'], error: ['wait', '{{Error}}'], unloaded: ['', '{{Not in memory}}'] };
+const PARTS = { server: 'DesireeIA server', engine: '{{Engine}}', agent: 'StabiaIA' };
+const UPD = { current: '{{Up to date}}', available: '{{New version available}}', installing: '{{Installing}}', restart: '{{Ready: used from the next restart}}', error: '{{Error}}' };
+const live = {
+  ver() { const v = D.state.versions; return `DesireeIA ${v.server} · {{engine}} ${v.engine || '-'}${v.agent ? ` · StabiaIA ${v.agent}` : ''}`; },
+  upd() {
+    const u = D.state.updates;
+    return `<div class="tab"><table><tbody>${u.parts.map((p) => `<tr><td><b>${PARTS[p.part]}</b></td><td>${esc(p.installed || '-')}</td><td>${p.state === 'available' ? esc(p.latest) : ''}</td><td>${UPD[p.state]}${p.error ? `<small>${esc(p.error)}</small>` : ''}</td></tr>`).join('')}</tbody></table></div><p><button type="button" class="b q" data-do="check"${u.working ? ' disabled' : ''}>${u.working ? '{{Looking for updates}}' : '{{Check now}}'}</button>${u.parts.some((p) => p.state === 'available') ? ` <button type="button" class="b" data-do="update"${u.working ? ' disabled' : ''}>{{Install}}</button>` : ''}</p>`;
+  },
+  nums() {
+    const s = D.state, wait = s.models.reduce((a, m) => a + m.waiting, 0);
+    return `<div><b>${s.pace == null ? '-' : n(s.pace, 1)} <small>token/s</small></b><span>${s.writing ? '{{speed now}}' : '{{speed of the last answer}}'}</span></div><div><b>${n(s.models.reduce((a, m) => a + m.busy, 0))}</b><span>{{answers running}}</span></div><div><b>${n(wait)}</b><span>{{requests waiting}}</span></div><div><b>${s.first_token_ms == null ? '-' : n(s.first_token_ms / 1000, 2)} <small>s</small></b><span>{{wait for the first word}}</span></div>`;
+  },
+  mach() {
+    const m = D.state.machine;
+    return meter(esc(m.cpu_name), `${n(m.cpu_percent)}%`, m.cpu_percent / 100) + meter('RAM', T('{{%1 of %2}}', gb(m.ram_used_mb), gb(m.ram_total_mb)), m.ram_used_mb / m.ram_total_mb) +
+      m.gpus.map((g) => meter(esc(g.name), T('{{%1 of %2}}', gb(g.used_mb), gb(g.total_mb)), g.used_mb / g.total_mb)).join('') +
+      (m.disk ? meter(`{{Disk}} ${esc(m.disk.name)} ${esc(m.disk.kind)}`, T('{{%1 of %2}}', gb(m.disk.used_mb), gb(m.disk.total_mb)), m.disk.used_mb / m.disk.total_mb) : '');
+  },
+  // Where the weights of each loaded model are.
+  weights() {
+    const on = D.state.models.flatMap((m) => m.placement.map((p, i) => [m, p, i]));
+    if (!on.length && D.state.models.some((m) => m.state === 'loading')) return '<p class="lead">{{A model is loading.}}</p>';
+    if (!on.length) return '<p class="lead">{{No model is in memory: it loads at the first request.}}</p>';
+    return `<p class="key"><span><i class="gpu"></i>{{GPU memory}}</span><span><i class="ram"></i>RAM</span><span><i class="ssd"></i>SSD</span></p>` + on.map(([m, p, i]) => {
+      const part = (k, mb) => mb ? `<i class="${k}" style="flex:${mb}" title="${gb(mb)}"></i>` : '';
+      const c = m.cache;
+      return `<div class="place"><p><b>${esc(m.id)}${m.replicas > 1 ? ` ${i + 1}/${m.replicas}` : ''}</b><span>${T('{{%1 on %2, loaded in %3 s}}', gb(p.file_mb), esc(p.backend.toUpperCase()), n(p.load_ms / 1000, 1))}</span></p>
+        <div class="bar3">${part('gpu', p.gpu_mb)}${part('ram', p.ram_mb)}${part('ssd', p.ssd_mb)}</div>
+        <dl><div><dt>{{GPU memory}}</dt><dd>${gb(p.gpu_mb)}</dd></div><div><dt>RAM</dt><dd>${gb(p.ram_mb)}</dd></div><div><dt>SSD</dt><dd>${gb(p.ssd_mb)}</dd></div><div><dt>{{Context and buffers on the GPU}}</dt><dd>${gb(Math.max(0, p.gpu_total_mb - p.gpu_mb))}</dd></div><div><dt>{{Context}}</dt><dd>${n(p.context)} token</dd></div><div><dt>{{Prompt cache}}</dt><dd>${gb(c.bytes / 1048576)}, ${T('{{%1 hits}}', n(c.hits))}</dd></div></dl></div>`;
+    }).join('');
+  },
+  running() {
+    return table(['{{Who}}', '{{From}}', '{{Model}}', '{{Since}}'], D.state.running.map((r) => [`<b>${esc(r.name || '{{This computer}}')}</b>`, r.web ? '{{Web chat}}' : 'API', esc(r.model), `${n(Math.max(0, D.state.now - r.since))} s`]), '{{Nobody is using the engine right now.}}');
+  },
+  tokens() {
+    const t = D.state.tokens, k = t.prompt ? t.cached / t.prompt : 0;
+    return `<p class="lead">${T('{{%1 answers since the start: %2 tokens read, %3 written.}}', n(t.generations), n(t.prompt), n(t.completion))}</p>${meter('{{Prompt tokens served from the cache}}', `${n(t.cached)}, ${n(k * 100)}%`, k * .9)}`;
+  },
+  pulls() {
+    return D.state.pulls.filter((p) => p.state !== 'done').map((p) => p.state === 'error' ? `<p class="bad">${esc(p.name)}: ${esc(p.error)} <button class="b q s" data-do="unpull" data-id="${p.id}">{{Remove}}</button></p>`
+      : `<div class="pull">${meter(esc(p.name), T('{{%1 of %2}}', gb(p.done / 1048576), gb(p.total / 1048576)), p.total ? p.done / p.total * .9 : 0)}<button class="b q s" data-do="unpull" data-id="${p.id}">{{Stop}}</button></div>`).join('') + (D.up ? meter(esc(D.up.name), `${n(D.up.k * 100)}%`, D.up.k * .9) : '');
+  },
+  models() {
+    return table(['{{Model}}', '{{Quantization}}', '{{Size}}', '{{Reads}}', '{{State}}', ''], D.state.models.map((m) => {
+      const [c, t] = STATES[m.state], i = m.info;
+      return [`<b>${esc(m.id)}</b><small>${esc([i.architecture, i.parameters].filter(Boolean).join(', '))}</small>`, esc(i.quantization), gb(i.size_bytes / 1048576), i.vision ? '{{Text and pictures}}' : '{{Text}}',
+        `<span class="st ${c}">${t}</span>${m.error ? `<small>${esc(m.error)}</small>` : ''}`,
+        `<button class="b q s" data-do="${m.state === 'loaded' ? 'unload' : 'load'}" data-id="${esc(m.id)}"${m.state === 'loading' ? ' disabled' : ''}>${m.state === 'loaded' ? '{{Unload}}' : '{{Load}}'}</button> <button class="b q s red" data-do="remove" data-id="${esc(m.id)}">{{Delete}}</button>`];
+    }), '{{There is no model yet: download one above.}}');
+  },
+  devices() {
+    const m = D.state.machine;
+    return table(['{{Part}}', '{{Name}}', '{{Technology}}', '{{Used by the engine}}'], [...m.devices.map((d) => [`<b>${KINDS[d.kind]}</b>`, esc(d.name) + (d.memory_mb ? `<small>${gb(d.memory_mb)}</small>` : ''), esc(d.technology || '-'), d.used ? '<span class="st on">{{Yes}}</span>' : '<span class="st">{{No}}</span>']),
+      ...(m.disk ? [['<b>{{Disk}}</b>', esc(m.disk.name), esc(m.disk.kind), '<span class="st on">{{Yes}}</span>']] : [])], '') + `<p class="lead">DesireeIA ${esc(m.engine)}, ABI ${esc(m.abi)}, server ${esc(m.server)}</p>`;
+  },
 };
 
+// ---- pages -------------------------------------------------------------------
+const box = (id) => `<div data-live="${id}">${live[id]()}</div>`;
+const field = (k, label, help = '', type = 'number', extra = '') => `<label class="f">${label}<input name="${k}" type="${type}" value="${esc(typeof D.settings[k] === 'number' ? +D.settings[k].toPrecision(6) : D.settings[k])}" ${extra}>${help ? `<small>${help}</small>` : ''}</label>`;
 const P = {
-  stato: () => `<div class="top"><div style="flex:1"><h1>Quattro computer dell'ufficio collegati</h1><p class="lead">Chat e agenti usano lo stesso motore. Se è occupato, le richieste aspettano il loro turno.</p></div></div>
-    <div class="nums"><div><b>52 <small>token/s</small></b><span>velocità totale</span></div><div><b>3</b><span>risposte in corso</span></div><div><b>1</b><span>richiesta in coda</span></div><div><b>0,8 <small>s</small></b><span>attesa della prima parola</span></div></div>
-    <div class="two"><div><h2>Token al secondo, ultimi 5 minuti</h2><svg class="ch" id="chart" role="img" aria-label="Velocità tra 27 e 65 token al secondo"></svg></div><div><h2>Questa macchina</h2><div id="mach"></div></div></div>
-    <h2>Chi sta usando il motore adesso</h2>${table(['Chi', 'Da dove', 'Modello', 'Velocità', 'Stato'], [
-      ['<b>Giulia Ferri</b>', 'Chat web<small>PC-MAGAZZINO-01</small>', 'Qwen3 VL 8B', '21 token/s', '<span class="st on">Risponde</span>'],
-      ['<b>Smistamento ticket</b>', 'API OpenAI<small>SRV-TICKET</small>', 'Qwen3 VL 8B', '19 token/s', '<span class="st on">Risponde</span>'],
-      ['<b>Sara Conti</b>', 'Chat web<small>PC-UFFICIO-07</small>', 'Qwen3 VL 8B', '12 token/s', '<span class="st on">Risponde</span>'],
-      ['<b>Agente di programmazione</b>', 'API Anthropic<small>NB-GRECO</small>', 'Qwen4 35B', '', '<span class="st wait">In coda</span>']])}`,
+  status: () => `<div class="top"><h1>{{Status}}</h1></div><div class="nums" data-live="nums">${live.nums()}</div>
+    <h2>{{Where the weights are}}</h2>${box('weights')}
+    <div class="two"><div><h2>{{Tokens per second, last 5 minutes}}</h2><svg class="ch" id="chart" role="img" aria-label="{{Tokens per second, last 5 minutes}}"></svg></div><div><h2>{{This machine}}</h2>${box('mach')}</div></div>
+    <h2>{{Who is using the engine now}}</h2>${box('running')}<h2>{{Prompt cache}}</h2>${box('tokens')}<button class="b q s" data-do="clear">{{Empty the cache}}</button>`,
 
-  accessi: () => `<div class="top"><h1>Utenti e accessi</h1><button class="b" data-do="user">Aggiungi utente</button></div>
-    ${table(['Utente', 'Chat web', 'API', 'Token di oggi', 'Ultimo accesso', ''], D.users.map((u, i) => [
-      `<b>${esc(u.name)}</b><small>${esc(u.group)}</small>`, sw(u.web, `Chat web per ${u.name}`, `users.${i}.web`), sw(u.api, `API per ${u.name}`, `users.${i}.api`),
-      u.max ? `<span${u.used / u.max > .9 ? ' style="color:var(--hot);font-weight:600"' : ''}>${n(u.used)} su ${n(u.max)}</span>` : `${n(u.used)}, senza limite`, u.seen, `<button class="b q s" data-do="user" data-i="${i}">Modifica</button>`]))}
-    <div class="top" style="margin:40px 0 0"><h2 style="flex:1;margin:0">Chiavi per agenti e programmi</h2><button class="b" data-do="key">Crea chiave</button></div>
-    ${table(['Chiave', 'Compatibile con', 'Modelli', 'Limite', 'Usata', 'Attiva'], D.keys.map((k, i) => [`<b>${esc(k.name)}</b><small>di ${esc(k.by)}</small>`, k.kind, esc(k.models), k.rate, k.seen, sw(k.on, `Chiave ${k.name}`, `keys.${i}.on`)]))}
-    <h2>Collegare un agente</h2><p class="lead" style="margin-bottom:14px">Qualsiasi programma che parla con OpenAI o Anthropic funziona cambiando indirizzo e chiave.</p>
-    <div class="pre"><div><span>OpenAI</span><button data-copy>Copia</button></div><pre>export OPENAI_BASE_URL=${esc(location.origin)}/v1
-export OPENAI_API_KEY=dsr-la-tua-chiave</pre></div>
-    <div class="pre"><div><span>Anthropic</span><button data-copy>Copia</button></div><pre>export ANTHROPIC_BASE_URL=${esc(location.origin)}
-export ANTHROPIC_AUTH_TOKEN=dsr-la-tua-chiave</pre></div>`,
+  users: () => `<div class="top"><h1>{{Users and access}}</h1><button class="b" data-do="user">{{Add a user}}</button></div>
+    ${table(['{{User}}', '{{Web chat}}', 'API', '{{Agent}}', '{{Tokens today}}', '{{Last seen}}', ''], D.users.map((u) => [
+      `<b>${esc(u.name)}</b><small>${esc(u.login)}${u.group ? ', ' + esc(u.group) : ''}${u.role === 'admin' ? ', {{administrator}}' : ''}</small>`, sw(u.web, `{{Web chat}}: ${u.name}`, `users/${u.id}/web`), sw(u.api, `API: ${u.name}`, `users/${u.id}/api`), u.role === 'admin' ? '{{Yes}}' : sw(u.agent, `{{Agent}}: ${u.name}`, `users/${u.id}/agent`),
+      u.daily_tokens ? `<span${u.usage.today / u.daily_tokens > .9 ? ' style="color:var(--hot);font-weight:600"' : ''}>${T('{{%1 of %2}}', n(u.usage.today), n(u.daily_tokens))}</span>` : `${n(u.usage.today)}, {{no limit}}`, when(u.last_seen), `<button class="b q s" data-do="user" data-id="${u.id}">{{Change}}</button>`]), '{{No user yet. Create the administrator on the sign-in page first.}} <a href="login.html">{{Sign in}}</a>')}
+    <p class="lead">{{The agent edits files and runs commands on this server with its account: turn it on only for people you trust.}}</p>
+    <div class="top" style="margin:40px 0 0"><h2 style="flex:1;margin:0">{{Keys for agents and programs}}</h2><button class="b" data-do="key">{{Create a key}}</button></div>
+    ${table(['{{Key}}', '{{Models}}', '{{Limits}}', '{{Tokens}}', '{{Last seen}}', '{{Active}}', ''], D.keys.map((k) => [`<b>${esc(k.name)}</b><small>${esc(k.hint)}… ${k.user ? esc(D.users.find((u) => u.id === k.user)?.name || '') : k.role === 'admin' ? '{{administrator}}' : '{{server}}'}</small>`, k.models.length ? k.models.map(esc).join(', ') : '{{All}}',
+      `${k.rate ? T('{{%1 a minute}}', n(k.rate)) : '{{no limit}}'}<small>${k.expires ? T('{{until %1}}', when(k.expires)) : ''}</small>`, `${n(k.usage.prompt + k.usage.completion)}<small>${T('{{%1 from the cache}}', n(k.usage.cached))}</small>`, when(k.last_seen), sw(k.enabled, `{{Key}} ${k.name}`, `keys/${k.id}/enabled`), `<button class="b q s red" data-do="unkey" data-id="${k.id}">{{Delete}}</button>`]), '{{No key yet.}}')}
+    <h2>{{Connect an agent}}</h2><p class="lead" style="margin-bottom:14px">{{Any program that speaks to OpenAI works: change its address and key.}}</p>
+    <div class="pre"><div><span>OpenAI</span><button data-copy>{{Copy}}</button></div><pre>OPENAI_BASE_URL=${esc(location.origin)}/v1
+OPENAI_API_KEY=dsr-...</pre></div>`,
 
-  modelli: () => `<div class="top"><h1>Modelli</h1></div>
-    <form class="line" id="pull"><input id="pull-n" aria-label="Modello da scaricare" placeholder="Nome su Hugging Face, per esempio Qwen/Qwen3-8B-GGUF:Q4_K_M"><button class="b">Scarica</button><button type="button" class="b q" data-do="up">Carica un file</button></form>
-    <div style="margin-top:22px">${meter(`Scarico ${esc(D.pull.name)}`, `${n(D.pull.k * 100)}% di 0,6 GB`, D.pull.k)}</div>
-    ${table(['Modello', 'Quantizzazione', 'Dimensione', 'Legge', 'Stato', ''], D.models.map((m, i) => [`<b>${esc(m.name)}</b>`, m.q, `${n(m.gb, 1)} GB`, m.sees, `<span class="st ${m.state}">${m.use}</span>`, `<button class="b q s" data-load="${i}">${m.state === 'on' ? 'Togli dalla memoria' : 'Carica in memoria'}</button>`]))}
-    <h2>Chi può usare cosa</h2>${table(['Gruppo', 'Modelli', 'Persone'], [['<b>Amministratori</b>', 'Tutti', '1'], ['<b>Produzione</b>', 'Qwen3 VL 8B, Gemma 4 12B', '2'], ['<b>Ufficio tecnico</b>', 'Qwen4 35B', '1']])}`,
+  models: () => `<div class="top"><h1>{{Models}}</h1></div>
+    <form class="line" id="pull"><input id="pull-n" aria-label="{{Model to download}}" placeholder="Qwen/Qwen3-8B-GGUF:Q4_K_M"><button class="b">{{Download}}</button><button type="button" class="b q" data-do="up">{{Upload a file}}</button></form>
+    <p class="lead">{{A Hugging Face repository with its quantization, or the https address of a GGUF file.}}</p><p class="line"><b>{{Recommended models}}</b>${D['models/catalog'].map((k) => `<button class="b q s" data-do="get" data-name="${esc(k.name)}" title="${esc(k.source)}">${esc(k.name)}, ${n(k.gb, 1)} GB</button>`).join('')}</p><div style="margin-top:22px">${box('pulls')}</div>${box('models')}<h2>{{Where the weights are}}</h2>${box('weights')}`,
 
-  motore: () => `<div class="top"><div style="flex:1 1 300px"><h1>Motore</h1><p class="lead">Misura velocità, memoria, quantizzazione e funzioni native su questa macchina.</p></div><button class="b" data-do="test">Avvia una misura</button></div>
-    ${D.door ? `<section class="door open"><div><h2>Accesso remoto aperto, si chiude tra <span id="left"></span></h2><p>Consegna questa chiave solo a chi deve intervenire: <br><code>${D.door.key}</code></p></div><div class="line"><button class="b" data-do="shut">Chiudi adesso</button></div></section>`
-      : `<section class="door"><div><h2>Accesso remoto chiuso</h2><p>Un tecnico può entrare solo se un amministratore apre l'accesso. Vede misure e registri del motore, mai le chat. Ogni azione resta nel registro.</p></div><div class="line"><select id="mins" aria-label="Durata"><option value="30">30 minuti</option><option value="60" selected>1 ora</option><option value="240">4 ore</option></select><button class="b" data-do="open">Apri l'accesso</button></div></section>`}
-    <div class="two"><div><h2>Dove va il tempo, per ogni token</h2>${[['Matrici Q4_K', 11.8], ['Attenzione', 5.1], ['Quantizzazione delle attivazioni', 2.2], ['Matrici Q6_K', 1.3], ['Scelta del token', .4]].map(([l, v]) => meter(l, `${n(v, 1)} ms`, v / 14)).join('')}</div>
-    <div><h2>Memoria del modello</h2>${meter('Pesi', '4.960 MB', .81)}${meter('Contesto (KV Q8_0)', '1.024 MB', .17)}${meter('Calcolo', '384 MB', .06)}<p class="lead">Contesto prenotato: 16.384 token.</p></div></div>
-    <h2>Cosa conviene migliorare</h2><ul class="tips">
-      <li><b>Leggere il testo in blocchi da 512</b><em>+18% in lettura</em><span>Oggi i blocchi sono da 256 e la GPU resta ferma tra uno e l'altro.</span></li>
-      <li><b>Portare l'uscita da Q6_K a Q8_0</b><em>stessa velocità, meno errore</em><span>L'errore medio scende da 0,021 a 0,006 e servono 90 MB in più.</span></li>
-      <li><b>Usare 8 thread invece di 16</b><em>+7% su CPU</em><span>Oltre i core fisici i thread si contendono la stessa memoria.</span></li></ul>
-    <h2>Confronto tra versioni del motore</h2>${table(['Versione', 'Lettura', 'Scrittura', 'Prima parola', 'ABI', 'Autoprove'], [['<b>0.5.1</b><small>in uso</small>', '1.840 token/s', '52 token/s', '0,31 s', '6', '71 su 71'], ['<b>0.6.0 di prova</b><small>caricata ieri</small>', '2.170 token/s', '55 token/s', '0,26 s', '6', '71 su 71']])}
-    <h2>Hardware riconosciuto</h2><div id="hw"></div>`,
+  engine: () => {
+    const t = D.tuning;
+    return `<div class="top"><h1>{{Engine}}</h1></div>
+    <section class="door${t.open ? ' open' : ''}"><div><h2>dev-tuning-engine: ${t.open ? (t.until ? T('{{open until %1}}', when(t.until)) : '{{open}}') : '{{closed}}'}</h2><p>{{For DesireeIA developers only: they measure this machine and tune the engine. They see hardware, speed, quantization and engine logs, never chats, users or keys. Every action is written in the log.}}</p>
+      ${t.open ? `<p>{{Address}}: <code>${esc(location.origin)}/dev-tuning-engine</code><br>{{User}}: <code>${esc(t.user)}</code><br>{{Password}}: <code id="pw">••••••••</code> <button class="b q s" data-do="reveal">{{Show}}</button></p>${t.secure ? '' : '<p>{{This server does not use HTTPS: the access works only from this computer or through a tunnel.}}</p>'}` : ''}</div>
+      <div class="line">${!t.allowed ? '' : t.open ? '<button class="b" data-do="shut">{{Close}}</button><button class="b q" data-do="open">{{New password}}</button>' : '<select id="mins" aria-label="{{Duration}}"><option value="0">{{Always open}}</option><option value="60">{{1 hour}}</option><option value="480">{{8 hours}}</option><option value="10080">{{7 days}}</option></select><button class="b" data-do="open">{{Open}}</button>'}</div></section>
+    <h2>{{Hardware found}}</h2>${box('devices')}<h2>{{Where the weights are}}</h2>${box('weights')}`;
+  },
 
-  registro: () => `<div class="top"><h1>Registro</h1><select id="log-f" aria-label="Filtra"><option value="">Tutto</option><option value="A">Accessi</option><option value="M">Motore</option></select><button class="b q" data-do="dl">Scarica</button></div><div class="log" id="log"></div>`,
+  log: () => `<div class="top"><h1>{{Log}}</h1><select id="log-f" aria-label="{{Filter}}"><option value="">{{Everything}}</option><option value="access">{{Access}}</option><option value="engine">{{Engine}}</option><option value="server">{{Server}}</option></select><button class="b q" data-do="dl">{{Download}}</button></div><div class="log" id="log"></div>`,
 
-  impostazioni: () => `<div class="top"><h1>Impostazioni</h1><button class="b" data-do="save">Salva</button></div>
-    <h2>Rete</h2><div class="form"><label class="f">Indirizzo<input value="0.0.0.0"><small>Raggiungibile da tutta la rete aziendale</small></label><label class="f">Porta<input value="8080" inputmode="numeric"></label><label class="f">HTTPS<select><option>Certificato creato da DesireeIA</option><option>Certificato dell'azienda</option><option>Spento</option></select></label></div>
-    <h2>Uso condiviso</h2><div class="form"><label class="f">Risposte insieme per modello<input value="4" inputmode="numeric"><small>Ognuna usa memoria in più</small></label><label class="f">Richieste in coda<input value="512" inputmode="numeric"></label><label class="f">Modelli in memoria<input value="2" inputmode="numeric"></label><label class="f">Togli dalla memoria dopo<select><option>10 minuti senza uso</option><option>1 ora senza uso</option><option>Mai</option></select></label></div>
-    <h2>Risposte</h2><div class="form"><label class="f">Temperatura<input value="0,7" inputmode="decimal"></label><label class="f">Lunghezza massima<input value="2048" inputmode="numeric"><small>In token</small></label><label class="f">Ricerca web<select><option>Wikipedia</option><option>SearXNG dell'azienda</option><option>Spenta</option></select></label></div>`,
+  settings: () => `<form id="set"><div class="top"><h1>{{Settings}}</h1><button class="b">{{Save}}</button></div>
+    <h2>{{Network}}</h2><div class="form">${field('host', '{{Address}}', '{{0.0.0.0 = the whole network. Needs a restart.}}', 'text')}${field('port', '{{Port}}', '{{Needs a restart.}}')}</div>
+    <h2>{{Shared use}}</h2><div class="form">${field('parallel', '{{Answers at once per model}}', '{{Each one keeps a whole copy of the model in memory}}', 'number', 'min="1"')}${field('max_queue', '{{Requests that may wait}}')}${field('models_max', '{{Models in memory}}', '{{0 = as many as fit}}', 'number', 'min="0"')}${field('sleep_idle_seconds', '{{Unload after seconds without use}}', '{{0 = never}}')}</div>
+    <h2>{{Engine}}</h2><div class="form"><label class="f">{{Compute with}}<select name="backend">${[['', '{{Automatic}}'], ['cpu', 'CPU'], ['cuda', 'NVIDIA CUDA'], ['hip', 'AMD ROCm'], ['metal', 'Apple Metal']].map(([v, l]) => `<option value="${v}"${(D.settings.backend || '') === v ? ' selected' : ''}>${l}</option>`).join('')}</select></label>${field('threads', '{{CPU threads}}', '{{Empty = automatic}}')}${field('context_size', '{{Context}}', '{{In tokens, 0 = automatic}}')}${field('ram_budget_mb', '{{RAM limit, MB}}', '{{0 = automatic}}')}${field('prompt_cache_mb', '{{Prompt cache, MB}}', '{{0 = off}}')}</div>
+    <h2>{{Updates}}</h2><div class="form"><label class="f">{{New versions}}<select name="updates">${[['auto', '{{Install them by themselves}}'], ['notify', '{{Only tell me}}'], ['off', '{{Do not look}}']].map(([v, l]) => `<option value="${v}"${D.settings.updates === v ? ' selected' : ''}>${l}</option>`).join('')}</select><small>{{Server, engine and StabiaIA. The server restarts when nobody has used it for 5 minutes.}}</small></label></div>${box('upd')}
+    <h2>{{Answers}}</h2><div class="form">${field('temperature', '{{Temperature}}', '', 'number', 'step="any" min="0"')}${field('n_predict', '{{Longest answer}}', '{{In tokens}}')}${field('search_url', '{{Own SearXNG address}}', '{{Empty = DuckDuckGo}}', 'text')}<label class="f">{{Instructions for every chat}}<input name="system_prompt" value="${esc(D.settings.system_prompt)}"></label></div></form>`,
 };
-const LOG = [['A', '11:42:07  Giulia Ferri ha aperto la chat web da 192.168.1.24'], ['M', '11:41:55  Qwen3 VL 8B caricato in 3,2 s, contesto 16384'], ['A', '11:40:12  Chiave "Smistamento ticket": 14 richieste, 0 errori'], ['M', '11:38:40  Coda piena per 2 s su Qwen4 35B', 1], ['A', '11:31:03  Accesso rifiutato: password errata per m.rinaldi da 192.168.1.61', 1], ['M', '11:30:00  Scheda grafica a 68 °C'], ['A', '11:12:48  Giulia Ferri ha creato la chiave "Agente di programmazione"']];
-function drawLog() { const f = $('log-f').value; $('log').innerHTML = LOG.filter((l) => !f || l[0] === f).map((l) => `<span${l[2] ? ' class="w"' : ''}>${esc(l[1])}</span>`).join('\n'); }
+const NEED = { users: ['users', 'keys'], engine: ['tuning'], models: ['models/catalog'], settings: ['settings'] };
 
+function drawLog() {
+  const f = $('log-f').value, l = $('log'), near = l.scrollHeight - l.scrollTop - l.clientHeight < 60;
+  l.innerHTML = D.log.filter((x) => !f || x.source === f).map((x) => `<span${x.level === 'warning' || x.level === 'error' ? ' class="w"' : ''}>${new Date(x.time * 1000).toLocaleTimeString('{{lang}}')}  ${esc(x.text)}</span>`).join('\n') || '{{Nothing yet}}';
+  if (near) l.scrollTop = 1e9;
+}
 function chart() {
-  const s = $('chart'); if (!s) return; const W = s.clientWidth, H = 220, x = (i) => 34 + i * (W - 40) / 59, y = (v) => H - 26 - v * (H - 40) / 80;
-  const pts = D.speed.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+  const s = $('chart'); if (!s) return; const v = D.state.speed, top = Math.max(10, Math.ceil(Math.max(...v) / 10) * 10), W = s.clientWidth, H = 220, x = (i) => 40 + i * (W - 46) / 59, y = (k) => H - 26 - k * (H - 40) / top;
+  const pts = v.map((k, i) => `${x(i).toFixed(1)},${y(k).toFixed(1)}`).join(' ');
   s.setAttribute('viewBox', `0 0 ${W} ${H}`);
-  s.innerHTML = [0, 40, 80].map((v) => `<path d="M34 ${y(v)}H${W}" stroke="var(--line)"/><text x="0" y="${y(v) + 5}" fill="var(--dim)" font-size="14">${v}</text>`).join('') +
-    `<polygon points="34,${y(0)} ${pts} ${x(59)},${y(0)}" fill="var(--soft)"/><polyline points="${pts}" fill="none" stroke="var(--ink)" stroke-width="2.5"/><circle cx="${x(59)}" cy="${y(D.speed[59])}" r="5" fill="var(--hot)"/><text x="34" y="${H - 4}" fill="var(--dim)" font-size="14">5 minuti fa</text><text x="${W}" y="${H - 4}" text-anchor="end" fill="var(--dim)" font-size="14">adesso</text>`;
+  s.innerHTML = [0, top / 2, top].map((k) => `<path d="M40 ${y(k)}H${W}" stroke="var(--line)"/><text x="0" y="${y(k) + 5}" fill="var(--dim)" font-size="14">${n(k)}</text>`).join('') +
+    `<polygon points="40,${y(0)} ${pts} ${x(59)},${y(0)}" fill="var(--soft)"/><polyline points="${pts}" fill="none" stroke="var(--ink)" stroke-width="2.5"/><circle cx="${x(59)}" cy="${y(v[59])}" r="5" fill="var(--hot)"/><text x="40" y="${H - 4}" fill="var(--dim)" font-size="14">{{5 minutes ago}}</text><text x="${W}" y="${H - 4}" text-anchor="end" fill="var(--dim)" font-size="14">{{now}}</text>`;
 }
-function machine() {
-  const m = D.mon; const gb = (x) => n(x / 1024, 1);
-  if ($('mach')) $('mach').innerHTML = !m ? '<p class="lead">Il server non ha ancora mandato le misure.</p>' : meter('Processore', `${n(m.cpu_percent)}%`, m.cpu_percent / 100) + meter('RAM', `${gb(m.ram_used_mb)} di ${gb(m.ram_total_mb)} GB`, m.ram_used_mb / m.ram_total_mb) +
-    m.gpus.map((g) => meter(esc(g.name), `${gb(g.used_mb)} di ${gb(g.total_mb)} GB`, g.used_mb / g.total_mb)).join('') + '<p class="lead">Misure vere di questo PC.</p>';
-  if ($('hw')) $('hw').innerHTML = !m ? '<p class="lead">In attesa del server.</p>' : table(['Parte', 'Riconosciuta', 'Istruzioni'], [['<b>Processore</b>', esc(m.cpu_name), esc(m.isa)], ...m.gpus.map((g) => ['<b>Scheda grafica</b>', esc(g.name), 'CUDA']), ['<b>Motore</b>', `DesireeIA ${esc(m.engine)}`, `ABI ${esc(m.abi)}`]]);
+const page = () => P[location.hash.slice(1)] ? location.hash.slice(1) : 'status';
+async function poll() {
+  try {
+    D.state = await api('state');
+    if (page() === 'log' && $('log-f')) { D.log = await api('logs'); drawLog(); }
+    document.querySelectorAll('[data-live]').forEach((e) => { const h = live[e.dataset.live](); if (e.dataset.was !== h) { e.innerHTML = h; e.dataset.was = h; } });
+    chart(); $('off').hidden = true;
+  } catch { $('off').hidden = false; }
 }
-async function poll() { try { const r = await fetch('admin/api/monitor'); if (r.ok) { D.mon = await r.json(); machine(); } } catch { /* the next round tries again */ } }
-
-function show() {
-  const id = P[location.hash.slice(1)] ? location.hash.slice(1) : 'stato';
-  $('page').innerHTML = '<p class="mark">Anteprima: persone, chiavi, modelli e misure del motore sono inventati.</p>' + P[id]();
+async function show() {
+  const id = page();
+  try {
+    if (!D.state) D.state = await api('state');
+    await Promise.all((NEED[id] || []).map(async (k) => D[k] = await api(k)));
+  } catch (e) { return toast(e.message); }
+  if (id !== page()) return;
+  $('page').innerHTML = P[id]();
   document.querySelectorAll('aside a').forEach((a) => a.getAttribute('href') === '#' + id ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
-  chart(); machine(); if (id === 'registro') { drawLog(); $('log-f').onchange = drawLog; }
-  if (id === 'modelli') $('pull').onsubmit = (e) => { e.preventDefault(); const v = $('pull-n').value.trim(); if (v) { D.pull = { name: v, k: .01 }; show(); } };
+  chart();
+  if (id === 'log') { D.log = await api('logs'); $('log-f').onchange = drawLog; drawLog(); $('log').scrollTop = 1e9; }
+  if (id === 'models') $('pull').onsubmit = (e) => { e.preventDefault(); const name = $('pull-n').value.trim(); if (name) act(async () => { await api('models/pull', 'POST', { name }); $('pull-n').value = ''; await poll(); }); };
+  if (id === 'settings') $('set').onsubmit = (e) => { e.preventDefault(); act(async () => {
+    const out = {};
+    for (const i of $('set').querySelectorAll('[name]')) {
+      const old = D.settings[i.name], v = i.type === 'number' ? (i.value === '' ? null : +i.value) : i.name === 'backend' ? i.value || null : i.value;
+      if (v !== old && !(i.name === 'temperature' && Math.abs(v - old) < 1e-4)) out[i.name] = v;
+    }
+    if (!Object.keys(out).length) return toast('{{Nothing changed}}');
+    const r = await api('settings', 'PATCH', out); D.settings = r.settings; toast(r.restart_needed ? '{{Saved. Restart the server to use the new address.}}' : '{{Saved}}');
+  }); };
 }
+const act = async (f) => { try { await f(); } catch (e) { toast(e.message); } };
 function form(title, body, ok, done) {
-  $('dlg').innerHTML = `<form method="dialog"><h2>${title}</h2><div class="form" style="grid-template-columns:1fr">${body}</div><div class="line"><button class="b q" value="no" formnovalidate>Annulla</button><button class="b" value="ok">${ok}</button></div></form>`;
-  $('dlg').returnValue = ''; $('dlg').onclose = () => { if ($('dlg').returnValue === 'ok') done(new FormData($('dlg').querySelector('form'))); }; $('dlg').showModal();
+  $('dlg').innerHTML = `<form method="dialog"><h2>${title}</h2><div class="form" style="grid-template-columns:1fr">${body}</div><div class="line"><button class="b q" value="no" formnovalidate>{{Cancel}}</button><button class="b" value="ok">${ok}</button></div></form>`;
+  $('dlg').returnValue = ''; $('dlg').onclose = () => { if ($('dlg').returnValue === 'ok') act(() => done(new FormData($('dlg').querySelector('form')))); }; $('dlg').showModal();
 }
-const rnd = () => 'dsr-' + [...crypto.getRandomValues(new Uint8Array(12))].map((b) => b.toString(16).padStart(2, '0')).join('');
+const picker = (chosen) => `<fieldset class="f"><legend>{{Models}}</legend><small>{{None ticked = all}}</small>${chatModels().map((m) => `<label class="ck"><input type="checkbox" name="models" value="${esc(m.id)}"${chosen.includes(m.id) ? ' checked' : ''}> ${esc(m.id)}</label>`).join('')}</fieldset>`;
 const actions = {
-  user(b) {
-    const u = D.users[b.dataset.i] || { name: '', group: 'Produzione', web: true, api: false, used: 0, max: 200000, seen: 'mai' };
-    form(u.name ? esc(u.name) : 'Nuovo utente', `<label class="f">Nome<input name="name" required value="${esc(u.name)}"></label><label class="f">Gruppo<select name="group">${['Amministratori', 'Produzione', 'Ufficio tecnico'].map((g) => `<option${g === u.group ? ' selected' : ''}>${g}</option>`).join('')}</select></label><label class="f">Token al giorno<input name="max" type="number" min="0" value="${u.max}"><small>0 vuol dire senza limite</small></label>`, 'Salva',
-      (f) => { Object.assign(u, { name: f.get('name'), group: f.get('group'), max: +f.get('max') }); if (!D.users.includes(u)) D.users.push(u); show(); });
+  user({ id }) {
+    const u = D.users.find((u) => u.id === id) || { login: '', name: '', group: '', role: 'user', daily_tokens: 0, models: [], web: true, api: false };
+    form(id ? esc(u.name) : '{{New user}}', `<label class="f">{{Name}}<input name="name" required value="${esc(u.name)}"></label><label class="f">{{User name}}<input name="login" required autocapitalize="none" value="${esc(u.login)}"></label><label class="f">{{Password}}<input name="password" type="password" autocomplete="new-password" minlength="10" ${id ? '' : 'required'}><small>${id ? '{{Empty = unchanged}}' : '{{At least 10 characters}}'}</small></label>
+      <label class="f">{{Group}}<input name="group" value="${esc(u.group)}"></label><label class="f">{{Role}}<select name="role"><option value="user">{{User}}</option><option value="admin"${u.role === 'admin' ? ' selected' : ''}>{{Administrator}}</option></select></label><label class="f">{{Tokens a day}}<input name="daily_tokens" type="number" min="0" value="${u.daily_tokens}"><small>{{0 = no limit}}</small></label>${picker(u.models)}${id ? `<button class="b q red" type="button" data-do="unuser" data-id="${id}">{{Delete this user}}</button>` : ''}`, '{{Save}}',
+      async (f) => { await api(id ? `users/${id}` : 'users', id ? 'PUT' : 'POST', { name: f.get('name'), login: f.get('login'), password: f.get('password'), group: f.get('group'), role: f.get('role'), daily_tokens: +f.get('daily_tokens'), models: f.getAll('models'), web: u.web, api: u.api }); show(); });
   },
+  unuser({ id }) { $('dlg').close('no'); form('{{Delete this user?}}', '<p style="margin:0">{{Their keys and chats are deleted too.}}</p>', '{{Delete}}', async () => { await api(`users/${id}`, 'DELETE'); show(); }); },
   key() {
-    form('Nuova chiave', `<label class="f">A cosa serve<input name="name" required placeholder="Agente di programmazione"></label><label class="f">Utente<select name="by">${D.users.map((u) => `<option>${esc(u.name)}</option>`).join('')}</select></label><label class="f">Modelli<select name="models"><option>Tutti</option>${D.models.map((m) => `<option>${esc(m.name)}</option>`).join('')}</select></label><label class="f">Richieste al minuto<input name="rate" type="number" min="1" value="60"></label>`, 'Crea',
-      (f) => { D.keys.unshift({ name: f.get('name'), by: f.get('by'), kind: 'OpenAI e Anthropic', models: f.get('models'), rate: `${f.get('rate')} al minuto`, seen: 'mai', on: true }); show();
-        form('Copia la chiave adesso', `<p style="margin:0">Non sarà più mostrata.</p><div class="pre" style="margin:0"><pre>${rnd()}</pre></div>`, 'Fatto', () => {}); });
+    form('{{New key}}', `<label class="f">{{What is it for}}<input name="name" required></label><label class="f">{{Belongs to}}<select name="user"><option value="">{{The server}}</option>${D.users.filter((u) => u.api).map((u) => `<option value="${u.id}">${esc(u.name)}</option>`).join('')}</select><small>{{Only users with the API turned on}}</small></label><label class="f">{{Requests a minute}}<input name="rate" type="number" min="0" value="60"><small>{{0 = no limit}}</small></label><label class="f">{{Tokens a day}}<input name="daily_tokens" type="number" min="0" value="0"><small>{{0 = no limit}}</small></label><label class="f">{{Expires}}<input name="expires" type="date"><small>{{Empty = never}}</small></label>${picker([])}`, '{{Create}}',
+      async (f) => {
+        const end = f.get('expires'), k = await api('keys', 'POST', { name: f.get('name'), user: f.get('user'), rate: +f.get('rate'), daily_tokens: +f.get('daily_tokens'), models: f.getAll('models'), expires: end ? Math.floor(new Date(end + 'T23:59:59').getTime() / 1000) : null });
+        await show(); form('{{Copy the key now}}', `<p style="margin:0">{{It is not shown again.}}</p><div class="pre" style="margin:0"><div><span>API</span><button type="button" data-copy>{{Copy}}</button></div><pre>${esc(k.key)}</pre></div>`, '{{Done}}', () => {});
+      });
   },
-  open() { D.door = { key: rnd(), end: Date.now() + $('mins').value * 6e4 }; show(); tick(); },
-  shut() { D.door = null; show(); }, test() { toast('Nell\'anteprima la misura non parte'); }, up() { toast('Nell\'anteprima il caricamento non è attivo'); }, dl() { toast('Nell\'anteprima non c\'è un registro da scaricare'); }, save() { toast('Nell\'anteprima le impostazioni non vengono salvate'); },
+  unkey({ id }) { form('{{Delete this key?}}', '<p style="margin:0">{{Programs that use it stop working.}}</p>', '{{Delete}}', async () => { await api(`keys/${id}`, 'DELETE'); show(); }); },
+  load({ id }) { toast('{{Loading}}'); return api(`models/${encodeURIComponent(id)}/load`, 'POST').then(poll); },
+  unload({ id }) { return api(`models/${encodeURIComponent(id)}/unload`, 'POST').then(poll); },
+  remove({ id }) { form('{{Delete this model?}}', `<p style="margin:0">${T('{{%1 is deleted from the disk.}}', esc(id))}</p>`, '{{Delete}}', async () => { await api(`models/${encodeURIComponent(id)}`, 'DELETE'); poll(); }); },
+  get({ name }) { return api('models/pull', 'POST', { name }).then(poll); },
+  unpull({ id }) { return api(`models/pull/${id}`, 'DELETE').then(poll); },
+  up() {
+    const i = document.createElement('input'); i.type = 'file'; i.accept = '.gguf';
+    i.onchange = () => {
+      const f = i.files[0], x = new XMLHttpRequest(); D.up = { name: f.name, k: 0 };
+      x.upload.onprogress = (e) => { D.up.k = e.loaded / e.total; }; x.open('PUT', `admin/api/models/file/${encodeURIComponent(f.name)}`);
+      x.onloadend = () => { D.up = null; toast(x.status === 200 ? '{{Uploaded}}' : JSON.parse(x.responseText || '{}').error?.message || '{{The upload stopped}}'); poll(); }; x.send(f);
+    }; i.click();
+  },
+  check: () => api('updates', 'POST', {}).then(poll),
+  update: () => api('updates', 'POST', { install: true }).then(poll),
+  clear: () => api('cache', 'DELETE').then(() => { toast('{{Cache emptied}}'); poll(); }),
+  open: () => api('tuning', 'POST', { minutes: +($('mins')?.value || 0) }).then(show),
+  shut: () => api('tuning', 'DELETE').then(show),
+  reveal() { $('pw').textContent = D.tuning.password; },
+  dl() { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([D.log.map((x) => `${new Date(x.time * 1000).toISOString()} ${x.level} ${x.source} ${x.text}`).join('\n')])); a.download = 'desireeia-server.log'; a.click(); },
 };
-function tick() { if (!D.door) return; const s = Math.max(0, Math.round((D.door.end - Date.now()) / 1000)); if (!s) { D.door = null; show(); } else if ($('left')) $('left').textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; }
 document.addEventListener('click', (e) => {
   const b = e.target.closest('button'); if (!b) return;
-  if (b.dataset.do) actions[b.dataset.do](b);
-  if ('copy' in b.dataset) (navigator.clipboard?.writeText(b.closest('.pre').querySelector('pre').textContent) ?? Promise.reject()).then(() => toast('Copiato'), () => toast('Il browser non permette la copia'));
-  if (b.dataset.load) { const m = D.models[b.dataset.load], on = m.state === 'on'; m.state = on ? '' : 'on'; m.use = on ? 'Non in memoria' : 'Pronto'; show(); }
+  if (b.dataset.do) act(() => actions[b.dataset.do](b.dataset));
+  if ('copy' in b.dataset) (navigator.clipboard?.writeText(b.closest('.pre').querySelector('pre').textContent) ?? Promise.reject()).then(() => toast('{{Copied}}'), () => toast('{{The browser does not allow copying}}'));
 });
-document.addEventListener('change', (e) => { const d = e.target.dataset?.sw; if (d) { const [a, i, k] = d.split('.'); D[a][i][k] = e.target.checked; toast(e.target.checked ? 'Accesso attivato' : 'Accesso tolto'); } });
-addEventListener('hashchange', () => { show(); $('page').scrollTop = 0; }); addEventListener('resize', chart);
-show(); poll(); setInterval(poll, 2000); setInterval(tick, 1000);
-setInterval(() => { D.speed.push(46 + 14 * Math.sin(Date.now() / 7000) + 6 * Math.random()); D.speed.shift(); chart(); }, 5000);
+document.addEventListener('change', (e) => { const d = e.target.dataset?.sw; if (d) { const [a, id, k] = d.split('/'), on = e.target.checked; api(`${a}/${id}`, 'PUT', { [k]: on }).then(() => toast(on ? '{{Turned on}}' : '{{Turned off}}'), (x) => { e.target.checked = !on; toast(x.message); }); } });
+addEventListener('hashchange', () => { show(); $('page').scrollTop = 0; }); addEventListener('resize', () => D.state && chart());
+show(); setInterval(poll, 2000);
 }
 </script>
 </body>

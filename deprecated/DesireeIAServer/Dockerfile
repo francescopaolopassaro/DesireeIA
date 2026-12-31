@@ -3,9 +3,9 @@
 # Build context MUST be the repository root (one level above this file),
 # because this needs Build/Python/desireeia - the packaged wrapper that
 # bundles the compiled linux-x64 native engine (see ../Build/build.ps1) -
-# which lives outside DesireeIAServer/ itself:
+# which lives outside this folder:
 #
-#   docker build -f DesireeIAServer/Dockerfile -t desireeia-server .
+#   docker build -f deprecated/DesireeIAServer/Dockerfile -t desireeia-server .
 #
 # Build/build.ps1 must already have produced Build/Python before this
 # runs; this image only packages what that script already built, it does
@@ -17,7 +17,7 @@ RUN useradd --create-home --uid 1000 desireeia
 
 WORKDIR /app
 COPY Build/Python /tmp/desireeia-python
-COPY DesireeIAServer /tmp/desireeia-server
+COPY deprecated/DesireeIAServer /tmp/desireeia-server
 
 RUN pip install --no-cache-dir /tmp/desireeia-python /tmp/desireeia-server \
     && rm -rf /tmp/desireeia-python /tmp/desireeia-server

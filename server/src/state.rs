@@ -5,7 +5,7 @@
 //! What every route shares, and the counters behind `/metrics` and the administration pages.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,10 +13,14 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sysinfo::System;
 
-use crate::access::{random_hex, Access, Identity};
+use crate::access::{random_hex, Access, Identity, Role};
+use crate::admin::{Chats, Pulls};
+use crate::agent::{self, Agents};
 use crate::config::Settings;
 use crate::gen::Stats;
 use crate::pool::Pool;
+use crate::tuning::Tuning;
+use crate::update::Updates;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -35,16 +39,28 @@ struct Requests {
     seconds: BTreeMap<(String, String), (f64, u64)>,
 }
 
+/// Seconds of a step of the speed history, and how many steps are kept.
+const STEP: u64 = 5;
+const STEPS: u64 = 60;
+
+#[derive(Default)]
+struct Writing {
+    /// Step, tokens, seconds spent writing them.
+    slots: VecDeque<(u64, usize, f64)>,
+    last: Option<Instant>,
+}
+
 #[derive(Default)]
 pub struct Metrics {
+    writing: Mutex<Writing>,
     requests: Mutex<Requests>,
     pub generations: AtomicU64,
     pub prompt_tokens: AtomicU64,
     pub cached_tokens: AtomicU64,
     pub completion_tokens: AtomicU64,
     pub tool_calls: AtomicU64,
-    /// Finished generations of the last minutes: end, seconds of writing, tokens, first-token wait in ms.
-    recent: Mutex<VecDeque<(u64, f64, usize, f64)>>,
+    /// Finished generations of the last minutes: end, model, figures.
+    recent: Mutex<VecDeque<(u64, String, Stats)>>,
 }
 
 impl Metrics {
@@ -55,36 +71,80 @@ impl Metrics {
         *s = (s.0 + seconds, s.1 + 1);
     }
 
-    pub fn generation(&self, s: &Stats) {
-        let add = |c: &AtomicU64, n: usize| drop(c.fetch_add(n as u64, Ordering::Relaxed));
+    pub fn generation(&self, model: &str, s: &Stats) {
+        let add = |c: &AtomicU64, n: usize| {
+            c.fetch_add(n as u64, Ordering::Relaxed);
+        };
         add(&self.generations, 1);
         add(&self.prompt_tokens, s.prompt);
         add(&self.cached_tokens, s.cached);
         add(&self.completion_tokens, s.completion);
         add(&self.tool_calls, usize::from(s.finish == "tool_calls"));
         let mut recent = lock(&self.recent);
-        recent.push_back((unix_now(), s.completion_ms / 1000.0, s.completion, s.prompt_ms));
-        while recent.len() > 5000 || recent.front().is_some_and(|r| r.0 + 300 < unix_now()) {
+        recent.push_back((unix_now(), model.into(), Stats { stopped_by: None, ..s.clone() }));
+        while recent.len() > 1000 {
             recent.pop_front();
         }
     }
 
-    /// Tokens per second in 60 steps over the last five minutes, spreading each answer over its duration,
-    /// and the mean wait for the first token in ms.
+    /// One token written, `since` being when the one before it was ready. Time in which several answers write
+    /// together counts once, so the speed is that of the whole server.
+    pub fn token(&self, since: Instant) {
+        let now = Instant::now();
+        let mut w = lock(&self.writing);
+        let from = w.last.map_or(since, |l| l.max(since));
+        let slot = unix_now() / STEP;
+        if w.slots.back().is_none_or(|s| s.0 != slot) {
+            w.slots.push_back((slot, 0, 0.0));
+        }
+        if let Some(s) = w.slots.back_mut() {
+            s.1 += 1;
+            s.2 += now.saturating_duration_since(from).as_secs_f64();
+        }
+        w.last = Some(now);
+        while w.slots.len() > STEPS as usize {
+            w.slots.pop_front();
+        }
+    }
+
+    /// Tokens per second in 60 steps over the last five minutes, measured while the engine writes and not over the
+    /// pauses, and the mean wait for the first token in ms.
     pub fn history(&self) -> (Vec<f64>, Option<f64>) {
-        let (now, step) = (unix_now() as f64, 5.0);
-        let recent = lock(&self.recent);
-        let mut out = vec![0.0; 60];
-        for &(end, seconds, tokens, _) in recent.iter() {
-            let (seconds, end) = (seconds.max(0.1), end as f64);
-            for (i, slot) in out.iter_mut().enumerate() {
-                let from = now - 300.0 + i as f64 * step;
-                let overlap = (end.min(from + step) - (end - seconds).max(from)).max(0.0);
-                *slot += tokens as f64 * overlap / seconds / step;
+        let now = unix_now() / STEP;
+        let mut out = vec![0.0; STEPS as usize];
+        for &(slot, tokens, seconds) in &lock(&self.writing).slots {
+            if let Some(i) = (slot + STEPS - 1).checked_sub(now).filter(|i| *i < STEPS) {
+                out[i as usize] = tokens as f64 / seconds.max(0.001);
             }
         }
-        let n = recent.len();
-        (out, (n > 0).then(|| recent.iter().map(|r| r.3).sum::<f64>() / n as f64))
+        let recent = lock(&self.recent);
+        let waits: Vec<f64> = recent.iter().filter(|r| r.0 + 300 >= unix_now()).map(|r| r.2.prompt_ms).collect();
+        (out, (!waits.is_empty()).then(|| waits.iter().sum::<f64>() / waits.len() as f64))
+    }
+
+    /// Whether something is being written, and the speed: of now, or of the last answer.
+    pub fn pace(&self) -> (bool, Option<f64>) {
+        let w = lock(&self.writing);
+        if w.last.is_some_and(|l| l.elapsed().as_secs() < 2) {
+            let (tokens, seconds) = w.slots.iter().rev().take(2).fold((0, 0.0), |a, s| (a.0 + s.1, a.1 + s.2));
+            return (true, Some(tokens as f64 / seconds.max(0.001)));
+        }
+        drop(w);
+        // The first token comes with the reading of the prompt.
+        let recent = lock(&self.recent);
+        (false, recent.iter().rev().map(|r| &r.2).find(|s| s.completion > 1).map(Stats::speed))
+    }
+
+    /// The last generations, newest first: only times and counts.
+    pub fn requests(&self, last: usize) -> Value {
+        let ms = |v: f64| (v * 10.0).round() / 10.0;
+        let row = |(end, model, s): &(u64, String, Stats)| {
+            let read = (s.prompt - s.cached) as f64 / (s.prompt_ms / 1000.0).max(0.001);
+            json!({ "ended": end, "model": model, "prompt_tokens": s.prompt, "cached_tokens": s.cached, "prompt_ms": ms(s.prompt_ms),
+                    "read_tokens_per_second": ms(read), "completion_tokens": s.completion, "thinking_tokens": s.reasoning,
+                    "completion_ms": ms(s.completion_ms), "write_tokens_per_second": ms(s.speed()), "finish": s.finish })
+        };
+        lock(&self.recent).iter().rev().take(last).map(row).collect()
     }
 
     pub fn render(&self, pool: &Pool) -> String {
@@ -206,6 +266,15 @@ pub struct App {
     pub metrics: Metrics,
     pub active: Arc<Active>,
     pub responses: Mutex<Responses>,
+    pub tuning: Tuning,
+    pub pulls: Pulls,
+    pub chats: Chats,
+    pub agents: Agents,
+    pub updates: Updates,
+    /// The server closes to start again.
+    pub restarting: AtomicBool,
+    /// The server speaks HTTPS itself.
+    pub secure: bool,
     pub system: Mutex<System>,
     pub started: Instant,
     /// Lets the first administrator be created from another computer.
@@ -216,6 +285,9 @@ impl App {
     pub fn new(settings: Settings) -> std::io::Result<Arc<Self>> {
         let access = Access::open(settings.data_dir().join("access.json"), &settings.api_keys)?;
         std::fs::create_dir_all(settings.models_dir())?;
+        let tuning = Tuning::load(settings.data_dir().join("dev-tuning-engine.json"))?;
+        let chats = Chats::open(settings.data_dir().join("chats"))?;
+        let secure = settings.tls_cert.is_some() || settings.tls_self_signed;
         let settings = Arc::new(RwLock::new(settings));
         Ok(Arc::new(Self {
             pool: Arc::new(Pool::new(settings.clone())),
@@ -224,6 +296,13 @@ impl App {
             metrics: Metrics::default(),
             active: Arc::default(),
             responses: Mutex::default(),
+            tuning,
+            pulls: Pulls::default(),
+            chats,
+            agents: Agents::default(),
+            updates: Updates::default(),
+            restarting: AtomicBool::new(false),
+            secure,
             system: Mutex::new(System::new_all()),
             started: Instant::now(),
             setup_code: random_hex(4),
@@ -232,6 +311,14 @@ impl App {
 
     pub fn settings(&self) -> Settings {
         self.settings.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Whether this person may use the agent, and there is one.
+    pub fn may_use_agent(&self, who: &Identity) -> bool {
+        let person = who.role == Role::Admin || self.access.user(&who.user).is_some_and(|u| u.agent);
+        let s = self.settings();
+        // Through a key it would let any program that has one run commands here.
+        person && who.key.is_empty() && !s.no_agent && agent::program(&s).is_some()
     }
 
     pub fn change_settings(&self, next: Settings) {
@@ -251,6 +338,7 @@ impl App {
         let disk = disks.iter().filter(|d| dir.starts_with(d.mount_point())).max_by_key(|d| d.mount_point().as_os_str().len());
         json!({
             "cpu_name": s.cpus().first().map(|c| c.brand().trim().to_string()),
+            "devices": crate::devices::report(s.cpus().first().map_or("", |c| c.brand().trim()), &isa.join(", "), &hw),
             "cpu_threads": hw.cpu_threads,
             "cpu_percent": s.global_cpu_usage(),
             "isa": isa.join(", "),
@@ -268,5 +356,27 @@ impl App {
             "server": VERSION,
             "uptime_s": self.started.elapsed().as_secs(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn speed_ignores_pauses() {
+        let m = Metrics::default();
+        assert_eq!(m.pace(), (false, None));
+        for _ in 0..20 {
+            let since = Instant::now() - Duration::from_millis(10);
+            // Two answers writing together: twice the tokens in the same time.
+            m.token(since);
+            m.token(since);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let (busy, speed) = m.pace();
+        assert!(busy && (150.0..=201.0).contains(&speed.unwrap()), "{speed:?}");
+        assert!(m.history().0.iter().any(|v| *v > 150.0));
     }
 }

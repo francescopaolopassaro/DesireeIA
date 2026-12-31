@@ -5,10 +5,10 @@ Copyright (c) 2026 Passaro Francesco Paolo
 Licensed under the MIT License - see LICENSE.
 
 Chat page of the DesireeIA server. One file, no build step and nothing loaded from
-other sites: it has to work on a machine without internet access. Opened from disk,
-or with ?demo, it runs on the sample data at the end of the script.
+other sites: it has to work on a machine without internet access.
+A text between double braces is translated by the server: see src/pages.rs.
 -->
-<html lang="it">
+<html lang="{{lang}}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -19,6 +19,7 @@ or with ?demo, it runs on the sample data at the end of the script.
 #app{display:grid;grid-template-columns:290px minmax(0,1fr);height:100%}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 
+.ver{margin:0;font-size:13px;line-height:1.35;color:var(--side-dim);padding:0 8px}
 aside{background:var(--side);color:var(--side-ink);display:flex;flex-direction:column;padding:16px 12px 12px;gap:12px;overflow:hidden}
 aside :focus-visible{outline-color:#fff}
 .brand{display:flex;align-items:center;gap:10px;font-size:22px;padding:0 6px}
@@ -29,6 +30,7 @@ aside :focus-visible{outline-color:#fff}
 #chats{flex:1;overflow-y:auto;margin:0 -4px;padding:0 4px}
 #chats h2{font-size:14px;font-weight:600;color:var(--side-dim);margin:14px 8px 4px}
 #chats button{display:block;width:100%;text-align:left;padding:9px 12px;min-height:44px}
+#chats .it{position:relative}#chats .it .bin{position:absolute;right:0;top:0;width:44px;padding:0;display:grid;place-items:center;opacity:0;color:inherit}#chats .it:hover .bin,#chats .bin:focus-visible{opacity:1}#chats .it:hover>button:first-child:not(:last-child),#chats .it:focus-within>button:first-child:not(:last-child){padding-right:44px}#chats [aria-current=true]+.bin{color:var(--bg)}@media(hover:none){#chats .it .bin{opacity:.7}#chats .it>button:first-child:not(:last-child){padding-right:44px}}
 #chats button:hover{background:color-mix(in srgb,var(--side-on) 60%,transparent)}
 #chats button[aria-current=true]{background:var(--side-on);font-weight:600}
 #chats span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -122,6 +124,12 @@ dialog pre{overflow-x:auto;font:14px/1.6 "Cascadia Code",Consolas,monospace}
   header{padding:8px}#model{max-width:150px}#log{padding:18px 16px 8px}footer{padding:6px 10px 10px}.tog span{display:none}.bubble{max-width:100%}
 }
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+.step{border-left:3px solid var(--line);padding:2px 0 2px 14px;margin:0 0 10px}.step summary{cursor:pointer;min-height:32px;overflow-wrap:anywhere}.step.no{border-color:var(--red)}.step.ok{border-color:var(--ok)}
+.step pre,.ask pre{margin:6px 0;padding:12px 14px;background:var(--code);color:var(--code-ink);border-radius:10px;overflow:auto;max-height:340px;font:14px/1.55 "Cascadia Code",Consolas,Menlo,monospace}.add{color:#8fe3a8}.del{color:#ff9a90}
+.ask{border:2px solid var(--hot);border-radius:14px;padding:14px 16px;margin:0 0 14px}.ask p{margin:0 0 10px;overflow-wrap:anywhere}.ask .row{display:flex;gap:8px;flex-wrap:wrap}
+.btn{min-height:42px;padding:0 16px;background:var(--key);color:var(--on-key);font-weight:600}.btn.q{background:none;color:var(--ink);border:1.5px solid var(--line)}
+#dlg textarea.code{width:100%;height:56vh;border:1.5px solid var(--line);border-radius:10px;background:var(--bg);padding:12px;font:14px/1.55 "Cascadia Code",Consolas,Menlo,monospace}
+.files button.nm{min-height:42px;text-align:left;padding:0 6px;overflow-wrap:anywhere}.files td:last-child{text-align:right}#dlg input[type=text]{width:100%;min-height:44px;border:1.5px solid var(--line);border-radius:10px;background:var(--bg);padding:0 12px}
 </style>
 </head>
 <body>
@@ -142,49 +150,55 @@ dialog pre{overflow-x:auto;font:14px/1.6 "Cascadia Code",Consolas,monospace}
   <symbol id="say" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zM17 9a4 4 0 010 6"/></symbol>
   <symbol id="web" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></symbol>
   <symbol id="mind" viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M8 15a6 6 0 118 0z"/></symbol>
+  <symbol id="bot" viewBox="0 0 24 24"><path d="M8 8l-4 4 4 4M16 8l4 4-4 4M13.500 5l-3 14"/></symbol>
+  <symbol id="folder" viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11H3z"/></symbol>
+  <symbol id="bin" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></symbol>
   <symbol id="share" viewBox="0 0 24 24"><circle cx="6" cy="12" r="2.5"/><circle cx="17" cy="6" r="2.5"/><circle cx="17" cy="18" r="2.5"/><path d="M8.300 11l6.500-3.700M8.300 13l6.500 3.700"/></symbol>
 </svg>
 
 <div id="app">
-  <aside aria-label="Conversazioni">
+  <aside aria-label="{{Chats}}">
     <div class="brand"><img src="logo.png" alt="DesireeIA"></div>
-    <button class="new" id="new"><svg class="i"><use href="#plus"/></svg>Nuova chat</button>
-    <label class="sr" for="find">Cerca nelle chat</label><input id="find" type="search" placeholder="Cerca nelle chat">
+    <button class="new" id="new"><svg class="i"><use href="#plus"/></svg>{{New chat}}</button>
+    <label class="sr" for="find">{{Search the chats}}</label><input id="find" type="search" placeholder="{{Search the chats}}">
     <nav id="chats"></nav>
     <button class="me" id="me"></button>
+    <p class="ver" id="ver"></p>
   </aside>
   <main>
     <header>
-      <button class="ico" id="menu" aria-label="Apri le conversazioni"><svg class="i"><use href="#menu-i"/></svg></button>
+      <button class="ico" id="menu" aria-label="{{Open the chats}}"><svg class="i"><use href="#menu-i"/></svg></button>
       <h1 id="title"></h1>
-      <label class="sr" for="model">Modello</label><select id="model"></select>
-      <button class="ico" id="share-b" aria-label="Condividi" title="Condividi"><svg class="i"><use href="#share"/></svg></button>
+      <label class="sr" for="model">{{Model}}</label><select id="model"></select>
+      <button class="ico" id="share-b" aria-label="{{Share}}" title="{{Share}}"><svg class="i"><use href="#share"/></svg></button>
     </header>
     <div id="log"><div class="wrap" id="msgs" aria-live="polite"></div></div>
     <footer><div class="wrap">
       <form class="box" id="form">
         <div id="tray"></div>
-        <div id="rec" hidden><b id="rec-t">0:00</b><div class="wave" id="rec-w"></div><button type="button" class="tog" id="rec-x">Annulla</button><button type="button" class="tog" id="rec-ok" aria-pressed="true">Fatto</button></div>
-        <label class="sr" for="text">Messaggio</label>
-        <textarea id="text" rows="1" placeholder="Scrivi, trascina un file o incolla un'immagine"></textarea>
+        <div id="rec" hidden><b id="rec-t">0:00</b><div class="wave" id="rec-w"></div><button type="button" class="tog" id="rec-x">{{Cancel}}</button><button type="button" class="tog" id="rec-ok" aria-pressed="true">{{Done}}</button></div>
+        <label class="sr" for="text">{{Message}}</label>
+        <textarea id="text" rows="1" placeholder="{{Write, drop a file or paste a picture}}"></textarea>
         <div class="bar">
-          <button type="button" class="ico" id="add" aria-label="Aggiungi un allegato" title="Allega"><svg class="i"><use href="#plus"/></svg></button>
-          <button type="button" class="tog" id="think" aria-pressed="true" title="Ragiona prima di rispondere"><svg class="i"><use href="#mind"/></svg><span>Ragiona</span></button>
-          <button type="button" class="tog" id="web-b" aria-pressed="false" title="Cerca sul web"><svg class="i"><use href="#web"/></svg><span>Web</span></button>
+          <button type="button" class="ico" id="add" aria-label="{{Attach}}" title="{{Attach}}"><svg class="i"><use href="#plus"/></svg></button>
+          <button type="button" class="tog" id="think" aria-pressed="false" title="{{Think before answering}}"><svg class="i"><use href="#mind"/></svg><span>{{Think}}</span></button>
+          <button type="button" class="tog" id="web-b" aria-pressed="false" title="{{Search the web}}"><svg class="i"><use href="#web"/></svg><span>Web</span></button>
+          <button type="button" class="tog" id="agent-b" aria-pressed="false" title="{{Agent: works on files and runs commands}}" hidden><svg class="i"><use href="#bot"/></svg><span>{{Agent}}</span></button>
+          <button type="button" class="ico" id="files-b" aria-label="{{Agent files}}" title="{{Agent files}}" hidden><svg class="i"><use href="#folder"/></svg></button>
           <div class="sp"></div>
-          <button type="button" class="ico" id="mic-b" aria-label="Registra un messaggio vocale" title="Registra"><svg class="i"><use href="#mic"/></svg></button>
-          <button id="send" aria-label="Invia"><svg class="i"><use href="#up"/></svg></button>
+          <button type="button" class="ico" id="mic-b" aria-label="{{Record a voice message}}" title="{{Record a voice message}}"><svg class="i"><use href="#mic"/></svg></button>
+          <button id="send" aria-label="{{Send}}"><svg class="i"><use href="#up"/></svg></button>
         </div>
       </form>
       <div class="note"><span id="stat"></span><span id="tip"></span></div>
     </div></footer>
-    <div id="drop" hidden>Lascia qui immagini, audio, video o documenti</div>
+    <div id="drop" hidden>{{Drop pictures, audio, video or documents here}}</div>
     <div id="toast" role="status" hidden></div>
   </main>
   <div id="shade"></div>
 </div>
 <div id="pop" hidden></div>
-<dialog id="dlg"><header><h1 id="dlg-t"></h1><button class="ico" id="dlg-x" aria-label="Chiudi"><svg class="i"><use href="#x"/></svg></button></header><div id="dlg-b"></div></dialog>
+<dialog id="dlg"><header><h1 id="dlg-t"></h1><button class="ico" id="dlg-x" aria-label="{{Close}}"><svg class="i"><use href="#x"/></svg></button></header><div id="dlg-b"></div></dialog>
 <input type="file" id="pick" multiple hidden>
 
 <script>
@@ -192,8 +206,10 @@ dialog pre{overflow-x:auto;font:14px/1.6 "Cascadia Code",Consolas,monospace}
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const icon = (n) => `<svg class="i" aria-hidden="true"><use href="#${n}"/></svg>`;
+const T = (s, ...a) => s.replace(/%(\d)/g, (_, i) => a[i - 1]);
+const num = (x, d = 0) => Number(x).toLocaleString('{{lang}}', { maximumFractionDigits: d });
 const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
-const size = (n) => n > 1e6 ? (n / 1e6).toFixed(1).replace('.', ',') + ' MB' : Math.max(1, Math.round(n / 1e3)) + ' KB';
+const size = (n) => n > 1e6 ? num(n / 1e6, 1) + ' MB' : Math.max(1, Math.round(n / 1e3)) + ' KB';
 const S = { chats: [], cur: null, tray: [], busy: null, me: null, models: [], filter: '' };
 let toastT;
 const toast = (t) => { $('toast').textContent = t; $('toast').hidden = false; clearTimeout(toastT); toastT = setTimeout(() => $('toast').hidden = true, 2600); };
@@ -212,7 +228,7 @@ function md(src) {
       const b = []; i++;
       while (i < L.length && !L[i].startsWith('```')) b.push(L[i++]);
       i++;
-      out.push(`<div class="pre"><div><span>${m[1] || 'testo'}</span><button data-copy>Copia</button></div><pre><code>${b.join('\n')}</code></pre></div>`);
+      out.push(`<div class="pre"><div><span>${m[1] || '{{text}}'}</span><button data-copy>{{Copy}}</button></div><pre><code>${b.join('\n')}</code></pre></div>`);
     } else if (/^\|.*\|\s*$/.test(L[i]) && /^\|[\s:|-]+\|\s*$/.test(L[i + 1] || '')) {
       const row = (r, t) => '<tr>' + r.trim().slice(1, -1).split('|').map((c) => `<${t}>${inline(c.trim())}</${t}>`).join('') + '</tr>';
       let h = row(L[i], 'th'); i += 2; let b = '';
@@ -235,7 +251,7 @@ function md(src) {
 
 // ---- attachments -----------------------------------------------------------
 const kindOf = (f) => /^image\//.test(f.type) ? 'image' : /^audio\//.test(f.type) ? 'audio' : /^video\//.test(f.type) ? 'video' : 'file';
-const KIND = { image: ['pic', 'Immagine'], audio: ['mic', 'Audio'], video: ['cam', 'Video'], file: ['file', 'Documento'] };
+const KIND = { image: ['pic', '{{Picture}}'], audio: ['mic', '{{Audio}}'], video: ['cam', '{{Video}}'], file: ['file', '{{Document}}'] };
 
 async function peaks(blob, n = 48) {
   try {
@@ -260,41 +276,59 @@ async function frames(url, n = 8) {
   return { frames: out, dur: v.duration };
 }
 async function attach(file, extra) {
-  const a = { name: file.name || 'incollato.png', bytes: file.size, kind: kindOf(file), blob: file, url: URL.createObjectURL(file), ...extra };
+  const a = { name: file.name || 'picture.png', bytes: file.size, kind: kindOf(file), blob: file, url: URL.createObjectURL(file), ...extra };
   if (a.kind === 'audio') Object.assign(a, await peaks(file));
-  if (a.kind === 'video') try { Object.assign(a, await frames(a.url)); } catch { a.kind = 'file'; toast('Questo formato video non si può leggere nel browser'); }
-  if (a.kind === 'file' && file.size < 4e5 && !/pdf|zip|office|octet/.test(file.type)) a.text = await file.text();
+  if (a.kind === 'video') try { Object.assign(a, await frames(a.url)); } catch { a.kind = 'file'; toast('{{The browser cannot read this video format}}'); }
+  if (a.kind === 'image') try { a.data = await picture(a.url); } catch { a.kind = 'file'; }
+  if (a.kind === 'audio' && file.size < 4e6) a.data = await dataUrl(file);
+  if (a.kind === 'file') {
+    const r = await fetch('documents/text', { method: 'POST', body: file });
+    if (!r.ok) { toast(T('{{%1 cannot be read here: it is not a document or text, or it is too large}}', a.name)); return null; }
+    a.text = (await r.json()).text;
+  }
   return a;
 }
-async function addFiles(list) { for (const f of list) { S.tray.push(await attach(f)); drawTray(); } $('text').focus(); }
-const info = (a) => a.kind === 'video' ? `${clock(a.dur || 0)}, ${a.frames?.length || 0} fotogrammi` : a.kind === 'audio' ? clock(a.dur || 0) : a.pages ? `${a.pages} pagine, ${size(a.bytes)}` : size(a.bytes);
+async function addFiles(list) { for (const f of list) { const a = await attach(f); if (a) S.tray.push(a); drawTray(); } $('text').focus(); }
+const info = (a) => a.kind === 'video' ? T('{{%1, %2 frames}}', clock(a.dur || 0), a.frames?.length || 0) : a.kind === 'audio' ? clock(a.dur || 0) : size(a.bytes);
 
 function drawTray() {
-  $('tray').innerHTML = S.tray.map((a, i) => `<div class="chip">${a.kind === 'image' || a.frames ? `<img src="${a.frames?.[0] || a.url}" alt="">` : icon(KIND[a.kind][0])}<div><b>${esc(a.name)}</b><small>${KIND[a.kind][1]}, ${info(a)}</small></div><button type="button" data-rm="${i}" aria-label="Togli ${esc(a.name)}">${icon('x')}</button></div>`).join('');
+  $('tray').innerHTML = S.tray.map((a, i) => `<div class="chip">${a.kind === 'image' || a.frames ? `<img src="${a.frames?.[0] || a.url}" alt="">` : icon(KIND[a.kind][0])}<div><b>${esc(a.name)}</b><small>${KIND[a.kind][1]}, ${info(a)}</small></div><button type="button" data-rm="${i}" aria-label="{{Remove}} ${esc(a.name)}">${icon('x')}</button></div>`).join('');
   canSend();
 }
 function card(a, m, i) {
   const at = `data-open="${m}.${i}"`;
-  if (a.kind === 'image') return `<div class="card"><button ${at} style="padding:0;width:100%;border-radius:0" aria-label="Ingrandisci ${esc(a.name)}"><img src="${a.url}" alt="${esc(a.alt || a.name)}"></button><div class="cap">${icon('pic')}<div><b>${esc(a.name)}</b><small>${info(a)}</small></div></div></div>`;
-  if (a.kind === 'video') return `<div class="card"><video src="${a.url}" controls playsinline preload="metadata" poster="${a.frames?.[2] || ''}"></video><div class="frames">${(a.frames || []).map((f) => `<img src="${f}" alt="">`).join('')}</div><div class="cap">${icon('cam')}<div><b>${esc(a.name)}</b><small>${info(a)}</small></div></div></div>`;
-  if (a.kind === 'audio') return `<div class="card audio"><div class="row"><button class="play" data-play="${m}.${i}" aria-label="Ascolta ${esc(a.name)}">${icon('play')}</button><div class="wave">${a.peaks.map((p) => `<i style="height:${Math.round(10 + p * 90)}%"></i>`).join('')}</div><small>${clock(a.dur)}</small></div>${a.transcript ? `<p>${esc(a.transcript)}</p>` : ''}</div>`;
+  if (a.kind === 'image') return `<div class="card"><button ${at} style="padding:0;width:100%;border-radius:0" aria-label="{{Enlarge}} ${esc(a.name)}"><img src="${a.url}" alt="${esc(a.alt || a.name)}"></button><div class="cap">${icon('pic')}<div><b>${esc(a.name)}</b><small>${info(a)}</small></div></div></div>`;
+  if (a.kind === 'video') return `<div class="card">${a.url ? `<video src="${a.url}" controls playsinline preload="metadata" poster="${a.frames?.[2] || ''}"></video>` : `<img src="${a.frames?.[2] || ''}" alt="">`}<div class="frames">${(a.frames || []).map((f) => `<img src="${f}" alt="">`).join('')}</div><div class="cap">${icon('cam')}<div><b>${esc(a.name)}</b><small>${info(a)}</small></div></div></div>`;
+  if (a.kind === 'audio') return `<div class="card audio"><div class="row"><button class="play" data-play="${m}.${i}" aria-label="{{Listen to}} ${esc(a.name)}">${icon('play')}</button><div class="wave">${a.peaks.map((p) => `<i style="height:${Math.round(10 + p * 90)}%"></i>`).join('')}</div><small>${clock(a.dur)}</small></div>${a.transcript ? `<p>${esc(a.transcript)}</p>` : ''}</div>`;
   return `<div class="card"><button class="cap" ${at} style="width:100%;text-align:left;border-radius:0">${icon('file')}<div><b>${esc(a.name)}</b><small>${info(a)}</small></div></button></div>`;
 }
 
 // ---- drawing ---------------------------------------------------------------
+const diffHtml = (d) => (Array.isArray(d) ? d.map((l) => typeof l === 'string' ? l : JSON.stringify(l)) : String(d).split('\n')).map((l) => `<span class="${/^\s*\d*\s*\+/.test(l) ? 'add' : /^\s*\d*\s*-/.test(l) ? 'del' : ''}">${esc(l)}</span>`).join('\n');
+// One thing the agent did, or asks to do.
+const WANTS = {
+  FileWrite: '{{The agent wants to write the file}}', Shell: '{{The agent wants to run}}', FileRead: '{{The agent wants to read}}',
+};
+function step(s, m, j) {
+  if (s.ask) return `<div class="ask"><p><b>${s.ask === 'question' ? esc(s.what) : `${WANTS[s.name] || '{{The agent asks to:}}'} ${esc(s.what)}`}</b></p>${s.command && s.command !== s.what ? `<pre>${esc(s.command)}</pre>` : ''}${s.diff?.length ? `<pre>${diffHtml(s.diff)}</pre>` : ''}<div class="row">${s.ask === 'question'
+    ? (s.options || []).map((o) => `<button class="btn q" data-say="${m}.${j}" data-v="${esc(o)}">${esc(o)}</button>`).join('') + `<button class="btn" data-say="${m}.${j}">{{Write the answer}}</button>`
+    : `<button class="btn" data-ok="${m}.${j}">{{Allow}}</button><button class="btn q" data-all="${m}.${j}">{{Allow everything in this answer}}</button><button class="btn q" data-no="${m}.${j}">{{Refuse}}</button>`}</div></div>`;
+  return `<details class="step ${s.ok === false ? 'no' : s.ok ? 'ok' : ''}"><summary><b>${esc(s.name)}</b> ${esc(s.brief || '')}</summary>${s.diff?.length ? `<pre>${diffHtml(s.diff)}</pre>` : ''}${s.output ? `<pre>${esc(s.output)}</pre>` : ''}</details>`;
+}
 function msgHtml(m, i) {
   const media = m.files?.length ? `<div class="media">${m.files.map((a, j) => card(a, i, j)).join('')}</div>` : '';
   if (m.role === 'user') return `<div class="msg user">${media}${m.text ? `<div class="bubble">${esc(m.text)}</div>` : ''}</div>`;
   const live = m.live ? ' caret' : '';
   return `<div class="msg"><div class="who"><img src="icon-96.png" alt="">${esc(m.model || 'DesireeIA')}</div>` +
-    (m.think ? `<details class="think"${m.live && !m.text ? ' open' : ''}><summary>${m.live && !m.text ? 'Sto ragionando' : `Ha ragionato per ${m.thinkS || 1} secondi`}</summary><div>${esc(m.think)}</div></details>` : '') +
+    (m.think ? `<details class="think"${m.live && !m.text ? ' open' : ''}><summary>${m.live && !m.text ? '{{Thinking}}' : T('{{Thought for %1 s}}', m.thinkS || 1)}</summary><div>${esc(m.think)}</div></details>` : '') +
+    (m.steps || []).map((s, j) => step(s, i, j)).join('') +
     `<div class="body${live}">${m.wait ? `<p>${esc(m.wait)}</p>` : md(m.text || '')}</div>${media}` +
     (m.sources && !m.live ? `<div class="src">${m.sources.map((s, j) => `<button data-src="${i}.${j}">${icon(s.icon)}${esc(s.label)}</button>`).join('')}</div>` : '') +
-    (m.live ? '' : `<div class="acts"><button class="ico" data-act="copy" data-i="${i}" aria-label="Copia" title="Copia">${icon('copy')}</button><button class="ico" data-act="say" data-i="${i}" aria-label="Leggi ad alta voce" title="Leggi ad alta voce">${icon('say')}</button><button class="ico" data-act="redo" data-i="${i}" aria-label="Rigenera" title="Rigenera">${icon('redo')}</button>${m.stat ? `<span>${esc(m.stat)}</span>` : ''}</div>`) + '</div>';
+    (m.live ? '' : `<div class="acts"><button class="ico" data-act="copy" data-i="${i}" aria-label="{{Copy}}" title="{{Copy}}">${icon('copy')}</button><button class="ico" data-act="say" data-i="${i}" aria-label="{{Read aloud}}" title="{{Read aloud}}">${icon('say')}</button><button class="ico" data-act="redo" data-i="${i}" aria-label="{{Answer again}}" title="{{Answer again}}">${icon('redo')}</button>${m.stat ? `<span>${esc(m.stat)}</span>` : ''}</div>`) + '</div>';
 }
 function drawLog() {
-  const c = S.cur; $('title').textContent = c.title;
-  $('msgs').innerHTML = c.msgs.length ? c.msgs.map(msgHtml).join('') : `<div style="padding:12vh 0;text-align:center"><img src="logo.png" alt="DesireeIA" class="logo" style="width:min(100%,460px)"><h2 style="font-size:32px;line-height:1.1;margin:12px 0">Ciao ${esc(S.me.name.split(' ')[0])}, da dove partiamo?</h2></div>`;
+  const c = S.cur; $('title').textContent = c.title; $('form').hidden = !c.mine;
+  $('msgs').innerHTML = c.msgs.length ? c.msgs.map(msgHtml).join('') : `<div style="padding:12vh 0;text-align:center"><img src="logo.png" alt="DesireeIA" class="logo" style="width:min(100%,460px)"><h2 style="font-size:32px;line-height:1.1;margin:12px 0">${S.me.account ? T('{{Hello %1, where do we start?}}', esc(S.me.name.split(' ')[0])) : '{{Where do we start?}}'}</h2></div>`;
   $('log').scrollTop = c.msgs.length ? 1e9 : 0;
 }
 function drawLast() {
@@ -304,17 +338,22 @@ function drawLast() {
   if (near) l.scrollTop = 1e9;
 }
 function drawChats() {
-  const f = S.filter.toLowerCase(), hit = S.chats.filter((c) => !f || (c.title + c.msgs.map((m) => m.text).join(' ')).toLowerCase().includes(f));
+  const f = S.filter.toLowerCase(), hit = S.chats.filter((c) => !f || (c.title + (c.msgs || []).map((m) => m.text).join(' ')).toLowerCase().includes(f));
   const groups = [...new Set(hit.map((c) => c.group))];
-  $('chats').innerHTML = groups.map((g) => `<h2>${esc(g)}</h2>` + hit.filter((c) => c.group === g).map((c) => `<button data-chat="${S.chats.indexOf(c)}" aria-current="${c === S.cur}"><span>${esc(c.title)}</span>${c.by ? `<small>${esc(c.by)}</small>` : ''}</button>`).join('')).join('') || '<h2>Nessuna chat trovata</h2>';
+  $('chats').innerHTML = groups.map((g) => `<h2>${esc(g)}</h2>` + hit.filter((c) => c.group === g).map((c) => `<div class="it"><button data-chat="${S.chats.indexOf(c)}" aria-current="${c === S.cur}"><span>${esc(c.title)}</span>${c.by ? `<small>${esc(c.by)}</small>` : ''}</button>${c.mine && c.saved ? `<button class="bin" data-bin="${S.chats.indexOf(c)}" aria-label="${esc(T('{{Delete %1}}', c.title))}">${icon('bin')}</button>` : ''}</div>`).join('')).join('') || '<h2>{{No chat found}}</h2>';
 }
 function drawMe() {
-  $('me').innerHTML = `<span class="face">${esc(S.me.name.split(' ').map((w) => w[0]).join('').slice(0, 2))}</span><span style="flex:1"><b>${esc(S.me.name)}</b><small>${esc(S.me.role)}</small></span>`;
+  $('me').innerHTML = `<span class="face">${esc(S.me.name.split(' ').map((w) => w[0]).join('').slice(0, 2))}</span><span style="flex:1"><b>${S.me.account ? esc(S.me.name) : '{{This computer}}'}</b><small>${S.me.admin ? '{{Administrator}}' : '{{User}}'}</small></span>`;
 }
 const canSend = () => { $('send').disabled = !S.busy && !$('text').value.trim() && !S.tray.length; };
-function setBusy(b) { S.busy = b; $('send').innerHTML = icon(b ? 'stop' : 'up'); $('send').setAttribute('aria-label', b ? 'Ferma' : 'Invia'); canSend(); }
-function openChat(c) { S.busy?.abort(); S.cur = c; drawChats(); drawLog(); $('app').classList.remove('open'); }
-function newChat() { const c = { title: 'Nuova chat', group: 'Oggi', msgs: [] }; S.chats.unshift(c); openChat(c); $('text').focus(); }
+function setBusy(b) { S.busy = b; $('send').innerHTML = icon(b ? 'stop' : 'up'); $('send').setAttribute('aria-label', b ? '{{Stop}}' : '{{Send}}'); canSend(); }
+async function openChat(c) {
+  S.busy?.abort(); if (!c.msgs) try { await backend.load(c); } catch (e) { return toast(e.message); }
+  S.cur = c; drawChats(); drawLog(); $('app').classList.remove('open');
+}
+function newChat() {
+  S.chats = S.chats.filter((c) => c.saved !== false || c.msgs.length);
+  const c = { id: newId(), title: '{{New chat}}', group: '{{Today}}', mine: true, saved: false, msgs: [] }; S.chats.unshift(c); openChat(c); $('text').focus(); }
 
 // ---- conversation ----------------------------------------------------------
 async function answer() {
@@ -323,21 +362,21 @@ async function answer() {
   const t0 = performance.now(); let paint = 0;
   const show = () => { if (!paint && c === S.cur) paint = requestAnimationFrame(() => { paint = 0; if (c === S.cur && m.live) drawLast(); }); };
   try {
-    for await (const e of backend.reply(c, { think: $('think').ariaPressed === 'true', web: $('web-b').ariaPressed === 'true', signal: stop.signal })) {
+    for await (const e of (S.me.agent && $('agent-b').ariaPressed === 'true' ? backend.work : backend.reply)(c, { think: $('think').ariaPressed === 'true', web: $('web-b').ariaPressed === 'true', signal: stop.signal })) {
       if (e.wait !== undefined) m.wait = e.wait;
       if (e.think) { m.wait = ''; m.think += e.think; }
       if (e.text) { m.wait = ''; if (!m.text) m.thinkS = Math.max(1, Math.round((performance.now() - t0) / 1000)); m.text += e.text; }
       if (e.done) Object.assign(m, e.done);
       show();
     }
-  } catch (e) { if (e.name !== 'AbortError') m.text += `\n\n**Errore:** ${e.message}`; else m.stat = 'Interrotta'; }
-  m.live = false; m.wait = ''; setBusy(null); if (c === S.cur) drawLast();
+  } catch (e) { if (e.name !== 'AbortError') m.text += `\n\n**{{Error:}}** ${e.message}`; else m.stat = '{{Stopped}}'; }
+  m.live = false; m.wait = ''; if (S.busy === stop) setBusy(null); if (c === S.cur) drawLast(); await backend.save(c); drawChats();
 }
 function send() {
   if (S.busy) return S.busy.abort();
   const text = $('text').value.trim(); if (!text && !S.tray.length) return;
   S.cur.msgs.push({ role: 'user', text, files: S.tray });
-  if (S.cur.title === 'Nuova chat') S.cur.title = (text || S.tray[0].name).slice(0, 48);
+  if (S.cur.msgs.length === 1) S.cur.title = (text || S.tray[0].name).slice(0, 48);
   S.tray = []; $('text').value = ''; grow(); drawTray(); drawChats(); answer();
 }
 const grow = () => { const t = $('text'); t.style.height = 'auto'; t.style.height = t.scrollHeight + 'px'; canSend(); };
@@ -346,7 +385,7 @@ const grow = () => { const t = $('text'); t.style.height = 'auto'; t.style.heigh
 let rec;
 async function record() {
   let stream;
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch { return toast('Il microfono non è disponibile o non è autorizzato'); }
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch { return toast('{{The microphone is not available or not allowed}}'); }
   const r = new MediaRecorder(stream), parts = [], ac = new AudioContext(), an = ac.createAnalyser(), buf = new Uint8Array(an.fftSize), t0 = Date.now(), lv = Array(60).fill(.05);
   ac.createMediaStreamSource(stream).connect(an); r.ondataavailable = (e) => parts.push(e.data); r.start();
   $('rec').hidden = false; $('text').hidden = true;
@@ -356,7 +395,7 @@ async function record() {
   }, 90);
   rec = (keep) => {
     clearInterval(tick); rec = null; $('rec').hidden = true; $('text').hidden = false;
-    r.onstop = () => { stream.getTracks().forEach((t) => t.stop()); ac.close(); if (keep) addFiles([new File(parts, 'messaggio-vocale.webm', { type: 'audio/webm' })]); };
+    r.onstop = () => { stream.getTracks().forEach((t) => t.stop()); ac.close(); if (keep) addFiles([new File(parts, 'voice-message.webm', { type: 'audio/webm' })]); };
     r.stop();
   };
 }
@@ -371,13 +410,13 @@ function play(btn, a) {
   au.onended = stop; btn.innerHTML = icon('pause'); playing = { btn, stop }; au.play().catch(stop);
 }
 function view(title, html) { $('dlg-t').textContent = title; $('dlg-b').innerHTML = html; $('dlg').showModal(); }
-function openFile(a) { view(a.name, a.kind === 'image' ? `<img src="${a.url}" alt="">` : a.text ? `<pre>${esc(a.text)}</pre>` : '<p>Anteprima non disponibile per questo documento.</p>'); }
+function openFile(a) { view(a.name, a.kind === 'image' ? `<img src="${a.url}" alt="">` : a.text ? `<pre>${esc(a.text)}</pre>` : '<p>{{No preview for this document.}}</p>'); }
 function pop(at, items) {
   const p = $('pop'); p.innerHTML = items.map((x, i) => `<button data-p="${i}">${icon(x[0])}${esc(x[1])}</button>`).join(''); p.hidden = false;
   const r = at.getBoundingClientRect(); p.style.left = Math.min(r.left, innerWidth - p.offsetWidth - 8) + 'px'; p.style.top = Math.max(8, r.top - p.offsetHeight - 8) + 'px';
   p.onclick = (e) => { const b = e.target.closest('button'); if (b) { p.hidden = true; items[b.dataset.p][2](); } };
 }
-const copy = (t) => (navigator.clipboard?.writeText(t) ?? Promise.reject()).then(() => toast('Copiato'), () => toast('Il browser non permette la copia'));
+const copy = (t) => (navigator.clipboard?.writeText(t) ?? Promise.reject()).then(() => toast('{{Copied}}'), () => toast('{{The browser does not allow copying}}'));
 
 // ---- events ----------------------------------------------------------------
 $('form').onsubmit = (e) => { e.preventDefault(); send(); };
@@ -387,11 +426,12 @@ $('text').onpaste = (e) => { if (e.clipboardData.files.length) { e.preventDefaul
 $('new').onclick = newChat;
 $('find').oninput = (e) => { S.filter = e.target.value; drawChats(); };
 $('menu').onclick = () => $('app').classList.add('open'); $('shade').onclick = () => $('app').classList.remove('open');
-$('chats').onclick = (e) => { const b = e.target.closest('button'); if (b) openChat(S.chats[b.dataset.chat]); };
-for (const id of ['think', 'web-b']) $(id).onclick = () => $(id).setAttribute('aria-pressed', $(id).getAttribute('aria-pressed') !== 'true');
+$('chats').onclick = (e) => { const b = e.target.closest('button'); if (b?.dataset.bin) backend.remove([S.chats[b.dataset.bin]]); else if (b) openChat(S.chats[b.dataset.chat]); };
+$('files-b').onclick = () => showFiles();
+for (const id of ['think', 'web-b', 'agent-b']) $(id).onclick = () => $(id).setAttribute('aria-pressed', $(id).getAttribute('aria-pressed') !== 'true');
 const pick = (accept) => { $('pick').accept = accept; $('pick').click(); };
 $('pick').onchange = (e) => { addFiles([...e.target.files]); e.target.value = ''; };
-$('add').onclick = (e) => { e.stopPropagation(); pop($('add'), [['pic', 'Immagine', () => pick('image/*')], ['cam', 'Video', () => pick('video/*')], ['mic', 'File audio', () => pick('audio/*')], ['file', 'Documento o codice', () => pick('')]]); };
+$('add').onclick = (e) => { e.stopPropagation(); pop($('add'), [['pic', '{{Picture}}', () => pick('image/*')], ['cam', '{{Video}}', () => pick('video/*')], ['mic', '{{Audio file}}', () => pick('audio/*')], ['file', '{{Document or code}}', () => pick('')]]); };
 document.addEventListener('click', (e) => { if (!$('pop').hidden && !$('pop').contains(e.target)) $('pop').hidden = true; });
 $('mic-b').onclick = () => rec ? rec(true) : record(); $('rec-ok').onclick = () => rec?.(true); $('rec-x').onclick = () => rec?.(false);
 $('tray').onclick = (e) => { const b = e.target.closest('[data-rm]'); if (b) { S.tray.splice(b.dataset.rm, 1); drawTray(); } };
@@ -400,13 +440,15 @@ $('me').onclick = () => backend.account(); $('share-b').onclick = () => backend.
 $('msgs').onclick = (e) => {
   const b = e.target.closest('button'); if (!b) return;
   const at = (v) => { const [m, i] = v.split('.'); return S.cur.msgs[m].files[i]; };
+  for (const k of ['ok', 'all', 'no']) if (b.dataset[k]) { const [m, j] = b.dataset[k].split('.'), msg = S.cur.msgs[m]; if (k === 'all') msg.auto = true; settle(S.cur, msg, msg.steps[j], k !== 'no'); }
+  if (b.dataset.say) { const [m, j] = b.dataset.say.split('.'), msg = S.cur.msgs[m], s = msg.steps[j]; if (b.dataset.v) settle(S.cur, msg, s, b.dataset.v); else { view(s.what, '<p><input type="text" id="said"></p><p><button class="btn" id="said-ok">{{Send}}</button></p>'); $('said-ok').onclick = () => { $('dlg').close(); settle(S.cur, msg, s, $('said').value); }; } }
   if (b.dataset.open) openFile(at(b.dataset.open));
   if (b.dataset.play) play(b, at(b.dataset.play));
   if ('copy' in b.dataset) copy(b.closest('.pre').querySelector('code').textContent);
-  if (b.dataset.src) { const [m, j] = b.dataset.src.split('.'), s = S.cur.msgs[m].sources[j]; view(s.label, s.img ? `<img src="${s.img()}" alt="">` : `<p>${esc(s.quote)}</p>`); }
+  if (b.dataset.src) { const [m, j] = b.dataset.src.split('.'), s = S.cur.msgs[m].sources[j]; if (/^https?:/.test(s.url)) open(s.url, '_blank', 'noopener,noreferrer'); }
   const i = +b.dataset.i;
   if (b.dataset.act === 'copy') copy(S.cur.msgs[i].text);
-  if (b.dataset.act === 'say') { const was = speechSynthesis.speaking; speechSynthesis.cancel(); if (!was) { const u = new SpeechSynthesisUtterance(S.cur.msgs[i].text.replace(/```[\s\S]*?```|[|*#`]/g, ' ')); u.lang = 'it-IT'; speechSynthesis.speak(u); } }
+  if (b.dataset.act === 'say') { const was = speechSynthesis.speaking; speechSynthesis.cancel(); if (!was) { const u = new SpeechSynthesisUtterance(S.cur.msgs[i].text.replace(/```[\s\S]*?```|[|*#`]/g, ' ')); u.lang = '{{lang}}'; speechSynthesis.speak(u); } }
   if (b.dataset.act === 'redo' && !S.busy) { S.cur.msgs.splice(i); answer(); }
 };
 let depth = 0; const hasFiles = (e) => e.dataTransfer?.types.includes('Files');
@@ -415,82 +457,188 @@ addEventListener('dragleave', (e) => { if (hasFiles(e) && --depth <= 0) { depth 
 addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
 addEventListener('drop', (e) => { if (hasFiles(e)) { e.preventDefault(); depth = 0; $('drop').hidden = true; addFiles([...e.dataTransfer.files]); } });
 
-// ---- sample data -----------------------------------------------------------
-const sleep = (ms, sig) => new Promise((ok, no) => { const t = setTimeout(ok, ms); sig?.addEventListener('abort', () => { clearTimeout(t); no(new DOMException('', 'AbortError')); }); });
-const demo = {
-  belt(g, w, h, t) {
-    g.fillStyle = '#d9d3c4'; g.fillRect(0, 0, w, h); g.fillStyle = '#b9b19d'; g.fillRect(0, h * .72, w, h * .28);
-    g.fillStyle = '#6f7a80'; g.fillRect(w * .1, h * .08, w * .05, h * .64); g.fillRect(w * .84, h * .08, w * .05, h * .64); g.fillStyle = '#8a969c'; g.fillRect(w * .06, h * .08, w * .87, h * .09);
-    const y = h * .56 + Math.sin(t * 9) * h * .006;
-    g.fillStyle = '#2e3233'; g.beginPath(); g.roundRect(w * .04, y, w * .92, h * .13, h * .065); g.fill();
-    for (let i = 0; i < 8; i++) { const x = w * (.09 + i * .117), bad = i === 5; g.fillStyle = bad ? '#c8472f' : '#aeb7bb'; g.beginPath(); g.arc(x, y + h * .065, h * .045, 0, 7); g.fill(); g.strokeStyle = '#2e3233'; g.lineWidth = h * .012; g.beginPath(); const a = t * (bad ? 2 : 6); g.moveTo(x, y + h * .065); g.lineTo(x + Math.cos(a) * h * .04, y + h * .065 + Math.sin(a) * h * .04); g.stroke(); }
-    for (let i = -1; i < 4; i++) { const x = ((i * .3 + t * .13) % 1.2) * w - w * .1, lift = Math.abs(x / w - .62) < .09 ? h * .02 * Math.sin(t * 30) : 0, s = h * .24; g.fillStyle = '#c99a5b'; g.fillRect(x, y - s + lift, s * 1.15, s); g.fillStyle = '#a87c42'; g.fillRect(x + s * .9, y - s + lift, s * .25, s); g.fillStyle = '#ead7b4'; g.fillRect(x + s * .3, y - s + lift, s * .2, s); }
-  },
-  still(t, w = 960, h = 600) { const c = document.createElement('canvas'); c.width = w; c.height = h; demo.belt(c.getContext('2d'), w, h, t); return c; },
-  async video() {
-    const c = demo.still(0, 640, 400), g = c.getContext('2d'), r = new MediaRecorder(c.captureStream(24)), p = []; r.ondataavailable = (e) => p.push(e.data); r.start();
-    const t0 = performance.now(); await new Promise((ok) => { const id = setInterval(() => { const t = (performance.now() - t0) / 1000; demo.belt(g, 640, 400, t); if (t > 4) { clearInterval(id); ok(); } }, 40); });
-    await new Promise((ok) => { r.onstop = ok; r.stop(); }); return new File(p, 'nastro-linea-2.webm', { type: 'video/webm' });
-  },
-  hum() {
-    const n = 8000 * 6, b = new DataView(new ArrayBuffer(44 + n * 2)), s = (o, t) => [...t].forEach((c, i) => b.setUint8(o + i, c.charCodeAt()));
-    s(0, 'RIFF'); b.setUint32(4, 36 + n * 2, true); s(8, 'WAVEfmt '); b.setUint32(16, 16, true); b.setUint16(20, 1, true); b.setUint16(22, 1, true); b.setUint32(24, 8000, true); b.setUint32(28, 16000, true); b.setUint16(32, 2, true); b.setUint16(34, 16, true); s(36, 'data'); b.setUint32(40, n * 2, true);
-    for (let i = 0; i < n; i++) { const t = i / 8000, k = Math.exp(-((t * 2) % 1) * 9), v = .12 * Math.sin(377 * t) + .06 * Math.sin(754 * t) + .5 * k * Math.sin(1500 * t) * (.6 + .4 * Math.sin(t)); b.setInt16(44 + i * 2, v * 24000, true); }
-    return new File([b.buffer], 'rumore-rullo.wav', { type: 'audio/wav' });
-  },
+// The name written in the model's file, unless two models share it.
+const label = (m) => { const own = m.meta?.info.name; return own && S.models.filter((o) => o.meta?.info.name === own).length === 1 ? own : m.id; };
+
+// ---- agent -----------------------------------------------------------------
+const settle = async (c, m, s, v) => {
+  const q = s.ask === 'question'; delete s.ask; if (q) s.output = v; else m.steps.splice(m.steps.indexOf(s), 1); if (c === S.cur) drawLast();
+  try { await api(`agent/${c.id}/reply`, 'POST', q ? { type: 'answer', id: s.id, text: v } : { type: 'permission', id: s.id, allow: !!v }); } catch (e) { toast(e.message); }
 };
-const CSV = 'ora,rullo,temperatura_c,vibrazione_mm_s\n08:00,6,41,2.1\n09:00,6,48,3.4\n10:00,6,57,5.2\n11:00,6,66,7.9\n';
-const ANSWER = `Il problema è il **rullo 6**: gira molto più lento degli altri e i pacchi sobbalzano quando ci passano sopra.
+const at = (path = '') => `agent-files${path && '/' + path.split('/').map(encodeURIComponent).join('/')}?folder=${encodeURIComponent(S.cur.folder || '')}`;
+async function showFiles() {
+  let list = []; try { list = await api(at()); } catch (e) { toast(e.message); S.cur.folder = ''; }
+  view('{{Agent files}}', (S.me.admin ? `<p><label>{{Project folder on the server (empty = your own)}}<input type="text" id="fold" value="${esc(S.cur.folder || '')}"></label></p>` : '') +
+    `<p><button class="btn q" id="f-up">{{Upload a file}}</button></p>` + (list.length ? `<table class="files"><tbody>${list.map((f, i) => `<tr><td><button class="nm" data-f="${i}">${esc(f.name)}</button></td><td>${size(f.bytes)}</td><td><a href="${esc(at(f.name))}" download="${esc(f.name.split('/').pop())}">{{Download}}</a></td></tr>`).join('')}</tbody></table>` : '<p>{{No files yet.}}</p>'));
+  if ($('fold')) $('fold').onchange = (e) => { S.cur.folder = e.target.value.trim(); $('dlg').close(); showFiles(); };
+  $('f-up').onclick = () => { const i = document.createElement('input'); i.type = 'file'; i.multiple = true; i.onchange = async () => { try { for (const f of i.files) await send_(f.name, f); } catch (e) { toast(e.message); } $('dlg').close(); showFiles(); }; i.click(); };
+  $('dlg-b').onclick = (e) => { const b = e.target.closest('[data-f]'); if (b) editFile(list[b.dataset.f]); };
+}
+async function send_(name, body) { const r = await fetch(at(name), { method: 'PUT', body }); if (!r.ok) throw new Error((await r.json()).error.message); }
+async function editFile(f) {
+  if (f.bytes > 1e6) return toast('{{Too large to edit here: download it}}');
+  const text = await (await fetch(at(f.name))).text(); $('dlg').close();
+  if (text.includes('\0')) return toast('{{This is not a text file: download it}}');
+  view(f.name, `<textarea class="code" id="code" spellcheck="false"></textarea><p><button class="btn" id="f-ok">{{Save}}</button> <button class="btn q" id="f-back">{{All files}}</button> <button class="btn q" id="f-del" style="color:var(--red)">{{Delete}}</button></p>`);
+  $('dlg-b').onclick = null; $('code').value = text;
+  $('f-ok').onclick = () => send_(f.name, $('code').value).then(() => toast('{{Saved}}'), (e) => toast(e.message));
+  $('f-back').onclick = () => { $('dlg').close(); showFiles(); };
+  $('f-del').onclick = async () => { try { await api(at(f.name), 'DELETE'); } catch (e) { toast(e.message); } $('dlg').close(); showFiles(); };
+}
+const brief = (a) => { let o = a; if (typeof a === 'string') try { o = JSON.parse(a); } catch { return a.slice(0, 120); } return o ? String(o.file ?? o.path ?? o.file_path ?? o.command ?? o.pattern ?? o.query ?? o.url ?? Object.values(o)[0] ?? '').slice(0, 120) : ''; };
 
-| Prova | Cosa mostra |
-|---|---|
-| Video | Il rullo 6 gira a circa un terzo della velocità |
-| Audio | Due colpi al secondo, sempre alla stessa distanza |
-| Dati | Da 41 a 66 °C in tre ore, vibrazione da 2,1 a 7,9 mm/s |
-
-Un colpo regolare insieme a una temperatura che sale fa pensare al cuscinetto, non alla cinghia.
-
-### Cosa fare
-1. Fermare la linea e bloccare l'alimentazione.
-2. Girare il rullo 6 a mano: se gratta, il cuscinetto va cambiato.
-3. Controllare anche i rulli 5 e 7, che ora portano più carico.
-
-Per ricevere un avviso prima che succeda di nuovo:
-
-\`\`\`python
-import csv
-
-for r in csv.DictReader(open("sensori.csv")):
-    if float(r["vibrazione_mm_s"]) > 4.5:
-        print(f'{r["ora"]}: controllare il rullo {r["rullo"]}')
-\`\`\``;
+// ---- server ----------------------------------------------------------------
+async function api(path, method = 'GET', body) {
+  const r = await fetch(path, { method, ...(body && { body: JSON.stringify(body) }) });
+  if (r.status === 401) { location.replace('login.html'); return new Promise(() => {}); }
+  if (!r.ok) throw new Error((await r.json().catch(() => null))?.error?.message || `HTTP ${r.status}`);
+  return r.status === 204 ? null : r.json();
+}
+const day = (t) => { const d = Math.floor((new Date().setHours(0, 0, 0, 0) - new Date(t * 1000).setHours(0, 0, 0, 0)) / 864e5); return d <= 0 ? '{{Today}}' : d === 1 ? '{{Yesterday}}' : d < 7 ? '{{This week}}' : '{{Older}}'; };
+const newId = () => [...crypto.getRandomValues(new Uint8Array(12))].map((b) => b.toString(16).padStart(2, '0')).join('');
+const row = (c) => ({ ...c, saved: true, by: c.by ? T('{{from %1}}', c.by) : '', group: c.mine ? day(c.updated) : '{{Shared with me}}', msgs: null });
+const dataUrl = (blob) => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = no; r.readAsDataURL(blob); });
+// Pictures go to the model at a size it can use, in a format it can read.
+async function picture(url) {
+  const i = new Image(); i.src = url; await i.decode();
+  const k = Math.min(1, 1536 / Math.max(i.naturalWidth, i.naturalHeight)), c = document.createElement('canvas');
+  c.width = Math.max(1, i.naturalWidth * k); c.height = Math.max(1, i.naturalHeight * k);
+  const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(i, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', .9);
+}
+async function transcript(a) {
+  const f = new FormData(); f.append('file', a.blob, a.name); f.append('language', '{{lang}}');
+  const r = await fetch('v1/audio/transcriptions', { method: 'POST', body: f });
+  if (!r.ok) throw new Error((await r.json()).error.message);
+  return (await r.json()).text;
+}
+function content(m) {
+  const text = [], parts = [];
+  for (const a of m.files || []) {
+    if (a.kind === 'image' && a.data) parts.push(a.data);
+    if (a.kind === 'video') { text.push(`[Video "${a.name}", ${clock(a.dur || 0)}: ${a.frames.length} frames at regular intervals]`); parts.push(...a.frames); }
+    if (a.kind === 'audio') text.push(`[Audio "${a.name}"]\n${a.transcript || ''}`);
+    if (a.text !== undefined && a.kind === 'file') text.push(`[File "${a.name}"]\n${a.text}`);
+  }
+  text.push(m.text);
+  const all = text.filter(Boolean).join('\n\n');
+  return parts.length ? [...parts.map((url) => ({ type: 'image_url', image_url: { url } })), { type: 'text', text: all }] : all;
+}
 const backend = {
   async start() {
-    S.me = { name: 'Giulia Ferri', role: 'Amministratore' };
-    S.models = ['Qwen3 VL 8B', 'Qwen4 35B', 'Gemma 4 12B'];
-    $('stat').innerHTML = '<span class="dot"></span>Motore pronto, 3 persone collegate'; $('tip').textContent = 'Esempio con dati inventati';
-    const img = await attach(new File([await new Promise((ok) => demo.still(1.7).toBlob(ok, 'image/jpeg', .9))], 'rullo-6.jpg', { type: 'image/jpeg' }), { alt: 'Nastro trasportatore con un rullo rosso' });
-    const aud = await attach(demo.hum(), { transcript: 'Nota: rumore di fondo, colpi regolari. Nessun parlato.' });
-    const csv = await attach(new File([CSV], 'sensori.csv', { type: 'text/csv' }));
-    const m = { role: 'user', text: 'La linea 2 fa questo rumore da stamattina. Ti lascio video, foto, audio e i dati dei sensori. Cosa controllo per primo?', files: [img, aud, csv] };
-    const c = { title: 'Rumore sul nastro della linea 2', group: 'Oggi', msgs: [m, { role: 'assistant', model: S.models[0], think: 'Nel video i rulli girano alla stessa velocità, tranne il sesto.\nI colpi nell\'audio sono periodici: qualcosa che ruota, non un urto casuale.\nIl CSV riguarda proprio il rullo 6, e temperatura e vibrazione crescono insieme.', thinkS: 4, text: ANSWER, stat: '412 token, 38 al secondo', sources: [{ icon: 'cam', label: 'Video a 0:02', img: () => demo.still(2).toDataURL() }, { icon: 'mic', label: 'Audio, 2 colpi al secondo', quote: 'Colpi regolari ogni mezzo secondo per tutta la registrazione.' }, { icon: 'file', label: 'sensori.csv, riga 5', quote: '11:00, rullo 6: 66 °C, 7,9 mm/s' }] }] };
-    const t = (title, group, by) => ({ title, group, by, msgs: [{ role: 'user', text: title + '?', files: [] }, { role: 'assistant', model: S.models[1], text: 'Questa è una conversazione di esempio.' }] });
-    S.chats = [c, t('Riassunto riunione di lunedì', 'Oggi'), t('Traduzione manuale pompa in inglese', 'Ieri'), t('Script per i report settimanali', 'Ieri'), t('Turni di gennaio', 'Condivise con me', 'da Marco Rinaldi'), t('Procedura di avvio della linea', 'Condivise con me', 'da Sara Conti')];
-    demo.video().then((f) => attach(f)).then((v) => { m.files.unshift(v); if (S.cur === c) { const y = $('log').scrollTop; drawLog(); $('log').scrollTop = y; } }).catch(() => {});
+    S.me = await api('session');
+    if (!S.me.signed_in) return location.replace('login.html');
+    const [models, chats] = await Promise.all([api('v1/models'), api('chats')]);
+    S.models = models.data.filter((m) => !m.meta?.info.embedding && !m.meta?.info.decision);
+    S.chats = chats.map(row);
+    $('model').innerHTML = S.models.map((m) => `<option value="${esc(m.id)}">${esc(label(m))}</option>`).join('') || '<option value="">{{No model}}</option>';
+    const last = localStorage.getItem('model'); if (S.models.some((m) => m.id === last)) $('model').value = last;
+    $('model').onchange = () => localStorage.setItem('model', $('model').value);
+    $('stat').innerHTML = S.models.length ? '<span class="dot"></span>{{Everything stays on this server}}' : S.me.admin ? '<a href="admin.html#models">{{Download the first model}}</a>' : '{{An administrator has to add a model.}}';
+    $('agent-b').hidden = $('files-b').hidden = !S.me.agent;
+    const v = S.me.versions; $('ver').textContent = `DesireeIA ${v.server} · {{engine}} ${v.engine || '-'}${v.agent ? ` · StabiaIA ${v.agent}` : ''}`;
+    drawMe(); newChat(); drawTray(); grow();
+  },
+  async load(c) { c.msgs = (await api(`chats/${c.id}`)).messages.map((m) => ({ ...m, files: m.files?.map((a) => ({ ...a, url: a.data })) })); },
+  async save(c, body = true) {
+    if (!c.mine) return;
+    const files = (m) => m.files?.map(({ name, bytes, kind, text, data, frames, dur, peaks, transcript }) => ({ name, bytes, kind, text, data, frames, dur, peaks, transcript }));
+    const messages = body ? c.msgs.map(({ role, model, text, think, thinkS, stat, sources, steps, ...m }) => ({ role, model, text, think, thinkS, stat, sources, steps: steps?.map(({ ask, ...s }) => s), files: files(m) })) : undefined;
+    try { Object.assign(c, { saved: true, updated: (await api(`chats/${c.id}`, 'PUT', { title: c.title, messages })).updated }); } catch (e) { toast(T('{{The chat was not saved: %1}}', e.message)); }
+  },
+  // The agent: the same stream, with what it does and what it asks.
+  async *work(chat, o) {
+    const m = chat.msgs.at(-1), last = chat.msgs.at(-2); m.steps = []; m.model = 'StabiaIA';
+    yield { wait: '{{Starting the agent}}' };
+    const names = [];
+    for (const a of last.files || []) { await send_(a.name, a.kind === 'file' ? a.text : await (await fetch(a.data || a.url)).blob()); names.push(a.name); }
+    const stop = () => api(`agent/${chat.id}/reply`, 'POST', { type: 'interrupt' }).catch(() => {}); o.signal.addEventListener('abort', stop);
+    const body = { model: $('model').value, folder: chat.folder || '', think: o.think, text: (names.length ? `Files added to the working folder: ${names.join(', ')}\n\n` : '') + last.text };
+    const r = await fetch(`agent/${chat.id}`, { method: 'POST', body: JSON.stringify(body) });
+    if (!r.ok) throw new Error((await r.json()).error.message);
+    let rest = '';
+    for await (const t of lines(r.body)) {
+      rest += t; const all = rest.split('\n'); rest = all.pop();
+      for (const l of all) {
+        if (!l.startsWith('data: ')) continue;
+        const e = JSON.parse(l.slice(6));
+        if (e.type === 'text') yield { text: e.text };
+        else if (e.type === 'thinking') yield { think: e.text };
+        else if (e.type === 'tool') { if (m.text) m.text += '\n\n'; m.steps.push({ call: e.call, name: e.name, brief: brief(e.arguments), diff: e.diff }); yield { wait: '' }; }
+        else if (e.type === 'tool_result') { const s = m.steps.findLast((s) => s.call === e.call); if (s) { s.ok = e.ok; s.output = String(e.output ?? '').slice(0, 4000); } yield {}; }
+        else if (e.type === 'permission' || e.type === 'question') {
+          const s = { ask: e.type, id: e.id, name: e.kind || '{{Question}}', what: e.what || e.question, brief: e.what || e.question, command: e.command, diff: e.diff, options: e.options };
+          m.steps.push(s); if (m.auto && e.type === 'permission') settle(chat, m, s, true); yield { wait: '' };
+        } else if (e.type === 'error') throw new Error(e.message);
+        else if (e.type === 'result') { if (!m.text) yield { text: e.result }; yield { done: { stat: T('{{%1 tokens, %2 per second}}', num(e.output_tokens), num(Math.round(e.tokens_per_second || 0))) } }; }
+      }
+    }
+    if (o.signal.aborted) throw new DOMException('', 'AbortError');
   },
   async *reply(chat, o) {
-    const last = chat.msgs.filter((m) => m.role === 'user').at(-1), again = chat === S.chats.find((c) => c.title.startsWith('Rumore')) && chat.msgs.length === 2;
-    yield { wait: 'In coda: una richiesta davanti alla tua' }; await sleep(900, o.signal);
-    if (o.think) for (const w of 'Guardo gli allegati e la domanda, poi scelgo la risposta più utile.'.split(/(?= )/)) { yield { think: w }; await sleep(45, o.signal); }
-    const seen = last.files.map((f) => `- **${f.name}** (${KIND[f.kind][1].toLowerCase()}, ${info(f)})`).join('\n');
-    const text = again ? ANSWER : `Questa è una prova dell'interfaccia: qui il motore non è ancora collegato.\n\n${seen ? `Ho ricevuto:\n${seen}\n\n` : ''}Con il server acceso, la risposta del modello compare in questo punto, parola per parola.`;
-    let n = 0; for (const w of text.split(/(?<=\s)/)) { yield { text: w }; n++; await sleep(22, o.signal); }
-    yield { done: { stat: `${n} parole, risposta di esempio` } };
+    const model = S.models.find((m) => m.id === $('model').value);
+    if (!model) throw new Error('{{There is no model yet.}}');
+    const before = chat.msgs.slice(0, -1), last = before.at(-1);
+    if (before.some((m) => m.files?.some((a) => a.kind === 'image' || a.kind === 'video')) && !model.meta?.info.vision) throw new Error(T('{{%1 does not read pictures: choose a model that does.}}', model.id));
+    for (const a of last.files || []) if (a.kind === 'audio' && a.transcript === undefined) {
+      yield { wait: '{{Listening to the audio}}' }; a.transcript = await transcript(a);
+    }
+    yield { wait: o.web ? '{{Searching the web}}' : model.meta?.state === 'loaded' ? '{{Waiting for the model}}' : '{{Loading the model}}' };
+    const body = { model: model.id, stream: true, stream_options: { include_usage: true }, prompt_cache_key: chat.id, think: o.think && !!model.meta?.info.thinking,
+      messages: before.filter((m) => m.role === 'user' || m.text).map((m) => ({ role: m.role, content: m.role === 'user' ? content(m) : m.text })), ...(o.web && { web_search_options: {} }) };
+    const r = await fetch('v1/chat/completions', { method: 'POST', body: JSON.stringify(body), signal: o.signal });
+    if (r.status === 401) location.replace('login.html');
+    if (!r.ok) throw new Error((await r.json()).error.message);
+    let rest = ''; const done = {};
+    for await (const t of lines(r.body)) {
+      rest += t; const all = rest.split('\n'); rest = all.pop();
+      for (const l of all) {
+        if (!l.startsWith('data: ') || l === 'data: [DONE]') continue;
+        const e = JSON.parse(l.slice(6)); if (e.error) throw new Error(e.error.message);
+        const d = e.choices?.[0]?.delta;
+        if (d?.annotations) done.sources = d.annotations.map(({ url_citation: u }) => ({ icon: 'web', label: u.title.slice(0, 40), url: u.url }));
+        if (d?.reasoning_content) yield { think: d.reasoning_content };
+        if (d?.content) yield { text: d.content };
+        if (e.usage) done.stat = T('{{%1 tokens, %2 per second}}', num(e.usage.completion_tokens), num(Math.round(e.timings.predicted_per_second))) + (e.usage.prompt_tokens_details.cached_tokens ? T('{{, %1 from the cache}}', num(e.usage.prompt_tokens_details.cached_tokens)) : '');
+      }
+    }
+    if (model.meta) model.meta.state = 'loaded';
+    yield { done };
   },
-  account() { view(S.me.name, '<p><a href="admin.html">Apri l\'amministrazione</a></p><p>Può usare la chat web e i modelli assegnati al suo gruppo.</p><p>Chiave API personale: non creata.</p><p>Uso di oggi: 18.400 token su 200.000.</p>'); },
-  share() { toast('Nell\'esempio la condivisione non è attiva'); },
+  remove(list) {
+    const one = list.length === 1;
+    view(one ? '{{Delete this chat?}}' : '{{Delete all your chats?}}', `<p>${one ? esc(list[0].title) : T('{{Chats to delete: %1.}}', num(list.length))} {{They cannot be recovered.}}</p><p><button class="btn" id="yes" style="background:var(--red);color:#fff">{{Delete}}</button> <button class="btn q" id="nope">{{Cancel}}</button></p>`);
+    $('nope').onclick = () => $('dlg').close();
+    $('yes').onclick = async () => {
+      $('yes').disabled = true;
+      // An answer still being written would save the chat again.
+      if (list.includes(S.cur)) S.busy?.abort();
+      try { for (const c of list) { c.mine = false; try { await api(`chats/${c.id}`, 'DELETE'); } catch (e) { c.mine = true; throw e; } if (S.me.agent) api(`agent/${c.id}`, 'DELETE').catch(() => {}); S.chats.splice(S.chats.indexOf(c), 1); } } catch (e) { toast(e.message); }
+      $('dlg').close(); S.chats.includes(S.cur) ? drawChats() : newChat();
+    };
+  },
+  account() {
+    const m = S.me, langs = { en: 'English', it: 'Italiano', es: 'Español', fr: 'Français' };
+    view(m.account ? m.name : '{{This computer}}', `${m.admin ? '<p><a href="admin.html">{{Open the administration}}</a></p>' : ''}<p>${m.daily_tokens ? T('{{Used today: %1 of %2 tokens.}}', num(m.usage.today), num(m.daily_tokens)) : T('{{Used today: %1 tokens.}}', num(m.usage.today))}</p>
+      <p><label>{{Language}} <select id="lang" style="min-height:44px">${Object.entries(langs).map(([k, v]) => `<option value="${k}"${k === '{{lang}}' ? ' selected' : ''}>${v}</option>`).join('')}</select></label></p>
+      ${S.chats.some((c) => c.mine && c.saved) ? '<p><button id="wipe" class="btn q" style="color:var(--red)">{{Delete all my chats}}</button></p>' : ''}
+      ${m.account ? '<p><button id="out" class="tog" aria-pressed="true">{{Sign out}}</button></p>' : m.setup.needed ? '<p><a href="login.html">{{Create the administrator to share this server}}</a></p>' : ''}`);
+    $('lang').onchange = (e) => { document.cookie = `desireeia_lang=${e.target.value}; path=/; max-age=31536000; samesite=lax`; location.reload(); };
+    if ($('wipe')) $('wipe').onclick = () => { $('dlg').close(); backend.remove(S.chats.filter((c) => c.mine && c.saved)); };
+    if ($('out')) $('out').onclick = async () => { await api('session', 'DELETE'); location.replace('login.html'); };
+  },
+  async share(c) {
+    if (!c.mine) return toast(c.by);
+    if (!c.saved) return toast('{{Write something first}}');
+    const people = await api('people');
+    const del = '<p><button id="del" class="tog" style="color:var(--red);padding:0">{{Delete this chat}}</button></p>';
+    view('{{Who can read this chat}}', (people.length ? people.map((p) => `<p><label><input type="checkbox" value="${esc(p.id)}"${c.shared?.includes(p.id) ? ' checked' : ''}> ${esc(p.name)}</label></p>`).join('') : '<p>{{There are no other users yet.}}</p>') + del);
+    $('dlg-b').onchange = async () => { c.shared = [...$('dlg-b').querySelectorAll('input:checked')].map((i) => i.value); await api(`chats/${c.id}`, 'PUT', { shared: c.shared }); toast('{{Saved}}'); };
+    $('del').onclick = () => { $('dlg').close(); backend.remove([c]); };
+  },
 };
-backend.start().then(() => { $('model').innerHTML = S.models.map((m) => `<option>${esc(m)}</option>`).join(''); drawMe(); openChat(S.chats[0]); drawTray(); grow(); });
+async function* lines(stream) { const r = stream.pipeThrough(new TextDecoderStream()).getReader(); try { for (;;) { const { value, done } = await r.read(); if (done) return; yield value; } } finally { r.cancel().catch(() => {}); } }
+backend.start().catch((e) => toast(e.message));
 }
 </script>
 </body>

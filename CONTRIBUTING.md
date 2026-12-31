@@ -15,7 +15,8 @@ so that the work is not duplicated and the direction is agreed.
 | `src/DesireeIA` | .NET wrapper |
 | `python` | Python wrapper |
 | `rust` | Rust wrapper |
-| `DesireeIAServer` | OpenAI-compatible server |
+| `server` | OpenAI-compatible server, chat and administration, in Rust |
+| `deprecated` | the former Python server, no longer built |
 | `tests` | .NET tests |
 
 ## Build and test

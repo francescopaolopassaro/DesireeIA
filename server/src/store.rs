@@ -145,12 +145,13 @@ pub fn variants(dir: &Path) -> Vec<(String, Variant)> {
     out
 }
 
-pub fn save_variant(dir: &Path, id: &str, v: &Variant) -> ApiResult<()> {
-    if !safe_component(id) {
-        return Err(ApiError::invalid(format!("{id:?} is not a valid model name")));
-    }
-    fs::write(dir.join(format!("{id}.{VARIANT_EXT}")), serde_json::to_vec_pretty(v).map_err(std::io::Error::from)?)?;
-    Ok(())
+/// The size of a model, all its parts included.
+pub fn model_bytes(path: &Path) -> u64 {
+    let size = |p: &Path| fs::metadata(p).map_or(0, |m| m.len());
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let Some((stem, _)) = crate::pull::part(&name) else { return size(path) };
+    let dir = path.parent().into_iter().flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten());
+    dir.filter(|e| crate::pull::part(&e.file_name().to_string_lossy()).is_some_and(|p| p.0 == stem)).map(|e| size(&e.path())).sum()
 }
 
 pub fn delete_variant(dir: &Path, id: &str) -> bool {
@@ -222,6 +223,11 @@ impl Incoming {
 
     pub fn written(&self) -> u64 {
         self.written
+    }
+
+    /// The digest of what was written so far.
+    pub fn sha256(&self) -> String {
+        hex(&self.digest.clone().finalize())
     }
 
     /// `sha256`: the digest the content must have, when known.

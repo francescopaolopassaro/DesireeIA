@@ -9,14 +9,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::body::Body;
 use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, MatchedPath, Request, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use bytes::Bytes;
 use futures_util::Stream;
 use serde_json::{Map, Value};
 
@@ -49,10 +47,14 @@ fn is_loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
 }
 
+/// The connection was opened on this computer: by a program on it, a tunnel or a proxy.
+pub fn is_local_peer(parts: &Parts) -> bool {
+    parts.extensions.get::<ConnectInfo<SocketAddr>>().is_some_and(|c| c.0.ip().to_canonical().is_loopback())
+}
+
 /// The request comes from this computer, and not through a proxy on it.
 pub fn from_here(parts: &Parts) -> bool {
-    let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>().is_some_and(|c| c.0.ip().to_canonical().is_loopback());
-    peer && !["x-forwarded-for", "forwarded", "x-real-ip"].iter().any(|h| parts.headers.contains_key(*h))
+    is_local_peer(parts) && !["x-forwarded-for", "forwarded", "x-real-ip"].iter().any(|h| parts.headers.contains_key(*h))
         // A page of another site whose name points here still sends its own name.
         && parts.headers.get(header::HOST).and_then(|h| h.to_str().ok()).is_some_and(|h| is_loopback(host_only(h)))
 }
@@ -62,7 +64,7 @@ pub fn peer(parts: &Parts) -> String {
 }
 
 /// Whether the browser page behind the request belongs to this server or to an allowed origin.
-fn origin_ok(app: &App, headers: &HeaderMap) -> bool {
+pub fn origin_ok(app: &App, headers: &HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN).and_then(|o| o.to_str().ok()) else { return true };
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
     origin.split_once("://").is_some_and(|(_, h)| h == host) || app.settings().cors_origins.iter().any(|o| o == origin || o == "*")
@@ -171,13 +173,6 @@ pub fn sse(stream: impl Stream<Item = SseEvent> + Send + 'static) -> Response {
     let mut r = Sse::new(stream.map(Ok::<_, Infallible>)).keep_alive(KeepAlive::default()).into_response();
     r.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
     r
-}
-
-/// One JSON object per line.
-pub fn ndjson(stream: impl Stream<Item = Value> + Send + 'static) -> Response {
-    use futures_util::StreamExt;
-    let lines = stream.map(|v| Ok::<_, Infallible>(Bytes::from(format!("{v}\n"))));
-    ([(header::CONTENT_TYPE, "application/x-ndjson")], Body::from_stream(lines)).into_response()
 }
 
 #[cfg(test)]

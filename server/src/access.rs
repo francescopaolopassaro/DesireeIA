@@ -8,7 +8,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use ring::pbkdf2;
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::unix_now;
 
 const ROUNDS: u32 = 600_000;
-const SESSION_SECONDS: u64 = 12 * 3600;
+pub const SESSION_SECONDS: u64 = 12 * 3600;
 const MAX_FAILURES: u32 = 5;
 const LOCK_SECONDS: u64 = 60;
 
@@ -28,8 +29,6 @@ pub enum Role {
     /// Inference only.
     #[default]
     User,
-    /// Remote diagnostics: engine figures and measurements, never chats, keys or settings.
-    Diagnostics,
     Admin,
 }
 
@@ -44,6 +43,8 @@ pub struct User {
     pub password: String,
     pub web: bool,
     pub api: bool,
+    /// May use the agent, which works on the server itself.
+    pub agent: bool,
     /// Tokens per day, 0 = no limit.
     pub daily_tokens: u64,
     /// Models allowed, empty = all.
@@ -103,6 +104,8 @@ struct Inner {
     data: Data,
     dirty: bool,
     sessions: HashMap<String, Session>,
+    /// Keys lent to programs the server runs for somebody.
+    lent: HashMap<String, Identity>,
     recent: HashMap<String, VecDeque<u64>>,
     failures: HashMap<String, (u32, u64)>,
 }
@@ -117,6 +120,8 @@ pub struct Identity {
     /// Signed in on the web pages.
     pub web: bool,
     pub models: Vec<String>,
+    /// Whether its answers think first, for the agent: the person chooses it at every request.
+    pub think: Option<Arc<AtomicBool>>,
 }
 
 impl Identity {
@@ -140,10 +145,7 @@ impl Identity {
         if self.role >= role {
             return Ok(());
         }
-        Err(ApiError::forbidden(match role {
-            Role::Admin => "only an administrator can do this",
-            _ => "this key cannot use remote diagnostics",
-        }))
+        Err(ApiError::forbidden("only an administrator can do this"))
     }
 }
 
@@ -163,12 +165,12 @@ pub fn random_hex(n: usize) -> String {
     hex(&buf)
 }
 
-fn digest(key: &str) -> String {
+pub fn digest(key: &str) -> String {
     hex(&Sha256::digest(key.as_bytes()))
 }
 
 /// Compares without stopping at the first difference.
-fn same(a: &str, b: &str) -> bool {
+pub fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
 
@@ -199,6 +201,17 @@ pub fn check_password_rules(password: &str) -> ApiResult<()> {
 
 fn too_many(code: &'static str, message: impl Into<String>) -> ApiError {
     ApiError::new(429, "rate_limit_error", code, message)
+}
+
+/// Writes a file that only its owner may read.
+pub fn write_private(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    std::io::Write::write_all(&mut file, content)?;
+    file.sync_all()
 }
 
 impl Access {
@@ -236,6 +249,9 @@ impl Access {
         }
         let now = unix_now();
         let mut g = self.lock();
+        if let Some(who) = g.lent.get(&h) {
+            return Some(who.clone());
+        }
         let data = &mut g.data;
         let k = data.keys.iter_mut().find(|k| same(&k.hash, &h))?;
         if !k.enabled || k.expires.is_some_and(|t| t <= now) {
@@ -255,7 +271,18 @@ impl Access {
             }
         }
         k.last_seen = now;
-        Some(Identity { name: k.name.clone(), role: k.role, user: k.user.clone(), key: k.id.clone(), web: false, models })
+        Some(Identity { name: k.name.clone(), role: k.role, user: k.user.clone(), key: k.id.clone(), web: false, models, think: None })
+    }
+
+    /// A key in memory only, for a program that acts for `who`. It never has more rights than a user.
+    pub fn lend(&self, who: &Identity, think: Arc<AtomicBool>) -> String {
+        let token = random_hex(32);
+        self.lock().lent.insert(digest(&token), Identity { role: Role::User, web: false, think: Some(think), ..who.clone() });
+        token
+    }
+
+    pub fn take_back(&self, token: &str) {
+        self.lock().lent.remove(&digest(token));
     }
 
     pub fn by_session(&self, token: &str) -> Option<Identity> {
@@ -264,7 +291,7 @@ impl Access {
         let id = g.sessions.get(&digest(token)).filter(|s| s.expires > now)?.user.clone();
         let u = g.data.users.iter_mut().find(|u| u.id == id && u.web)?;
         u.last_seen = now;
-        Some(Identity { name: u.name.clone(), role: u.role, user: id, key: String::new(), web: true, models: u.models.clone() })
+        Some(Identity { name: u.name.clone(), role: u.role, user: id, key: String::new(), web: true, models: u.models.clone(), think: None })
     }
 
     /// Checks a password and opens a session. Slow on purpose: call it on a blocking thread.
@@ -488,14 +515,7 @@ impl Access {
             std::fs::create_dir_all(dir)?;
         }
         let partial = self.path.with_extension("json.tmp");
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&partial)?;
-        std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(&g.data).map_err(std::io::Error::from)?)?;
-        file.sync_all()?;
-        drop(file);
+        write_private(&partial, &serde_json::to_vec_pretty(&g.data).map_err(std::io::Error::from)?)?;
         std::fs::rename(partial, &self.path)?;
         g.dirty = false;
         Ok(())

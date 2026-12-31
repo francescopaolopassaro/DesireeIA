@@ -4,23 +4,24 @@ DesireeIA
 Copyright (c) 2026 Passaro Francesco Paolo
 Licensed under the MIT License - see LICENSE.
 -->
-<html lang="it">
+<html lang="{{lang}}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Accedi a DesireeIA</title>
+<title>{{Sign in to DesireeIA}}</title>
 <link rel="icon" href="icon-96.png">
 <link rel="stylesheet" href="base.css">
 <style>
 body{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr)}
 .art{background:#000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:34px;padding:32px}
 .art img{width:min(84%,560px)}
-form{align-self:center;justify-self:center;width:min(400px,100% - 40px);display:grid;gap:18px}
+form{align-self:center;justify-self:center;width:min(400px,100% - 40px);display:grid;gap:18px;padding:24px 0}
 h1{font-size:38px;line-height:1.1;margin:0 0 6px}
 label{display:grid;gap:6px;font-weight:600}
-input{min-height:50px;border:1.5px solid var(--line);border-radius:12px;background:var(--bg);padding:0 14px;font-size:16px}
+input,select{min-height:50px;border:1.5px solid var(--line);border-radius:12px;background:var(--bg);padding:0 14px;font-size:16px;width:100%}
 input:focus{border-color:var(--key);outline:0}
 button{min-height:50px;background:var(--key);color:var(--on-key);font-weight:600}
+button:disabled{opacity:.5}
 p{margin:0;color:var(--dim)}
 #err{color:var(--red)}
 @media(max-width:760px){body{grid-template-columns:minmax(0,1fr);grid-template-rows:auto 1fr}.art{flex-direction:row;justify-content:flex-start;gap:14px;padding:18px 20px}.art img{width:240px}form{align-self:start;margin-top:40px}h1{font-size:32px}}
@@ -29,16 +30,43 @@ p{margin:0;color:var(--dim)}
 <body>
 <div class="art"><img src="logo.png" alt="DesireeIA"></div>
 <form id="f">
-  <div><h1>Accedi</h1><p>Usa l'account che ti ha dato l'amministratore.</p></div>
-  <label>Nome utente<input id="u" name="username" autocomplete="username" required autofocus></label>
-  <label>Password<input id="p" name="password" type="password" autocomplete="current-password" required></label>
+  <div><h1 id="h">{{Sign in}}</h1><p id="lead">{{Use the account your administrator gave you.}}</p></div>
+  <label id="code-l" hidden>{{Setup code}}<input id="code" autocomplete="off"></label>
+  <label id="name-l" hidden>{{Your name}}<input id="name" autocomplete="name"></label>
+  <label>{{User name}}<input id="u" autocomplete="username" autocapitalize="none" required autofocus></label>
+  <label>{{Password}}<input id="p" type="password" autocomplete="current-password" required></label>
   <p id="err" role="alert" hidden></p>
-  <button>Entra</button>
-  <p>Gli agenti e i programmi non passano da qui: usano una chiave API.</p>
-  <p id="demo">Anteprima: va bene qualsiasi nome e password, non inserire dati veri.</p>
+  <button id="go">{{Sign in}}</button>
+  <p id="foot">{{Agents and programs do not sign in here: they use an API key.}}</p>
+  <label>{{Language}}<select id="lang"><option value="en">English</option><option value="it">Italiano</option><option value="es">Español</option><option value="fr">Français</option></select></label>
 </form>
 <script>
-document.getElementById('f').onsubmit = (e) => { e.preventDefault(); location.href = './'; };
+{
+const $ = (id) => document.getElementById(id);
+let first = false;
+$('lang').value = '{{lang}}';
+$('lang').onchange = (e) => { document.cookie = `desireeia_lang=${e.target.value}; path=/; max-age=31536000; samesite=lax`; location.reload(); };
+const fail = (t) => { $('err').textContent = t; $('err').hidden = !t; };
+fetch('session').then((r) => r.json()).then((s) => {
+  if (s.signed_in && s.account) return location.replace('./');
+  first = s.setup.needed;
+  if (!first) return;
+  $('h').textContent = '{{Create the administrator}}'; $('go').textContent = '{{Create and sign in}}';
+  $('lead').textContent = s.setup.code ? '{{The setup code is printed where the server was started.}}' : '{{This is the first start: choose who runs this server.}}';
+  $('foot').textContent = '{{The password needs at least 10 characters.}}';
+  $('p').autocomplete = 'new-password'; $('name-l').hidden = false; $('code-l').hidden = !s.setup.code; $('code').required = s.setup.code;
+}).catch(() => fail('{{The server does not answer.}}'));
+$('f').onsubmit = async (e) => {
+  e.preventDefault(); fail(''); $('go').disabled = true;
+  try {
+    const body = { username: $('u').value, password: $('p').value, ...(first && { name: $('name').value || $('u').value, code: $('code').value }) };
+    const r = await fetch(first ? 'session/setup' : 'session', { method: 'POST', body: JSON.stringify(body) });
+    if (r.ok) return location.replace(first ? 'admin.html' : './');
+    fail(r.status === 401 ? '{{Wrong name or password.}}' : r.status === 429 ? '{{Too many attempts: wait a minute.}}' : (await r.json()).error.message);
+  } catch { fail('{{The server does not answer.}}'); }
+  $('go').disabled = false;
+};
+}
 </script>
 </body>
 </html>

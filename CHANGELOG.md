@@ -1,5 +1,14 @@
 # Changelog
 
+## `desireeia-server` 0.6.0 (npm, crates.io) · engine 0.5.1
+
+- The server is now a Rust program with the engine inside. The Python package `desireeia-server` is deprecated.
+- New: users and API keys with limits, administration pages, shared chats, model download, web search, documents, live
+  speed and placement of the weights (GPU, RAM, SSD), four languages, automatic start, automatic updates.
+- New: StabiaIA in the chat, a coding agent that asks before it writes or runs anything.
+- New: `dev-tuning-engine`, a password-protected channel for DesireeIA developers, open by default.
+- Not carried over: the file tools and context memory of the Python web page, replaced by StabiaIA; the Ollama-style API.
+
 ## `DesireeIA` 0.5.1 · engine 0.5.1 (ABI 6)
 
 - Fixed, Linux: free RAM was read without the file cache. After reading a large file the engine could see almost no free

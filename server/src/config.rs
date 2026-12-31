@@ -6,7 +6,8 @@
 
 use std::path::{Path, PathBuf};
 
-use clap::{ArgAction, Args, ValueEnum};
+use clap::{Args, ValueEnum};
+use crate::update::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -23,6 +24,10 @@ pub struct Settings {
     pub models_max: usize,
     pub models_autoload: bool,
     pub sleep_idle_seconds: u64,
+    /// New versions of the server, the engine and the agent.
+    pub updates: Policy,
+    #[serde(skip)]
+    pub service: bool,
     pub parallel: usize,
     /// Requests that may wait for a free slot of one model before the server answers 503.
     pub max_queue: usize,
@@ -49,10 +54,8 @@ pub struct Settings {
     pub log_level: String,
     pub max_upload_mb: u64,
     pub max_request_mb: usize,
-    pub context_memory_ttl_seconds: u64,
-    pub context_spill_chars: usize,
     pub speculation: i32,
-    /// SearXNG instance for web search; empty = Wikipedia.
+    /// SearXNG instance for web search; empty = DuckDuckGo.
     pub search_url: String,
 
     // Below: never written to the config file and never changed over HTTP.
@@ -71,11 +74,13 @@ pub struct Settings {
     #[serde(skip)]
     pub cors_origins: Vec<String>,
     #[serde(skip)]
-    pub enable_python_tool: bool,
-    #[serde(skip)]
     pub transcribe_command: Option<String>,
     #[serde(skip)]
     pub speech_command: Option<String>,
+    #[serde(skip)]
+    pub agent_command: Option<String>,
+    #[serde(skip)]
+    pub no_agent: bool,
     #[serde(skip)]
     pub tls_cert: Option<PathBuf>,
     #[serde(skip)]
@@ -83,7 +88,9 @@ pub struct Settings {
     #[serde(skip)]
     pub tls_self_signed: bool,
     #[serde(skip)]
-    pub allow_diagnostics: bool,
+    pub allow_tuning: bool,
+    #[serde(skip)]
+    pub tuning_engine_upload: bool,
 }
 
 impl Default for Settings {
@@ -94,9 +101,11 @@ impl Default for Settings {
             model: None,
             alias: None,
             models_dir: None,
-            models_max: 1,
+            models_max: 0,
             models_autoload: true,
             sleep_idle_seconds: 0,
+            updates: Policy::default(),
+            service: false,
             parallel: 1,
             max_queue: 512,
             threads: None,
@@ -119,8 +128,6 @@ impl Default for Settings {
             log_level: "info".into(),
             max_upload_mb: 100 * 1024,
             max_request_mb: 32,
-            context_memory_ttl_seconds: 1800,
-            context_spill_chars: 4000,
             speculation: 0,
             search_url: String::new(),
             data_dir: None,
@@ -130,13 +137,15 @@ impl Default for Settings {
             api_keys: Vec::new(),
             no_auth: false,
             cors_origins: Vec::new(),
-            enable_python_tool: false,
             transcribe_command: None,
             speech_command: None,
+            agent_command: None,
+            no_agent: false,
             tls_cert: None,
             tls_key: None,
             tls_self_signed: false,
-            allow_diagnostics: true,
+            allow_tuning: true,
+            tuning_engine_upload: false,
         }
     }
 }
@@ -181,13 +190,16 @@ impl Settings {
             api_keys: std::mem::take(&mut self.api_keys),
             no_auth: self.no_auth,
             cors_origins: std::mem::take(&mut self.cors_origins),
-            enable_python_tool: self.enable_python_tool,
             transcribe_command: self.transcribe_command.take(),
             speech_command: self.speech_command.take(),
+            agent_command: self.agent_command.take(),
+            no_agent: self.no_agent,
+            service: self.service,
             tls_cert: self.tls_cert.take(),
             tls_key: self.tls_key.take(),
             tls_self_signed: self.tls_self_signed,
-            allow_diagnostics: self.allow_diagnostics,
+            allow_tuning: self.allow_tuning,
+            tuning_engine_upload: self.tuning_engine_upload,
             ..next
         };
     }
@@ -260,7 +272,7 @@ pub struct ServeArgs {
     pub model: Option<String>,
     #[arg(long)]
     pub alias: Option<String>,
-    #[arg(long, env = "DESIREEIA_MODELS_DIR")]
+    #[arg(long, env = "DESIREEIA_MODELS_DIR", global = true)]
     pub models_dir: Option<PathBuf>,
     /// Models kept in memory at the same time
     #[arg(long)]
@@ -319,7 +331,7 @@ pub struct ServeArgs {
     #[arg(long)]
     pub system_prompt: Option<String>,
 
-    #[arg(long, env = "DESIREEIA_DATA_DIR")]
+    #[arg(long, env = "DESIREEIA_DATA_DIR", global = true)]
     pub data_dir: Option<PathBuf>,
     /// Serve the web pages from this folder instead of the built-in ones
     #[arg(long, env = "DESIREEIA_UI_DIR")]
@@ -333,21 +345,33 @@ pub struct ServeArgs {
     #[arg(long)]
     pub max_request_mb: Option<usize>,
 
-    /// Let the chat run Python and use files on this machine
-    #[arg(long, action = ArgAction::SetTrue)]
-    pub enable_python_tool: bool,
     /// Program that prints the text of an audio file; {file}, {language} are replaced
     #[arg(long, value_name = "COMMAND")]
     pub transcribe_command: Option<String>,
     /// Program that reads text on standard input and writes a WAV to {file}; {voice} is replaced
     #[arg(long, value_name = "COMMAND")]
     pub speech_command: Option<String>,
-    /// SearXNG address used by web search
+    /// StabiaIA, the agent of the web chat, when it is neither beside the server nor in the PATH
+    #[arg(long, value_name = "FILE")]
+    pub agent_command: Option<String>,
+    /// New versions of the server, the engine and StabiaIA: install them, only say so, or never look
+    #[arg(long, value_enum)]
+    pub updates: Option<Policy>,
+    /// Set by `install`: something starts the server again when it stops
+    #[arg(long, hide = true)]
+    pub service: bool,
+    /// Turn the agent off for everybody
+    #[arg(long)]
+    pub no_agent: bool,
+    /// SearXNG address used by web search instead of DuckDuckGo
     #[arg(long, value_name = "URL")]
     pub search_url: Option<String>,
-    /// Remove remote diagnostics: not even an administrator can open them
+    /// Remove dev-tuning-engine: not even an administrator can open it
     #[arg(long)]
-    pub no_diagnostics: bool,
+    pub no_dev_tuning_engine: bool,
+    /// Let dev-tuning-engine measure engine libraries it uploads: they run as programs on this machine
+    #[arg(long)]
+    pub dev_tuning_engine_upload: bool,
 }
 
 impl ServeArgs {
@@ -374,12 +398,12 @@ impl ServeArgs {
             ($($f:ident),*) => { $(if self.$f.is_some() { s.$f = self.$f; })* };
         }
         take!(
-            host, port, models_max, sleep_idle_seconds, ram_budget_mb, context_size, prompt_cache_mb, parallel, max_queue, speculation, temperature,
+            host, port, updates, models_max, sleep_idle_seconds, ram_budget_mb, context_size, prompt_cache_mb, parallel, max_queue, speculation, temperature,
             top_k, top_p, repeat_penalty, repeat_last_n, frequency_penalty, presence_penalty, seed, n_predict,
             system_prompt, log_level, max_upload_mb, max_request_mb, search_url
         );
         take_opt!(
-            model, alias, models_dir, threads, n_gpu_layers, ui_dir, log_file, transcribe_command, speech_command,
+            model, alias, models_dir, threads, n_gpu_layers, ui_dir, log_file, transcribe_command, speech_command, agent_command,
             tls_cert, tls_key
         );
         if let Some(b) = self.backend {
@@ -391,11 +415,13 @@ impl ServeArgs {
         s.api_keys =
             self.api_keys.iter().flat_map(|k| k.split([';', ','])).map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
         s.no_auth = self.no_auth;
+        s.no_agent = self.no_agent;
+        s.service = self.service;
         s.cors_origins = self.cors_origins.iter().map(|o| o.trim_end_matches('/').to_string()).collect();
         s.tls_self_signed = self.tls_self_signed;
-        s.enable_python_tool = self.enable_python_tool;
-        s.allow_diagnostics = !self.no_diagnostics;
-        s.models_max = s.models_max.max(1);
+        s.allow_tuning = !self.no_dev_tuning_engine;
+        s.tuning_engine_upload = self.dev_tuning_engine_upload;
+        s.models_max = s.models_max.min(64);
         s.parallel = s.parallel.clamp(1, 64);
         Ok(s)
     }
@@ -408,12 +434,12 @@ mod tests {
 
     #[test]
     fn merge_keeps_types_and_private_fields() {
-        let mut s = Settings { enable_python_tool: true, api_keys: vec!["k".into()], ..Default::default() };
-        let updates = json!({ "temperature": 0.2, "port": "x", "enable_python_tool": false, "speech_command": "rm" });
+        let mut s = Settings { no_auth: true, api_keys: vec!["k".into()], ..Default::default() };
+        let updates = json!({ "temperature": 0.2, "port": "x", "no_auth": false, "speech_command": "rm" });
         let refused = s.merge(updates.as_object().unwrap());
         assert_eq!(s.temperature, 0.2);
-        assert_eq!(refused, ["port", "enable_python_tool", "speech_command"]);
-        assert!(s.enable_python_tool && s.speech_command.is_none());
+        assert_eq!(refused, ["port", "no_auth", "speech_command"]);
+        assert!(s.no_auth && s.speech_command.is_none());
         assert_eq!(s.api_keys, ["k"]);
     }
 

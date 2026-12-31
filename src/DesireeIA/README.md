@@ -61,9 +61,9 @@ and Linux x64 (it needs a driver supporting CUDA 13); without one, the CPU is us
 | .NET | `dotnet add package DesireeIA` | [NuGet](https://www.nuget.org/packages/DesireeIA) | .NET 10 |
 | Python | `pip install desireeia` | [PyPI](https://pypi.org/project/desireeia/) | Python 3.10 or newer |
 | Rust | `cargo add desireeia` | [crates.io](https://crates.io/crates/desireeia) | a Rust toolchain (edition 2021) |
-| Server and web UI | `pip install desireeia-server` | [PyPI](https://pypi.org/project/desireeia-server/) | Python 3.10 or newer |
+| Server, chat and administration | `npm install -g desireeia-server` or `cargo install desireeia-server --locked` | npm, crates.io | nothing to run it; Node 18 or Rust to install it |
 
-Already installed? Move to the latest version with `dotnet add package DesireeIA` (again), `pip install -U desireeia desireeia-server` or,
+Already installed? Move to the latest version with `dotnet add package DesireeIA` (again), `pip install -U desireeia` or,
 for Rust, `cargo add desireeia@0.5`.
 
 | Engine in the packages | GPU |
@@ -301,7 +301,7 @@ with LocalModel.load("laya/typed-decisions", ExecutionPlan()) as model:
 **6. Or through the server** (any language, OpenAI-style errors):
 
 ```bash
-pip install desireeia-server
+npm install -g desireeia-server
 desireeia-server --model laya/typed-decisions --port 8080
 curl http://127.0.0.1:8080/v1/decide -H "Content-Type: application/json" -d '{
   "state": "Subject: Server down in production. The main API returns 500 errors.",
@@ -844,8 +844,8 @@ appears here only when the feature is absent from their repository.
 | Official Python package for inference on PyPI (`pip install desireeia`) | yes | no (their Python packages read and convert GGUF files; inference from Python needs third-party bindings) |
 | Loads safetensors checkpoints directly, Mixture-of-Experts included | yes | no (conversion to GGUF first) |
 | Mixture-of-Experts weights streamed from SSD, with prerouter prediction | yes | no |
-| Web server installable with `pip install desireeia-server` | yes | no (distributed as binaries) |
-| One command to start, stop and check the server in the background, same on Windows, Linux and macOS (`desireeia-server-ctl`) | yes | no |
+| Server with users, keys, limits and administration pages | yes | no |
+| One command to start the server with the machine, on Windows and Linux (`desireeia-server install`) | yes | no |
 
 Both ship an OpenAI-compatible HTTP server with a web UI; that is common
 ground, not a difference.
@@ -976,93 +976,41 @@ export DESIREEIA_NATIVE_LIB=/path/to/the/engine/library      # PowerShell: $env:
 
 More in the [crate's guide](https://github.com/francescopaolopassaro/DesireeIA/blob/main/rust/README.md) and in the [chat example](https://github.com/francescopaolopassaro/DesireeIA/blob/main/rust/examples/chat.rs).
 
-## Python server (OpenAI-compatible API + web UI)
+## Server (web chat, users, OpenAI-compatible API)
 
-`DesireeIAServer/` is a FastAPI server that puts an OpenAI-compatible
-HTTP API (`/v1/chat/completions`, streaming and non-streaming, `/v1/models`,
-`/v1/embeddings`, tokenize/detokenize) and a self-hosted, dependency-free
-chat web UI in front of this same engine — no separate inference backend,
-the engine is always DesireeIA. On top of the OpenAI surface it adds:
+**The server moved from Python to Rust.** `server/` is a single program with the engine inside; the PyPI package
+`desireeia-server` is deprecated and gets no further versions. The Python *library* `desireeia` goes on as before.
 
-- **Router mode** — point it at a folder of checkpoints instead of one
-  fixed model; it discovers, loads/unloads, and switches between them,
-  with optional parallel replicas per model and idle-timeout unloading to
-  free VRAM/RAM automatically.
-- **Real tool/function calling** — the model can call a built-in web
-  search / weather lookup, and (opt-in, off by default) a sandboxed
-  Python execution tool plus file read/write/list/search tools scoped to
-  a workspace folder you pick.
-- **Voice input, metrics, hardening** — optional speech-to-text via
-  faster-whisper, a Prometheus `/metrics` endpoint, API-key auth, request
-  size limits and security headers.
-
-Full flag reference, architecture notes and the web UI's own feature list
-live in `DesireeIAServer/README.md`. Published on PyPI since 2026-09-16:
-**[`desireeia-server`](https://pypi.org/project/desireeia-server/)**
-(depends on the separately published
-**[`desireeia`](https://pypi.org/project/desireeia/)** package, which
-bundles the native engine for the platforms it's built for — see
-"Download and run" above for what's currently built).
-
-### Install
-
-```bash
-# Windows / Linux / macOS — same command everywhere; the desireeia
-# dependency bundles the native engine for every platform it's built
-# for and picks the right one at runtime (see its README linked above
-# for exactly which platforms and the Windows VC++ Redistributable
-# prerequisite).
-pip install desireeia-server
+```sh
+npm install -g desireeia-server            # or: cargo install desireeia-server --locked
+desireeia-server pull qwen3:4b
+desireeia-server                           # open http://127.0.0.1:8080
 ```
 
-Installing from this repository instead of PyPI (e.g. while developing):
+- **Chat** with images, documents, web search, sharing between users, in English, Italian, Spanish and French.
+- **Administration**: users, API keys with limits, models, logs, live speed, and where the weights are (GPU, RAM, SSD).
+- **OpenAI-compatible API** on `/v1`: chat, completions, responses, embeddings, tools, JSON Schema, prompt cache.
+- **StabiaIA**, our coding agent, inside the chat: files, edits and commands, each approved by the person.
+- **Updates by itself**: server, engine and agent, checked against their digest. It can be turned off.
+- **Starts with the machine**: `desireeia-server install`.
 
-```bash
-# Windows (PowerShell)
-pip install <desireeia_source>\python <desireeia_source>\DesireeIAServer
+### Ports to open
 
-# Linux / macOS
-pip install <desireeia_source>/python <desireeia_source>/DesireeIAServer
-```
+| Port | When |
+|---|---|
+| **TCP 8080** | always: pages, API and `dev-tuning-engine` share it. `--port` changes it; with `--tls-self-signed` or a certificate it speaks HTTPS |
+| TCP 22 (SSH) | only if you administer the machine remotely; DesireeIA does not use it |
 
-### Run
+The server listens on this computer only until you start it with `--host 0.0.0.0`. Outgoing: TCP 443 to `huggingface.co`,
+`crates.io`, `registry.npmjs.org` and the search engine.
 
-```bash
-# Windows / Linux / macOS — identical invocation everywhere
-desireeia-server --model <path-to-model>/model.gguf --port 8080
-# open http://127.0.0.1:8080
-```
+### dev-tuning-engine
 
-Router mode (no fixed model — manages whatever's in a folder):
+For the developers of DesireeIA only: a remote channel, with its own user and a random password, to measure the machine and
+tune the engine. It never shows chats, users or keys. **It is open by default**; from other computers it answers only over
+HTTPS. An administrator closes it in **Engine**, or `--no-dev-tuning-engine` removes it.
 
-```bash
-desireeia-server --models-dir <path-to-models-folder> --port 8080
-```
-
-`desireeia-server --help` lists the full flag surface (backend selection,
-sampling defaults, `--enable-python-tool`, `--enable-whisper`, API keys,
-CORS, and more) — it's the same binary and the same flags on every OS.
-
-### Stop
-
-The server runs in the foreground by default (logs in the terminal it was
-started from) — **Ctrl+C** stops it, on every OS.
-
-### Start / stop / restart in the background
-
-`desireeia-server-ctl` — installed alongside `desireeia-server`, identical
-command on Windows/Linux/macOS — runs the server detached and tracks it,
-no manual PID handling:
-
-```bash
-desireeia-server-ctl start -- --model model.gguf --port 8080
-desireeia-server-ctl status     # "running (pid ...)" or "stopped"
-desireeia-server-ctl stop
-desireeia-server-ctl restart -- --model model.gguf --port 8080
-```
-
-Everything after `--` is forwarded to `desireeia-server` unchanged. Logs
-go to `<data-dir>/server.log` (`~/.desireeia/server.log` by default).
+Everything else is in [`server/README.md`](https://github.com/francescopaolopassaro/DesireeIA/blob/master/server/README.md).
 
 ## Third-party notices
 

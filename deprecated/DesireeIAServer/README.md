@@ -1,5 +1,13 @@
 # desireeia-server
 
+> **Deprecated.** The DesireeIA server is moving from Python to Rust, and this Python package is no longer
+> developed: 0.5.2 is its last version. It keeps working as it is, but it gets no new features or fixes.
+> The new server is being developed in the
+> [DesireeIA repository](https://github.com/francescopaolopassaro/DesireeIA).
+>
+> Only the server changes. The [`desireeia`](https://pypi.org/project/desireeia/) package, which runs the engine
+> from Python, stays supported.
+
 OpenAI-compatible API server and self-hosted chat web UI for the
 [DesireeIA](../README.md) local LLM inference engine. The inference motor is
 **always DesireeIA** — this package is a thin HTTP layer over the existing

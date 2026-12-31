@@ -16,7 +16,7 @@ use crate::access::{random_hex, Identity};
 use crate::config::Settings;
 use crate::error::{ApiError, ApiResult};
 use crate::pool::{Cancel, CancelOnDrop, Loaded, ModelInfo, Target};
-use crate::state::App;
+use crate::state::{App, Metrics};
 use crate::tools::{self, Call};
 
 const THINK: &str = "<think>";
@@ -117,6 +117,11 @@ pub struct Stats {
 }
 
 impl Stats {
+    /// Tokens per second while writing: the first one comes with the reading of the prompt.
+    pub fn speed(&self) -> f64 {
+        self.completion.saturating_sub(1) as f64 / (self.completion_ms / 1000.0).max(0.001)
+    }
+
     pub fn usage(&self) -> Value {
         json!({
             "prompt_tokens": self.prompt,
@@ -194,13 +199,13 @@ pub async fn start(app: &Arc<App>, who: &Identity, target: &Target, request: Req
             key => format!("{}/{key}", who.owner()),
         };
         let (out, stop, info) = (send.clone(), cancel.clone(), target.group.info.clone());
-        let mut request = request;
+        let (mut request, writer) = (request, app.clone());
         apply_variant(&mut request, &target);
         let result = app
             .pool
             .run(&target.group, who.owner(), &affinity, &cancel, move |loaded| {
                 let mut stats = Stats::default();
-                let result = generate(loaded, &info, &settings, request, &stop, &mut stats, &mut |e| out.blocking_send(e).is_ok());
+                let result = generate(loaded, &info, &settings, request, &stop, &mut stats, &writer.metrics, &mut |e| out.blocking_send(e).is_ok());
                 // What was already computed counts, also for a client that left.
                 Ok((stats, result))
             })
@@ -208,7 +213,7 @@ pub async fn start(app: &Arc<App>, who: &Identity, target: &Target, request: Req
         let last = match result {
             Ok((stats, result)) => {
                 app.access.used(&who, stats.prompt as u64, stats.cached as u64, stats.completion as u64);
-                app.metrics.generation(&stats);
+                app.metrics.generation(&target.id, &stats);
                 match result {
                     Ok(()) => Event::Done(stats),
                     Err(e) => Event::Failed(e),
@@ -248,6 +253,22 @@ pub async fn complete(app: &Arc<App>, who: &Identity, target: &Target, request: 
         }
     }
     Err(ApiError::internal("the generation stopped"))
+}
+
+/// The tokens a request would read, images excluded.
+pub async fn count(app: &Arc<App>, who: &Identity, target: &Target, mut r: Request) -> ApiResult<usize> {
+    apply_variant(&mut r, target);
+    let info = target.group.info.clone();
+    app.pool
+        .run(&target.group, who.owner(), "", &Cancel::default(), move |loaded| match &r.input {
+            Input::Chat(m) => {
+                let p = prompt_of(&loaded.model, &info, &r, m)?;
+                Ok(loaded.model.tokenize(&p.text, true)?.len())
+            }
+            Input::Raw(t) => Ok(loaded.model.tokenize(t, true)?.len()),
+            Input::Tokens(t) => Ok(t.len()),
+        })
+        .await
 }
 
 /// A saved variant gives its system prompt and parameters where the request has none.
@@ -533,6 +554,7 @@ fn generate(
     mut r: Request,
     cancel: &Cancel,
     stats: &mut Stats,
+    metrics: &Metrics,
     emit: &mut dyn FnMut(Event) -> bool,
 ) -> ApiResult<()> {
     let context = loaded.context;
@@ -610,6 +632,7 @@ fn generate(
     emit(Event::Started);
 
     let clock = Instant::now();
+    let mut ready = clock;
     let mut utf8 = Utf8Stream::default();
     let mut scanner = StopSequenceScanner::new(&r.stop);
     let mut split = Splitter {
@@ -664,7 +687,11 @@ fn generate(
         }
         if stats.completion < limit {
             match model.next_token() {
-                Ok(t) => token = t,
+                Ok(t) => {
+                    token = t;
+                    metrics.token(ready);
+                    ready = Instant::now();
+                }
                 Err(e) => {
                     result = Err(stopped(e, cancel));
                     break;

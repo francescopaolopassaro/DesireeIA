@@ -18,6 +18,8 @@ use desireeia::{Backend, CancelHandle, ExecutionPlan, GgufValue, LocalModel, Mod
 use serde::Serialize;
 use tokio::sync::oneshot;
 
+use serde_json::{json, Value};
+
 use crate::access::Identity;
 use crate::config::Settings;
 use crate::error::{ApiError, ApiResult};
@@ -40,8 +42,6 @@ pub struct ModelInfo {
     pub thinking: bool,
     pub embedding: bool,
     pub decision: bool,
-    #[serde(skip)]
-    pub template: String,
 }
 
 impl ModelInfo {
@@ -68,15 +68,25 @@ impl ModelInfo {
             quantization,
             trained_context: traits.as_ref().map_or(0, |t| t.trained_context_length),
             layers: traits.as_ref().map_or(0, |t| t.layer_count),
-            size_bytes: std::fs::metadata(path).map_or(0, |m| m.len()),
+            size_bytes: store::model_bytes(path),
             vision: meta.keys().any(|k| k.starts_with("clip.vision.")),
             tools: template.contains("tools"),
             thinking: template.contains("<think>"),
             embedding: architecture.contains("bert"),
             decision: false,
             architecture,
-            template,
         }
+    }
+}
+
+/// Whether a model has room beside those already in memory, with a margin for its context: on the graphics card when
+/// there is one, or else in RAM. A model that only half fits would be slow, and the others would slow it down.
+fn fits(bytes: u64, s: &Settings) -> bool {
+    let hw = desireeia::detect_hardware().unwrap_or_default();
+    let needed = bytes + (bytes / 5).max(1 << 30);
+    match hw.gpus.iter().map(|g| g.free_bytes).max() {
+        Some(free) if s.backend.as_deref() != Some("cpu") => free >= needed,
+        _ => hw.ram_free_mb << 20 >= needed + (2 << 30),
     }
 }
 
@@ -138,6 +148,9 @@ struct Replica {
 struct Status {
     placement: Option<Placement>,
     cache: desireeia::PrefixCacheInfo,
+    speculation: desireeia::SpeculationInfo,
+    memory: desireeia::MemoryBreakdown,
+    plan: Option<ExecutionPlan>,
     /// The last conversation served, whose K/V are still there.
     affinity: String,
 }
@@ -223,6 +236,29 @@ impl Group {
     pub fn placements(&self) -> Vec<Placement> {
         self.replicas.iter().filter_map(|r| lock(&r.status).placement.clone()).collect()
     }
+    /// What the engine is doing with each loaded copy, as of its last answer.
+    pub fn inference(&self) -> Vec<Value> {
+        let copies = self.replicas.iter().map(|r| lock(&r.status).clone());
+        let loaded = copies.filter_map(|s| {
+            let p = s.plan?;
+            let (d, m) = (s.speculation, s.memory);
+            Some(json!({
+                "placement": s.placement,
+                "plan": {
+                    "backend": format!("{:?}", p.backend), "format": format!("{:?}", p.format), "threads": p.thread_count, "ram_budget_mb": p.ram_budget_mb,
+                    "kv_compression": p.kv_compression, "dense_quantization": format!("{:?}", p.dense_quantization), "expert_quantization": format!("{:?}", p.expert_quantization),
+                    "expert_cache": p.expert_cache_size, "expert_prefetch": p.expert_prefetch, "prefetch_depth": p.prefetch_depth, "batch_union": p.batch_union,
+                    "dual_ssd": p.dual_ssd, "ssd_tier": format!("{:?}", p.ssd_tier), "ssd_tier_cache_mb": p.ssd_tier_cache_mb,
+                },
+                "memory": { "device": m.device, "video_free_mb": m.video_free_mb, "video_used_mb": m.video_used_mb, "weights_mb": m.weights_mb, "kv_reserved_mb": m.kv_reserved_mb,
+                            "reserved_positions": m.reserved_positions, "kv_bytes_per_token": m.kv_bytes_per_token },
+                "speculation": { "rounds": d.rounds, "proposed": d.proposed, "accepted": d.accepted, "accepted_percent": (d.proposed > 0).then(|| d.accepted * 100 / d.proposed) },
+                "prompt_cache": { "bytes": s.cache.bytes, "entries": s.cache.entries, "hits": s.cache.hits, "restored_tokens": s.cache.restored_tokens },
+            }))
+        });
+        loaded.collect()
+    }
+
     pub fn cache(&self) -> desireeia::PrefixCacheInfo {
         self.replicas.iter().fold(Default::default(), |mut sum: desireeia::PrefixCacheInfo, r| {
             let c = lock(&r.status).cache;
@@ -377,7 +413,7 @@ fn used_video_mb() -> u64 {
     desireeia::gpus().map_or(0, |g| g.iter().map(|g| g.total_bytes.saturating_sub(g.free_bytes)).sum::<u64>() >> 20)
 }
 
-fn process_mb() -> u64 {
+pub fn process_mb() -> u64 {
     let Ok(pid) = sysinfo::get_current_pid() else { return 0 };
     let mut s = sysinfo::System::new();
     s.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), false);
@@ -417,7 +453,9 @@ impl Pool {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             found.push((s.alias.clone().unwrap_or_else(|| model_id(&name).to_string()), path));
         } else {
-            for f in store::list(&s.models_dir()).into_iter().filter(|f| f.valid && f.format != "safetensors") {
+            // The engine opens the other parts of a split model from the first one.
+            let whole = |n: &str| crate::pull::part(n).is_none_or(|p| p.1 == 1);
+            for f in store::list(&s.models_dir()).into_iter().filter(|f| f.valid && f.format != "safetensors" && whole(&f.name)) {
                 found.push((model_id(&f.name).to_string(), s.models_dir().join(&f.name)));
             }
         }
@@ -485,6 +523,8 @@ impl Pool {
             cancel.set(None);
             let mut status = lock(&replica.status);
             status.cache = loaded.model.prefix_cache_info().unwrap_or_default();
+            status.speculation = loaded.model.speculation_info().unwrap_or_default();
+            status.memory = loaded.model.memory_breakdown();
             status.affinity = affinity;
             drop(status);
             drop(slot);
@@ -521,7 +561,8 @@ impl Pool {
             match result {
                 Ok((loaded, placement)) => {
                     *lock(&group.error) = None;
-                    *lock(&group.replicas[replica].status) = Status { placement: Some(placement), ..Default::default() };
+                    *lock(&group.replicas[replica].status) =
+                        Status { placement: Some(placement), plan: Some(loaded.model.plan().clone()), memory: loaded.model.memory_breakdown(), ..Default::default() };
                     *guard = Some(loaded);
                 }
                 Err(e) => {
@@ -534,14 +575,16 @@ impl Pool {
         Ok(guard)
     }
 
-    /// Unloads the least recently used models until one more fits in `models_max`. Runs under `loading`.
+    /// Unloads the least recently used models until one more fits: in `models_max`, or in memory when that is 0.
+    /// Runs under `loading`.
     fn make_room(&self, wanted: &Arc<Group>, s: &Settings) {
         if wanted.loaded() > 0 {
             return;
         }
         loop {
             let mut others: Vec<_> = self.groups().into_iter().filter(|g| !Arc::ptr_eq(g, wanted) && g.loaded() > 0).collect();
-            if others.len() < s.models_max {
+            let room = if s.models_max > 0 { others.len() < s.models_max } else { others.is_empty() || fits(wanted.info.size_bytes, s) };
+            if room {
                 return;
             }
             others.sort_by_key(|g| g.last_used());
