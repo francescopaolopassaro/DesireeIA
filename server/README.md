@@ -1,5 +1,7 @@
 # DesireeIA server
 
+![DesireeIA server](https://raw.githubusercontent.com/francescopaolopassaro/DesireeIA/master/images/desireeia-server.gif)
+
 A private AI server for one computer or a whole office, in a single program: the inference engine, a web chat, users
 and keys, administration, and an OpenAI-compatible API. Nothing leaves your network.
 
@@ -99,6 +101,11 @@ every action is written in the log.
 **It is open by default**, at `/dev-tuning-engine` on the same port, with the user `dev-tuning-engine` and a random password
 made for each installation, which only an administrator can read, in **Engine**. From other computers it answers only over
 HTTPS. Close it in **Engine**, or remove it with `--no-dev-tuning-engine`.
+
+It can also restart the engine with other settings and `DESIREEIA_*` variables, dropping them if the server stops twice.
+The **shell** of the computer is a separate permission, off by default: only an administrator of that machine turns it on, in
+**Engine**, for 8 hours. It runs commands with the rights of the server, so whoever has it can read every file, chats included. On Linux the
+service has few rights: installed with `sudo desireeia-server install --root-shell ...` it may use `sudo`, on Windows it already runs as the system.
 
 ## Data
 

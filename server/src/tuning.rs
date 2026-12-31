@@ -217,6 +217,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/dev-tuning-engine/restart", post(restart))
         .route("/dev-tuning-engine/requests", get(requests))
         .route("/dev-tuning-engine/shell", post(shell))
+        .route("/dev-tuning-engine/shell/file", get(read_file).put(write_file))
         .route("/dev-tuning-engine/network", get(network))
         .route("/dev-tuning-engine/logs", get(logs))
         .route("/dev-tuning-engine/models", get(models))
@@ -243,6 +244,7 @@ async fn index(State(app): State<Arc<App>>, _dev: Developer) -> Json<Value> {
             format!("GET {base}/inference"): "what the engine uses now: plan, speculation and how much of it holds, memory, caches, engine variables",
             format!("GET {base}/advice"): "where to act first, with the figures behind each point",
             format!("POST {base}/shell"): "{command, folder, timeout_seconds}: one command in the shell of the system; off until an administrator turns it on in the page Engine",
+            format!("GET, PUT {base}/shell/file?path=/any/file"): "reads or writes a file of the machine, with the same permission as the shell",
             format!("GET {base}/network?last=50"): "incoming calls: how many every 5 seconds, data in and out, and the last ones with address, route, answer and time",
             format!("POST {base}/restart"): "{settings, env, engine}: starts the whole server again with these engine variables; {} goes back to none. If it fails twice they are dropped",
             format!("POST {base}/pull"): "{name}: downloads a model to measure",
@@ -367,6 +369,9 @@ fn points(s: &Settings, devices: &Value, models: &[(String, Value)], requests: &
             say("speculation", format!("{id}: only {}% of the guesses hold", d["accepted_percent"]), "bench speculation 0, 4 and 8 with the prompts of this server");
         }
     }
+    if s.speculation > 0 && s.temperature > 0.0 && !models.is_empty() {
+        say("speculation", format!("speculation is on, but answers with a temperature ({}) do not use it", s.temperature), "the engine guesses only at temperature 0: checking the guesses with the sampler would extend it to every chat");
+    }
     if s.speculation == 0 && !models.is_empty() {
         say("speculation", "speculation is off".into(), "bench with speculation 0, 4, 8 and 15: text that repeats its prompt (code edits, summaries) gains most");
     }
@@ -403,11 +408,63 @@ async fn requests(State(app): State<Arc<App>>, Query(q): Query<Last>, dev: Devel
     Json(app.metrics.requests(q.last.unwrap_or(50)))
 }
 
-async fn shell(State(app): State<Arc<App>>, dev: Developer, Body_(b): Body_) -> ApiResult<Json<Value>> {
+#[derive(Deserialize)]
+struct FilePath {
+    path: PathBuf,
+}
+
+fn need_shell(app: &App, dev: &Developer) -> ApiResult<()> {
     if app.tuning.shell().is_none() {
         dev.did("asked for the shell, which is off");
         return Err(ApiError::forbidden("the shell is off: an administrator of this machine turns it on in the page Engine"));
     }
+    Ok(())
+}
+
+async fn read_file(State(app): State<Arc<App>>, Query(q): Query<FilePath>, dev: Developer) -> ApiResult<Response> {
+    need_shell(&app, &dev)?;
+    dev.did(format!("read the file {}", q.path.display()));
+    let file = tokio::fs::File::open(&q.path).await.map_err(|e| ApiError::invalid(format!("{}: {e}", q.path.display())))?;
+    let parts = futures_util::stream::try_unfold(file, |mut f| async move {
+        let mut part = vec![0; 1 << 16];
+        let n = tokio::io::AsyncReadExt::read(&mut f, &mut part).await?;
+        part.truncate(n);
+        Ok::<_, std::io::Error>((n > 0).then_some((part, f)))
+    });
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], axum::body::Body::from_stream(parts)).into_response())
+}
+
+/// The file takes its name only when it is whole.
+async fn write_file(State(app): State<Arc<App>>, Query(q): Query<FilePath>, dev: Developer, body: axum::body::Body) -> ApiResult<Json<Value>> {
+    use tokio::io::AsyncWriteExt;
+    need_shell(&app, &dev)?;
+    dev.did(format!("wrote the file {}", q.path.display()));
+    let wrong = |e: std::io::Error| ApiError::invalid(format!("{}: {e}", q.path.display()));
+    let mut name = q.path.clone().into_os_string();
+    name.push(format!(".{}.part", random_hex(4)));
+    let partial = PathBuf::from(name);
+    let copied = async {
+        let mut file = tokio::fs::File::create(&partial).await.map_err(wrong)?;
+        let (mut stream, mut bytes) = (body.into_data_stream(), 0u64);
+        while let Some(part) = stream.next().await {
+            let part = part.map_err(|e| ApiError::invalid(format!("the upload stopped: {e}")))?;
+            bytes += part.len() as u64;
+            file.write_all(&part).await.map_err(wrong)?;
+        }
+        file.flush().await.map_err(wrong)?;
+        drop(file);
+        tokio::fs::rename(&partial, &q.path).await.map_err(wrong)?;
+        Ok::<_, ApiError>(bytes)
+    }
+    .await;
+    if copied.is_err() {
+        let _ = tokio::fs::remove_file(&partial).await;
+    }
+    Ok(Json(json!({ "path": q.path, "bytes": copied? })))
+}
+
+async fn shell(State(app): State<Arc<App>>, dev: Developer, Body_(b): Body_) -> ApiResult<Json<Value>> {
+    need_shell(&app, &dev)?;
     let ask: crate::shell::Ask = serde_json::from_value(Value::Object(b)).map_err(|e| ApiError::invalid(e.to_string()))?;
     // Before it runs, so that it is written whatever the command does.
     dev.did(format!("ran in the shell: {}", ask.command.chars().take(500).collect::<String>().replace(['\n', '\r'], " ")));
@@ -733,7 +790,7 @@ mod tests {
         };
         assert_eq!(areas(&Settings::default(), 1, ""), ["loading", "speculation", "devices"]);
         let on = Settings { speculation: 8, ..Default::default() };
-        assert_eq!(areas(&on, 9, "x f32_fallback=12.50ms(3c)"), ["loading", "memory", "kernels", "devices"]);
+        assert_eq!(areas(&on, 9, "x f32_fallback=12.50ms(3c)"), ["loading", "speculation", "memory", "kernels", "devices"]);
     }
 
     #[test]

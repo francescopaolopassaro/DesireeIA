@@ -101,7 +101,7 @@ impl Default for Settings {
             model: None,
             alias: None,
             models_dir: None,
-            models_max: 0,
+            models_max: 1,
             models_autoload: true,
             sleep_idle_seconds: 0,
             updates: Policy::default(),

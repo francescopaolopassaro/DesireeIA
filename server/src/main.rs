@@ -80,6 +80,9 @@ enum Command {
     },
     /// Start the server with this machine; what follows is passed to it (for example --host 0.0.0.0)
     Install {
+        /// Linux: let the service use sudo, so that the shell of dev-tuning-engine can install programs
+        #[arg(long)]
+        root_shell: bool,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         options: Vec<String>,
     },
@@ -278,10 +281,10 @@ async fn command(command: Command, args: config::ServeArgs) -> Result<(), Box<dy
             terminal::catalog();
             Ok(())
         }
-        Command::Install { options } => {
+        Command::Install { root_shell, options } => {
             // Checked here, where the mistake can still be read.
             Cli::try_parse_from(std::iter::once("desireeia-server".to_string()).chain(options.clone()))?;
-            return service::install(&options).map_err(Into::into);
+            return service::install(&options, root_shell).map_err(Into::into);
         }
         Command::Uninstall => return service::uninstall().map_err(Into::into),
         Command::ResetAdmin => {

@@ -20,6 +20,43 @@ A local large language model inference engine for the .NET ecosystem: a native C
 <img src="https://raw.githubusercontent.com/francescopaolopassaro/DesireeIA/main/images/DesireeIA.jpg" />
 > **0.5.1** fixes a severe slowdown on Linux (free memory was under-reported); same API. The packages run on **NVIDIA GPUs (CUDA) or on the CPU**.
 
+## 🖥️ DesireeIA server: install and start
+
+A web chat for the whole office, an administration panel and an OpenAI-compatible API, in one program with the engine inside.
+Windows x64 and Linux x64 (Ubuntu 22.04, Debian 12 or newer).
+
+**1. Install** with npm (nothing to compile) or with Cargo:
+
+```sh
+npm install -g desireeia-server
+# or
+cargo install desireeia-server --locked
+```
+
+**2. Download a model and start:**
+
+```sh
+desireeia-server pull qwen3:4b
+desireeia-server
+```
+
+**3. Open <http://127.0.0.1:8080>** and sign in with user `admin`, password `admin`. Change that password at once: a red bar with
+the button stays there until you do.
+
+| To | Command |
+|---|---|
+| let the office in, over HTTPS | `desireeia-server --host 0.0.0.0 --tls-self-signed` |
+| start with the computer (administrator terminal, or `sudo`) | `desireeia-server install --host 0.0.0.0 --tls-self-signed` |
+| stop starting with the computer | `desireeia-server uninstall` |
+| use another port | `desireeia-server --port 9000` |
+| talk to a model in the terminal | `desireeia-server run qwen3:4b` |
+| see the models, or delete one | `desireeia-server list`, `desireeia-server rm <model>` |
+| update server, engine and agent now | `desireeia-server update` |
+| recover the first password (server stopped) | `desireeia-server reset-admin` |
+
+Programs and agents use `http://<computer>:8080/v1` as an OpenAI address, with a key made in **Users and access**.
+Ports, features and options: [Server](#server-web-chat-users-openai-compatible-api) and [`server/README.md`](https://github.com/francescopaolopassaro/DesireeIA/blob/master/server/README.md).
+
 ## 🏁 0.5.0: Qwen4 35B on a 6 GB laptop GPU
 
 A 35-billion-parameter Mixture-of-Experts model, split between GPU and CPU while it runs. Tokens per second, higher is better.
@@ -1009,6 +1046,11 @@ The server listens on this computer only until you start it with `--host 0.0.0.0
 For the developers of DesireeIA only: a remote channel, with its own user and a random password, to measure the machine and
 tune the engine. It never shows chats, users or keys. **It is open by default**; from other computers it answers only over
 HTTPS. An administrator closes it in **Engine**, or `--no-dev-tuning-engine` removes it.
+
+It can also restart the engine with other settings and `DESIREEIA_*` variables, dropping them if the server stops twice.
+The **shell** of the computer is a separate permission, off by default: only an administrator of that machine turns it on, in
+**Engine**, for 8 hours. It runs commands with the rights of the server, so whoever has it can read every file, chats included. On Linux the
+service has few rights: installed with `sudo desireeia-server install --root-shell ...` it may use `sudo`, on Windows it already runs as the system.
 
 Everything else is in [`server/README.md`](https://github.com/francescopaolopassaro/DesireeIA/blob/master/server/README.md).
 

@@ -233,8 +233,7 @@ pub fn apply_settings(app: &App, updates: &Map<String, Value>) -> ApiResult<()> 
     let restart = old.engine_changed(&next);
     app.change_settings(next);
     if restart {
-        app.pool.close();
-        app.pool.refresh(true);
+        app.pool.start_again();
     }
     Ok(())
 }

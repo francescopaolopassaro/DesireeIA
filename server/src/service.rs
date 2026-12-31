@@ -31,20 +31,24 @@ fn checked(args: &[String]) -> Outcome {
 const UNIT: &str = "/etc/systemd/system/desireeia-server.service";
 #[cfg(target_os = "linux")]
 const DATA: &str = "/var/lib/desireeia";
+/// Written only when who installs asks for it: the service may then use sudo without a password.
+#[cfg(target_os = "linux")]
+const SUDO: &str = "/etc/sudoers.d/desireeia-server";
 
 #[cfg(any(target_os = "linux", test))]
-fn unit(exe: &str, data: &str, args: &[String]) -> String {
+fn unit(exe: &str, data: &str, args: &[String], root_shell: bool) -> String {
+    let walls = if root_shell { String::new() } else { format!("NoNewPrivileges=yes\nProtectSystem=strict\nReadWritePaths={data}\nPrivateTmp=yes\n") };
     let quoted: String = args.iter().map(|a| format!(" \"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%").replace('$', "$$"))).collect();
     format!(
         "[Unit]\nDescription=DesireeIA server\nAfter=network-online.target\nWants=network-online.target\n\n\
          [Service]\nExecStart=\"{exe}\" --service --data-dir {data}{quoted}\nUser=desireeia\nSupplementaryGroups=video render\n\
          Environment=HOME={data}\nRestart=on-failure\nRestartSec=3\nLimitMEMLOCK=infinity\n\
-         NoNewPrivileges=yes\nProtectSystem=strict\nReadWritePaths={data}\nPrivateTmp=yes\n\n[Install]\nWantedBy=multi-user.target\n"
+         {walls}\n[Install]\nWantedBy=multi-user.target\n"
     )
 }
 
 #[cfg(target_os = "linux")]
-pub fn install(args: &[String]) -> Outcome {
+pub fn install(args: &[String], root_shell: bool) -> Outcome {
     checked(args)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     for group in ["video", "render"] {
@@ -60,7 +64,14 @@ pub fn install(args: &[String]) -> Outcome {
     if exe != Path::new(&own) {
         run("install", &["-o", "desireeia", "-g", "desireeia", "-m", "755", &exe.display().to_string(), &own])?;
     }
-    std::fs::write(UNIT, unit(&own, DATA, args)).map_err(|e| format!("{UNIT}: {e} (run it with sudo)"))?;
+    if root_shell {
+        std::fs::write(SUDO, "desireeia ALL=(ALL) NOPASSWD: ALL\n").map_err(|e| format!("{SUDO}: {e} (is sudo installed?)"))?;
+        run("chmod", &["440", SUDO])?;
+        println!("The service may use sudo: the shell of dev-tuning-engine and the agent can do anything on this machine.");
+    } else {
+        let _ = std::fs::remove_file(SUDO);
+    }
+    std::fs::write(UNIT, unit(&own, DATA, args, root_shell)).map_err(|e| format!("{UNIT}: {e} (run it with sudo)"))?;
     run("systemctl", &["daemon-reload"])?;
     run("systemctl", &["enable", "desireeia-server"])?;
     run("systemctl", &["restart", "desireeia-server"])?;
@@ -71,6 +82,7 @@ pub fn install(args: &[String]) -> Outcome {
 #[cfg(target_os = "linux")]
 pub fn uninstall() -> Outcome {
     let _ = run("systemctl", &["disable", "--now", "desireeia-server"]);
+    let _ = std::fs::remove_file(SUDO);
     std::fs::remove_file(UNIT).map_err(|e| format!("{UNIT}: {e}"))?;
     run("systemctl", &["daemon-reload"])?;
     println!("The service was removed. Models, users and chats are still in {DATA}.");
@@ -105,8 +117,9 @@ fn data() -> String {
     format!(r"{base}\DesireeIA")
 }
 
+/// The task already runs as the system: `root_shell` changes nothing here.
 #[cfg(windows)]
-pub fn install(args: &[String]) -> Outcome {
+pub fn install(args: &[String], _root_shell: bool) -> Outcome {
     checked(args)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let data = data();
@@ -172,7 +185,7 @@ fn plist(exe: &str, data: &str, args: &[String]) -> String {
 
 /// Starts when this person signs in: a Mac keeps the graphics card for who is in front of it.
 #[cfg(target_os = "macos")]
-pub fn install(args: &[String]) -> Outcome {
+pub fn install(args: &[String], _root_shell: bool) -> Outcome {
     checked(args)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let data = crate::config::home().join(".desireeia");
@@ -218,7 +231,8 @@ mod tests {
     #[test]
     fn definitions() {
         let args = ["--host".to_string(), "0.0.0.0".into(), "--alias".into(), "a & b".into()];
-        assert!(unit("/opt/d/s", "/var/lib/desireeia", &args).contains("ExecStart=\"/opt/d/s\" --service --data-dir /var/lib/desireeia \"--host\" \"0.0.0.0\" \"--alias\" \"a & b\"\n"));
+        assert!(unit("/opt/d/s", "/var/lib/desireeia", &args, false).contains("ExecStart=\"/opt/d/s\" --service --data-dir /var/lib/desireeia \"--host\" \"0.0.0.0\" \"--alias\" \"a & b\"\n"));
+        assert!(unit("/x", "/d", &args, false).contains("NoNewPrivileges=yes\n") && !unit("/x", "/d", &args, true).contains("NoNewPrivileges"));
         assert!(task(r"C:\D\s.exe", r"C:\P", &args).contains(r#""--alias" "a &amp; b"</Arguments>"#));
         assert!(plist("/s", "/d", &args).contains("<string>--alias</string><string>a &amp; b</string></array>"));
         assert!(checked(&["a\nExecStartPre=x".into()]).is_err() && checked(&args).is_ok());

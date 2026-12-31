@@ -6,6 +6,8 @@
 //! queue per model, and a free replica goes to whoever has the fewest answers running, so that one busy
 //! agent cannot keep everybody else waiting.
 //!
+//! On a graphics card one model works at a time, whatever the replicas: see `device`, taken before everything else.
+//!
 //! Locks: `loading` is always taken before a replica's `model`. A generation holds only its own replica.
 
 use std::collections::HashMap;
@@ -397,6 +399,9 @@ pub struct Pool {
     groups: RwLock<Vec<Arc<Group>>>,
     variants: RwLock<Vec<(String, Variant)>>,
     loading: Mutex<()>,
+    /// The engine shares buffers between the models on a graphics card: there one job at a time, in order of arrival.
+    /// On the processor any number of them (readers).
+    device: Arc<tokio::sync::RwLock<()>>,
     pub loads: AtomicUsize,
 }
 
@@ -424,6 +429,20 @@ fn video_by_card() -> Vec<(String, u64)> {
     cards.into_iter().map(|g| (g.name, g.total_bytes.saturating_sub(g.free_bytes) >> 20)).collect()
 }
 
+/// Held while a model works or is loaded.
+enum Turn {
+    #[allow(dead_code)]
+    Alone(tokio::sync::OwnedRwLockWriteGuard<()>),
+    #[allow(dead_code)]
+    Together(tokio::sync::OwnedRwLockReadGuard<()>),
+}
+
+fn on_processor(s: &Settings) -> bool {
+    static CARDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let cards = || desireeia::detect_hardware().map_or(true, |h| !h.gpus.is_empty() || h.metal || h.vulkan || h.intel_gpu_count > 0 || h.axelera_device_count > 0);
+    matches!(backend_of(s), Backend::Cpu) || !*CARDS.get_or_init(cards)
+}
+
 fn used_video_mb() -> u64 {
     desireeia::gpus().map_or(0, |g| g.iter().map(|g| g.total_bytes.saturating_sub(g.free_bytes)).sum::<u64>() >> 20)
 }
@@ -442,10 +461,50 @@ impl Pool {
             groups: RwLock::default(),
             variants: RwLock::default(),
             loading: Mutex::new(()),
+            device: Arc::default(),
             loads: AtomicUsize::new(0),
         };
         pool.refresh(false);
         pool
+    }
+
+    async fn device(&self) -> Turn {
+        if on_processor(&self.settings()) {
+            Turn::Together(self.device.clone().read_owned().await)
+        } else {
+            Turn::Alone(self.device.clone().write_owned().await)
+        }
+    }
+
+    /// New replicas for every model; the old ones leave the memory as soon as nobody is answering, before the new are loaded.
+    pub fn start_again(self: &Arc<Self>) {
+        let old = self.groups();
+        self.refresh(true);
+        let pool = self.clone();
+        tokio::spawn(async move {
+            let device = pool.device.clone().write_owned().await;
+            let _ = tokio::task::spawn_blocking(move || {
+                for g in old {
+                    pool.try_unload(&g);
+                }
+                drop(device);
+            })
+            .await;
+        });
+    }
+
+    /// The same without waiting for more than `limit`, for work that is not a request.
+    fn device_within(&self, limit: Duration) -> Option<Turn> {
+        let start = Instant::now();
+        loop {
+            if let Ok(g) = self.device.clone().try_write_owned() {
+                return Some(Turn::Alone(g));
+            }
+            if start.elapsed() >= limit {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn settings(&self) -> Settings {
@@ -522,6 +581,7 @@ impl Pool {
         work: impl FnOnce(&mut Loaded) -> ApiResult<T> + Send + 'static,
     ) -> ApiResult<T> {
         let lease = group.turn(owner, affinity, self.settings().max_queue).await?;
+        let device = self.device().await;
         let (pool, cancel, affinity) = (self.clone(), cancel.clone(), affinity.to_string());
         tokio::task::spawn_blocking(move || {
             let gone = || ApiError::new(499, "cancelled", "cancelled", "the request was cancelled");
@@ -544,6 +604,8 @@ impl Pool {
             drop(status);
             drop(slot);
             drop(lease);
+            drop(group);
+            drop(device);
             result
         })
         .await
@@ -553,7 +615,11 @@ impl Pool {
     /// Loads every replica of a model.
     pub async fn load_all(self: &Arc<Self>, group: &Arc<Group>) -> ApiResult<()> {
         let (pool, group) = (self.clone(), group.clone());
-        tokio::task::spawn_blocking(move || (0..group.replicas.len()).try_for_each(|r| pool.ready(&group, r).map(drop)))
+        let device = self.device().await;
+        tokio::task::spawn_blocking(move || {
+            let _device = device;
+            (0..group.replicas.len()).try_for_each(|r| pool.ready(&group, r).map(drop))
+        })
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?
     }
@@ -630,6 +696,7 @@ impl Pool {
         let (pool, group) = (self.clone(), group.clone());
         let done = tokio::task::spawn_blocking(move || {
             let until = Instant::now() + Duration::from_secs(30);
+            let Some(_device) = pool.device_within(Duration::from_secs(30)) else { return false };
             while !pool.try_unload(&group) {
                 if Instant::now() > until {
                     return false;
@@ -648,13 +715,17 @@ impl Pool {
         let idle = self.settings().sleep_idle_seconds;
         for g in self.groups() {
             if idle > 0 && g.loaded() > 0 && g.load() == (0, 0) && unix_now() > g.last_used() + idle {
-                self.try_unload(&g);
+                // Somebody is using the device: next time.
+                if let Some(_device) = self.device_within(Duration::ZERO) {
+                    self.try_unload(&g);
+                }
             }
         }
     }
 
     /// Unloads everything that is not answering, saving the prompt caches.
     pub fn close(&self) {
+        let Some(_device) = self.device_within(Duration::from_secs(5)) else { return };
         for g in self.groups() {
             self.try_unload(&g);
         }
@@ -674,6 +745,8 @@ impl Pool {
 
     pub fn clear_cache(&self) -> ApiResult<()> {
         let s = self.settings();
+        let busy = || ApiError::new(409, "conflict_error", "model_busy", "a model is still answering, try again later");
+        let _device = self.device_within(Duration::from_secs(20)).ok_or_else(busy)?;
         for g in self.groups() {
             for r in &g.replicas {
                 if let Some(loaded) = lock(&r.model).as_mut() {

@@ -6,7 +6,9 @@
 - New: users and API keys with limits, administration pages, shared chats, model download, web search, documents, live
   speed and placement of the weights (GPU, RAM, SSD), four languages, automatic start, automatic updates.
 - New: StabiaIA in the chat, a coding agent that asks before it writes or runs anything.
-- New: `dev-tuning-engine`, a password-protected channel for DesireeIA developers, open by default.
+- New: `dev-tuning-engine`, a password-protected channel for DesireeIA developers, open by default. It restarts the engine with other parameters; its shell is off until an administrator allows it.
+- New: network monitor: incoming calls, data in and out, last calls. First user `admin`, password `admin`, with a warning until it is changed; `reset-admin`.
+- One model in memory at a time by default (`--models-max`); on a graphics card one answer at a time, in order of arrival.
 - Not carried over: the file tools and context memory of the Python web page, replaced by StabiaIA; the Ollama-style API.
 
 ## `DesireeIA` 0.5.1 · engine 0.5.1 (ABI 6)
