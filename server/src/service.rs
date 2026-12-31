@@ -89,6 +89,50 @@ pub fn uninstall() -> Outcome {
     Ok(())
 }
 
+/// Told to the server by the process that watches it: when its standard input ends, that process is gone.
+#[cfg(windows)]
+const WATCHED: &str = "DESIREEIA_WATCHED";
+
+/// Windows starts a task again only when it could not be started, not when it ends: this process stays, and starts the
+/// server again after an update, a restart asked by a developer, or a crash.
+#[cfg(windows)]
+pub fn watch() -> ! {
+    use std::time::{Duration, Instant};
+    let mut fast = 0;
+    loop {
+        let start = Instant::now();
+        let child = Command::new(crate::update::exe()).args(std::env::args_os().skip(1)).env(WATCHED, "1").stdin(std::process::Stdio::piped()).spawn();
+        let code = match child {
+            Ok(mut c) => {
+                // Kept open until the server ends: `wait` would close it.
+                let _pipe = c.stdin.take();
+                c.wait().ok().and_then(|s| s.code())
+            }
+            Err(_) => None,
+        };
+        match code {
+            Some(0) => std::process::exit(0),
+            Some(crate::update::RESTART_CODE) => fast = 0,
+            _ => {
+                // It cannot even start: more and more time between the attempts, up to five minutes.
+                fast = if start.elapsed() > Duration::from_secs(60) { 0 } else { (fast + 1).min(6) };
+                std::thread::sleep(Duration::from_secs((5u64 << fast).min(300)));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn is_watched() -> bool {
+    std::env::var_os(WATCHED).is_some()
+}
+
+/// Returns when the process that watches this one has ended.
+#[cfg(windows)]
+pub fn wait_for_the_end() {
+    let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+}
+
 #[cfg(windows)]
 const TASK: &str = "DesireeIA server";
 

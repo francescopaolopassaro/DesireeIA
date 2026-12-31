@@ -163,6 +163,16 @@ async fn stop_signal() {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signals are available");
         tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
     }
+    #[cfg(windows)]
+    if service::is_watched() {
+        let (end, ended) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            service::wait_for_the_end();
+            let _ = end.send(());
+        });
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = ended => {} }
+        return;
+    }
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
 }
@@ -319,6 +329,10 @@ fn main() {
             }
         }
         return;
+    }
+    #[cfg(windows)]
+    if cli.command.is_none() && cli.serve.service && !service::is_watched() {
+        service::watch();
     }
     let folder = match &cli.command {
         Some(Command::Serve(a)) if a.data_dir.is_some() => a.data_dir.clone(),

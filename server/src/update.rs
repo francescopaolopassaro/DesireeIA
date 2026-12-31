@@ -318,7 +318,7 @@ pub fn engine(data: &Path) -> Option<(String, PathBuf)> {
 }
 
 /// This program, as it was called at the start: after an update the system may answer with its old name.
-fn exe() -> PathBuf {
+pub fn exe() -> PathBuf {
     static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     EXE.get_or_init(|| std::env::current_exe().unwrap_or_default()).clone()
 }

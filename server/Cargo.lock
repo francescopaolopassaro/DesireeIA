@@ -448,7 +448,7 @@ version = "0.5.1"
 
 [[package]]
 name = "desireeia-server"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "axum",
  "axum-server",

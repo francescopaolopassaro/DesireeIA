@@ -1,5 +1,11 @@
 # Changelog
 
+## `desireeia-server` 0.6.1 (npm, crates.io) · engine 0.5.1
+
+- Fixed: installed as a Windows service, the server did not start again after an update, a restart asked through
+  `dev-tuning-engine`, or a crash. A small process now watches it. If you installed 0.6.0 as a service, update it with
+  `npm install -g desireeia-server` and run `desireeia-server install` again.
+
 ## `desireeia-server` 0.6.0 (npm, crates.io) · engine 0.5.1
 
 - The server is now a Rust program with the engine inside. The Python package `desireeia-server` is deprecated.

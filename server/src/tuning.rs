@@ -279,7 +279,7 @@ async fn machine(State(app): State<Arc<App>>, dev: Developer) -> ApiResult<Json<
         m["temperatures"] = parts.iter().filter_map(|c| Some(json!({ "part": c.label(), "celsius": c.temperature()? }))).collect();
         m["gpu_details"] = hw.gpus.iter().map(|g| json!({ "name": g.name, "compute": format!("{}.{}", g.compute_capability.0, g.compute_capability.1), "multiprocessors": g.multiprocessors })).collect();
         m["accelerators"] = json!({ "cuda_or_hip": hw.cuda_device_count, "metal": hw.metal, "vulkan": hw.vulkan, "intel": hw.intel_gpu_count, "axelera": hw.axelera_device_count });
-        let env = std::env::vars().filter(|(k, _)| k.starts_with("DESIREEIA_") && !k.contains("KEY"));
+        let env = std::env::vars().filter(|(k, _)| k.starts_with("DESIREEIA_") && !k.contains("KEY") && !matches!(k.as_str(), "DESIREEIA_WATCHED" | "DESIREEIA_SUPERVISED"));
         m["engine_variables"] = json!(env.collect::<BTreeMap<_, _>>());
         m
     });
@@ -287,7 +287,7 @@ async fn machine(State(app): State<Arc<App>>, dev: Developer) -> ApiResult<Json<
 }
 
 fn engine_env() -> Value {
-    std::env::vars().filter(|(k, _)| k.starts_with("DESIREEIA_") && !k.contains("KEY") && !k.contains("DIR")).map(|(k, v)| (k, json!(v))).collect::<serde_json::Map<_, _>>().into()
+    std::env::vars().filter(|(k, _)| k.starts_with("DESIREEIA_") && !k.contains("KEY") && !matches!(k.as_str(), "DESIREEIA_WATCHED" | "DESIREEIA_SUPERVISED") && !k.contains("DIR")).map(|(k, v)| (k, json!(v))).collect::<serde_json::Map<_, _>>().into()
 }
 
 async fn inference(State(app): State<Arc<App>>, dev: Developer) -> Json<Value> {
