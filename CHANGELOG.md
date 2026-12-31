@@ -1,5 +1,14 @@
 # Changelog
 
+## `DesireeIA` 0.5.1 · engine 0.5.1 (ABI 6)
+
+- Fixed, Linux: free RAM was read without the file cache. After reading a large file the engine could see almost no free
+  memory, turn off its layer cache and reload every layer at every token (generation minutes long instead of seconds).
+- No API change. The published libraries use NVIDIA CUDA or the CPU, as before.
+- Sources only, not part of the published packages: `DESIREEIA_ENABLE_HIP` and `src/cuda/cuda_compat.h` start the
+  AMD ROCm build of the GPU backend.
+- New `tools/detect_backend.sh` (Linux): says whether a machine should use CUDA, ROCm or the CPU.
+
 ## `DesireeIA` 0.5.0 · engine 0.5.0 (ABI 6)
 
 - Fixed: on a model with local-attention layers (windowed KV cache, such as Spark-X2.5) the attention probe captured

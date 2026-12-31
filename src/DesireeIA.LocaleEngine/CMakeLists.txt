@@ -31,6 +31,21 @@ if(DESIREEIA_ENABLE_CUDA)
     set(CMAKE_CUDA_ARCHITECTURES ${DESIREEIA_CUDA_ARCH})
 endif()
 
+# AMD GPUs (ROCm): the same GPU sources, compiled as HIP through cuda_compat.h.
+# Excludes CUDA: one library carries one GPU runtime.
+option(DESIREEIA_ENABLE_HIP "Build the ROCm/HIP backend" OFF)
+# RDNA2 and newer only: the kernels need a 32-lane warp.
+set(DESIREEIA_HIP_ARCH "gfx1030;gfx1031;gfx1032;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1200;gfx1201"
+    CACHE STRING "AMD GPU targets to build (dev: one, e.g. gfx1152)")
+if(DESIREEIA_ENABLE_HIP)
+    if(DESIREEIA_ENABLE_CUDA)
+        message(FATAL_ERROR "DESIREEIA_ENABLE_HIP and DESIREEIA_ENABLE_CUDA exclude each other")
+    endif()
+    set(CMAKE_HIP_ARCHITECTURES ${DESIREEIA_HIP_ARCH})
+    enable_language(HIP)
+    find_package(hip REQUIRED)
+endif()
+
 add_library(DesireeIALocaleEngine SHARED
     src/abi.cpp
     src/core/probe.cpp
@@ -118,6 +133,14 @@ if(DESIREEIA_ENABLE_CUDA)
     endif()
 endif()
 
+if(DESIREEIA_ENABLE_HIP)
+    target_sources(DesireeIALocaleEngine PRIVATE src/cuda/backend_cuda.cu src/cuda/encoder_cuda.cu)
+    set_source_files_properties(src/cuda/backend_cuda.cu src/cuda/encoder_cuda.cu PROPERTIES LANGUAGE HIP)
+    # DESIREEIA_CUDA_ENABLED means "has the GPU backend" for the host code.
+    target_compile_definitions(DesireeIALocaleEngine PRIVATE DESIREEIA_CUDA_ENABLED DESIREEIA_HIP)
+    target_link_libraries(DesireeIALocaleEngine PRIVATE hip::host)
+endif()
+
 target_include_directories(DesireeIALocaleEngine PUBLIC include)
 target_include_directories(DesireeIALocaleEngine PRIVATE src)
 target_compile_definitions(DesireeIALocaleEngine PRIVATE DESIREEIA_BUILD)
@@ -183,7 +206,7 @@ if(DESIREEIA_BUILD_TESTS)
     add_executable(desireeia_selftest tests/selftest.cpp)
     target_include_directories(desireeia_selftest PRIVATE src)
     target_link_libraries(desireeia_selftest PRIVATE DesireeIALocaleEngine)
-    if(DESIREEIA_ENABLE_CUDA)
+    if(DESIREEIA_ENABLE_CUDA OR DESIREEIA_ENABLE_HIP)
         target_compile_definitions(desireeia_selftest PRIVATE DESIREEIA_CUDA_ENABLED)
     endif()
     add_test(NAME desireeia_selftest COMMAND desireeia_selftest)
@@ -192,7 +215,7 @@ if(DESIREEIA_BUILD_TESTS)
     add_executable(desireeia_quant_test tests/quant_test.cpp)
     target_include_directories(desireeia_quant_test PRIVATE src)
     target_link_libraries(desireeia_quant_test PRIVATE DesireeIALocaleEngine)
-    if(DESIREEIA_ENABLE_CUDA)
+    if(DESIREEIA_ENABLE_CUDA OR DESIREEIA_ENABLE_HIP)
         target_compile_definitions(desireeia_quant_test PRIVATE DESIREEIA_CUDA_ENABLED)
     endif()
     add_test(NAME desireeia_quant_test COMMAND desireeia_quant_test)

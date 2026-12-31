@@ -18,6 +18,8 @@ No cloud, no API bills, no data leaving the machine.
 
 </div>
 
+> **0.5.1** fixes a severe slowdown on Linux (free memory was under-reported); same API. The packages run on **NVIDIA GPUs (CUDA) or on the CPU**.
+
 ## 🏁 0.5.0: Qwen4 35B on a 6 GB laptop GPU
 
 A 35-billion-parameter Mixture-of-Experts model, split between GPU and CPU while it runs. Tokens per second, higher is better.

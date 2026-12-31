@@ -3,6 +3,7 @@
 // Licensed under the MIT License - see LICENSE.
 
 #include "engine.h"
+#include "file_map.h"
 #include <cstring>
 #include <vector>
 
@@ -281,6 +282,11 @@ desireeia_error probe_hardware(desireeia_hw_info& out) {
     if (avail > 0 && page > 0) {
         out.ram_free_mb = static_cast<uint64_t>(avail) * page / (1024 * 1024);
     }
+#if defined(__linux__)
+    // _SC_AVPHYS_PAGES is MemFree, which leaves out the file cache: on a machine that has just read a model it is
+    // close to zero with gigabytes available, and the engine then reloads every layer at every token.
+    if (const uint64_t available = FileMap::free_memory()) out.ram_free_mb = available / (1024 * 1024);
+#endif
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)

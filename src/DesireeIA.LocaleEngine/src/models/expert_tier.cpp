@@ -6,7 +6,7 @@
 #include "core/engine.h"
 #include "quant/quant.h"
 #ifdef DESIREEIA_CUDA_ENABLED
-#include <cuda_runtime_api.h>
+#include "../cuda/cuda_compat.h"
 #endif
 #include <algorithm>
 #include <atomic>

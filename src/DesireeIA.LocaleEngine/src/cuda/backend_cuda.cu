@@ -28,9 +28,7 @@
 #include "../core/engine.h"
 #include "../core/profile.h"
 #include "../quant/quant.h"
-#include <cuda_runtime.h>
-#include <cuda_fp16.h>
-#include <mma.h>
+#include "cuda_compat.h"
 #include <cstring>
 #include <deque>
 #include <future>
@@ -5954,10 +5952,14 @@ __global__ void act_to_i8q_kernel(const float* __restrict__ x, size_t k, uint32_
 // A shared-memory float2 load the compiler keeps in program order (volatile
 // asm), so it is not hoisted ahead of the products that precede it.
 __device__ __forceinline__ float2 lds_f2_pinned(const float2* p) {
+#ifdef DESIREEIA_HIP
+    return *static_cast<const volatile float2*>(p);
+#else
     float2 v;
     const unsigned a = (unsigned) __cvta_generic_to_shared(p);
     asm volatile("ld.shared.v2.f32 {%0, %1}, [%2];" : "=f"(v.x), "=f"(v.y) : "r"(a));
     return v;
+#endif
 }
 
 __device__ __forceinline__ void mma_s8_16832(int (&d)[4], const int (&a)[4], int b0, int b1, int c = 0) {
@@ -5984,6 +5986,10 @@ int g_sm_count() {
 }
 
 int cuda_sm_major() {
+#ifdef DESIREEIA_HIP
+    // No PTX or tensor-core paths on AMD: take the plain wmma-level kernels.
+    return 7;
+#endif
     static const int v = [] {
         int dev = 0, major = 0;
         if (cudaGetDevice(&dev) != cudaSuccess) return 0;
@@ -5994,6 +6000,9 @@ int cuda_sm_major() {
 }
 
 bool i8_mma_usable(int fmt, size_t cols, size_t rows) {
+#ifdef DESIREEIA_HIP
+    return false;   // PTX int8 matrix instructions
+#endif
     // On by default: reading the quantized weights directly (mmq3_kernel)
     // measured faster than expanding them to FP16 every prefill - 1.2-1.5x at
     // 512-2048 tokens. DESIREEIA_CUDA_INT8_MMA=0 uses the FP16 GEMM instead.

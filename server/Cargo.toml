@@ -1,0 +1,42 @@
+[package]
+name = "desireeia-server"
+version = "0.6.0"
+edition = "2021"
+authors = ["DesireeIA"]
+description = "DesireeIA server: OpenAI-, Anthropic- and /api-compatible endpoints, chat, administration and remote diagnostics in one program."
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/francescopaolopassaro/DesireeIA"
+keywords = ["llm", "server", "gguf", "openai", "desireeia"]
+categories = ["command-line-utilities", "web-programming::http-server"]
+include = ["/src", "/ui", "/tests", "/Cargo.toml", "/README.md", "/LICENSE", "/rustfmt.toml"]
+
+[dependencies]
+desireeia = { version = "0.5.1", path = "../rust" }
+axum = { version = "0.8", features = ["multipart"] }
+axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+getrandom = "0.3"
+ring = "0.17"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+sysinfo = { version = "0.33", default-features = false, features = ["system", "component", "disk"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs", "io-util", "process"] }
+
+[profile.release]
+strip = "debuginfo"
+lto = "thin"
+
+[workspace]
+
+# Password hashing is slow by design; unoptimised it takes seconds.
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,20 @@
+/* DesireeIA
+ * Copyright (c) 2026 Passaro Francesco Paolo
+ * Licensed under the MIT License - see LICENSE.
+ */
+:root{color-scheme:light dark;
+  --side:light-dark(#000,#000);--side-ink:#fff;--side-dim:#b4b4b4;--side-on:#2a2a2a;
+  --bg:light-dark(#fff,#111);--ink:light-dark(#0a0a0a,#f4f4f4);--dim:light-dark(#5c5c5c,#a9a9a9);
+  --line:light-dark(#dedede,#343434);--soft:light-dark(#f2f2f2,#1d1d1d);--key:light-dark(#000,#fff);--on-key:light-dark(#fff,#000);
+  --user:light-dark(#ececec,#2b2b2b);--hot:light-dark(#d63a17,#ff6a45);--code:#111;--code-ink:#f1f1f1;--red:light-dark(#b3261e,#ff9a90);--ok:light-dark(#1f7a43,#74d397)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,Roboto,sans-serif}
+button,input,textarea,select{font:inherit;color:inherit}
+button{background:none;border:0;cursor:pointer;border-radius:10px}
+:focus-visible{outline:3px solid var(--key);outline-offset:2px}
+svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+a{color:inherit;text-underline-offset:3px}
+@media(prefers-color-scheme:light){:root:not([data-theme=dark]) .logo{filter:invert(1)}}:root[data-theme=light] .logo{filter:invert(1)}

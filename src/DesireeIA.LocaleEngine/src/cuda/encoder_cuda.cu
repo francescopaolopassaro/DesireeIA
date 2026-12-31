@@ -8,9 +8,7 @@
 // accumulates in float.
 
 #include "models/encoder_cuda.h"
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-#include <mma.h>
+#include "cuda_compat.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>

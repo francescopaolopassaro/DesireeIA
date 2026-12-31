@@ -1,5 +1,5 @@
 # DesireeIA
-![Version 0.5.0](https://img.shields.io/badge/version-v0.5.0-blue)
+![Version 0.5.1](https://img.shields.io/badge/version-v0.5.1-blue)
 [![Status](https://img.shields.io/badge/status-stable-brightgreen.svg)](#)
 
 > **DesireeIA 0.5.0 — Qwen4 35B on a 6 GB laptop GPU.** New architectures (several verified on synthetic models only),
@@ -18,6 +18,8 @@
 
 A local large language model inference engine for the .NET ecosystem: a native C++17 core exposed through a stable C ABI, with an idiomatic .NET wrapper on top.
 <img src="https://raw.githubusercontent.com/francescopaolopassaro/DesireeIA/main/images/DesireeIA.jpg" />
+> **0.5.1** fixes a severe slowdown on Linux (free memory was under-reported); same API. The packages run on **NVIDIA GPUs (CUDA) or on the CPU**.
+
 ## 🏁 0.5.0: Qwen4 35B on a 6 GB laptop GPU
 
 A 35-billion-parameter Mixture-of-Experts model, split between GPU and CPU while it runs. Tokens per second, higher is better.

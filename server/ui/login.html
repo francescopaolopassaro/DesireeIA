@@ -1,0 +1,44 @@
+<!doctype html>
+<!--
+DesireeIA
+Copyright (c) 2026 Passaro Francesco Paolo
+Licensed under the MIT License - see LICENSE.
+-->
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Accedi a DesireeIA</title>
+<link rel="icon" href="icon-96.png">
+<link rel="stylesheet" href="base.css">
+<style>
+body{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr)}
+.art{background:#000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:34px;padding:32px}
+.art img{width:min(84%,560px)}
+form{align-self:center;justify-self:center;width:min(400px,100% - 40px);display:grid;gap:18px}
+h1{font-size:38px;line-height:1.1;margin:0 0 6px}
+label{display:grid;gap:6px;font-weight:600}
+input{min-height:50px;border:1.5px solid var(--line);border-radius:12px;background:var(--bg);padding:0 14px;font-size:16px}
+input:focus{border-color:var(--key);outline:0}
+button{min-height:50px;background:var(--key);color:var(--on-key);font-weight:600}
+p{margin:0;color:var(--dim)}
+#err{color:var(--red)}
+@media(max-width:760px){body{grid-template-columns:minmax(0,1fr);grid-template-rows:auto 1fr}.art{flex-direction:row;justify-content:flex-start;gap:14px;padding:18px 20px}.art img{width:240px}form{align-self:start;margin-top:40px}h1{font-size:32px}}
+</style>
+</head>
+<body>
+<div class="art"><img src="logo.png" alt="DesireeIA"></div>
+<form id="f">
+  <div><h1>Accedi</h1><p>Usa l'account che ti ha dato l'amministratore.</p></div>
+  <label>Nome utente<input id="u" name="username" autocomplete="username" required autofocus></label>
+  <label>Password<input id="p" name="password" type="password" autocomplete="current-password" required></label>
+  <p id="err" role="alert" hidden></p>
+  <button>Entra</button>
+  <p>Gli agenti e i programmi non passano da qui: usano una chiave API.</p>
+  <p id="demo">Anteprima: va bene qualsiasi nome e password, non inserire dati veri.</p>
+</form>
+<script>
+document.getElementById('f').onsubmit = (e) => { e.preventDefault(); location.href = './'; };
+</script>
+</body>
+</html>

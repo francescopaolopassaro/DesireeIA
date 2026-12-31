@@ -1,0 +1,20 @@
+# Build output
+/target/
+/dist/
+**/*.rs.bk
+*.pdb
+
+# Data of a server started from this folder
+/data/
+/models/
+*.gguf
+*.safetensors
+*.desireeia_usage
+*.partial
+*.log
+*.pid
+
+# Certificates and keys
+*.pem
+*.key
+access.json
