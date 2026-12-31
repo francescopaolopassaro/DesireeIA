@@ -31,8 +31,6 @@ p{margin:0;color:var(--dim)}
 <div class="art"><img src="logo.png" alt="DesireeIA"></div>
 <form id="f">
   <div><h1 id="h">{{Sign in}}</h1><p id="lead">{{Use the account your administrator gave you.}}</p></div>
-  <label id="code-l" hidden>{{Setup code}}<input id="code" autocomplete="off"></label>
-  <label id="name-l" hidden>{{Your name}}<input id="name" autocomplete="name"></label>
   <label>{{User name}}<input id="u" autocomplete="username" autocapitalize="none" required autofocus></label>
   <label>{{Password}}<input id="p" type="password" autocomplete="current-password" required></label>
   <p id="err" role="alert" hidden></p>
@@ -43,25 +41,19 @@ p{margin:0;color:var(--dim)}
 <script>
 {
 const $ = (id) => document.getElementById(id);
-let first = false;
 $('lang').value = '{{lang}}';
 $('lang').onchange = (e) => { document.cookie = `desireeia_lang=${e.target.value}; path=/; max-age=31536000; samesite=lax`; location.reload(); };
 const fail = (t) => { $('err').textContent = t; $('err').hidden = !t; };
 fetch('session').then((r) => r.json()).then((s) => {
   if (s.signed_in && s.account) return location.replace('./');
-  first = s.setup.needed;
-  if (!first) return;
-  $('h').textContent = '{{Create the administrator}}'; $('go').textContent = '{{Create and sign in}}';
-  $('lead').textContent = s.setup.code ? '{{The setup code is printed where the server was started.}}' : '{{This is the first start: choose who runs this server.}}';
-  $('foot').textContent = '{{The password needs at least 10 characters.}}';
-  $('p').autocomplete = 'new-password'; $('name-l').hidden = false; $('code-l').hidden = !s.setup.code; $('code').required = s.setup.code;
+  if (s.first) $('lead').textContent = '{{First start: user admin, password admin.}}';
 }).catch(() => fail('{{The server does not answer.}}'));
 $('f').onsubmit = async (e) => {
   e.preventDefault(); fail(''); $('go').disabled = true;
   try {
-    const body = { username: $('u').value, password: $('p').value, ...(first && { name: $('name').value || $('u').value, code: $('code').value }) };
-    const r = await fetch(first ? 'session/setup' : 'session', { method: 'POST', body: JSON.stringify(body) });
-    if (r.ok) return location.replace(first ? 'admin.html' : './');
+    const body = { username: $('u').value, password: $('p').value };
+    const r = await fetch('session', { method: 'POST', body: JSON.stringify(body) });
+    if (r.ok) return location.replace('./');
     fail(r.status === 401 ? '{{Wrong name or password.}}' : r.status === 429 ? '{{Too many attempts: wait a minute.}}' : (await r.json()).error.message);
   } catch { fail('{{The server does not answer.}}'); }
   $('go').disabled = false;

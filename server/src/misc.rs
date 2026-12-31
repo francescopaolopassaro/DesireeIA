@@ -18,7 +18,7 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 
-use crate::access::{check_password_rules, hash_password, random_hex, same, Identity, Role, User, SESSION_SECONDS};
+use crate::access::{random_hex, Identity, Role, SESSION_SECONDS};
 use crate::error::{ApiError, ApiResult};
 use crate::http::{self, Admin, Body_};
 use crate::openai::{flag, text};
@@ -42,7 +42,6 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/web/search", post(search))
         .route("/documents/text", post(document))
         .route("/session", get(me).post(login).delete(logout))
-        .route("/session/setup", post(setup))
         .route("/people", get(people))
         .route("/chats", get(chats))
         .route("/chats/{id}", get(chat).put(save_chat).delete(delete_chat))
@@ -348,22 +347,31 @@ fn session(app: &App, token: &str, seconds: u64) -> [(header::HeaderName, Header
 
 async fn me(State(app): State<Arc<App>>, visitor: Visitor, who: Result<Identity, ApiError>) -> Json<Value> {
     let s = app.settings();
-    let setup = json!({ "needed": !app.access.has_admin(), "code": !visitor.here });
+    let user = who.as_ref().ok().and_then(|w| app.access.user(&w.user));
     match who {
         Ok(who) => Json(json!({
             "signed_in": true, "name": who.name, "admin": who.role == Role::Admin, "account": !who.user.is_empty(), "usage": app.access.usage(who.owner()),
-            "daily_tokens": app.access.user(&who.user).map_or(0, |u| u.daily_tokens), "setup": setup,
+            "login": user.as_ref().map(|u| &u.login), "default_password": user.as_ref().is_some_and(|u| u.must_change),
+            "daily_tokens": user.as_ref().map_or(0, |u| u.daily_tokens),
             "versions": app.updates.versions(),
             "agent": app.may_use_agent(&who), "transcribe": s.transcribe_command.is_some(), "speech": s.speech_command.is_some(), "max_request_mb": s.max_request_mb,
         })),
-        Err(_) => Json(json!({ "signed_in": false, "setup": setup })),
+        Err(_) => Json(json!({ "signed_in": false, "first": visitor.here && app.access.is_new() })),
     }
 }
 
 async fn login(State(app): State<Arc<App>>, visitor: Visitor, Body_(b): Body_) -> ApiResult<Response> {
     let (name, password) = (required(&b, "username")?, required(&b, "password")?);
+    let new = text(&b, "new_password")?.map(str::to_string);
     let app2 = app.clone();
-    let (user, token) = match tokio::task::spawn_blocking(move || app2.access.login(&name, &password)).await.map_err(|e| ApiError::internal(e.to_string()))? {
+    let work = move || {
+        if let Some(new) = &new {
+            app2.access.change_password(&name, &password, new)?;
+            return app2.access.login(&name, new);
+        }
+        app2.access.login(&name, &password)
+    };
+    let (user, token) = match tokio::task::spawn_blocking(work).await.map_err(|e| ApiError::internal(e.to_string()))? {
         Ok(ok) => ok,
         Err(e) => {
             log::refused(format!("sign-in refused from {}", visitor.from));
@@ -379,32 +387,6 @@ async fn logout(State(app): State<Arc<App>>, _v: Visitor, headers: HeaderMap) ->
         app.access.logout(token);
     }
     (StatusCode::NO_CONTENT, session(&app, "", 0)).into_response()
-}
-
-/// Creates the first administrator: from this computer, or from another one with the code printed at the start.
-async fn setup(State(app): State<Arc<App>>, visitor: Visitor, Body_(b): Body_) -> ApiResult<Response> {
-    static ONE: tokio::sync::Mutex<u32> = tokio::sync::Mutex::const_new(0);
-    let mut failures = ONE.lock().await;
-    if app.access.has_admin() {
-        return Err(ApiError::forbidden("an administrator already exists"));
-    }
-    if !visitor.here && (*failures >= 10 || !same(text(&b, "code")?.unwrap_or("").trim(), &app.setup_code)) {
-        *failures += 1;
-        log::refused(format!("wrong setup code from {}", visitor.from));
-        return Err(ApiError::forbidden("wrong setup code: it is printed where the server was started"));
-    }
-    let (login, password) = (required(&b, "username")?, required(&b, "password")?);
-    check_password_rules(&password)?;
-    let name = text(&b, "name")?.unwrap_or(&login).to_string();
-    let app2 = app.clone();
-    let token = tokio::task::spawn_blocking(move || {
-        let user = User { login: login.clone(), name, role: Role::Admin, web: true, api: true, password: hash_password(&password), ..Default::default() };
-        app2.access.put_user(user)?;
-        Ok::<_, ApiError>(app2.access.login(&login, &password)?.1)
-    });
-    let token = token.await.map_err(|e| ApiError::internal(e.to_string()))??;
-    log::access(format!("first administrator created from {}", visitor.from));
-    Ok((session(&app, &token, SESSION_SECONDS), Json(json!({ "admin": true }))).into_response())
 }
 
 // ---- chats ---------------------------------------------------------------------

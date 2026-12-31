@@ -54,11 +54,8 @@ fn registry_names(text: &str) -> Vec<String> {
 #[cfg(windows)]
 fn pci() -> Vec<Device> {
     let names = |class: &str| {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let key = format!(r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{class}");
-        let out = std::process::Command::new("reg.exe").args(["query", &key, "/s", "/v", "DriverDesc"]).creation_flags(CREATE_NO_WINDOW).output();
-        registry_names(&out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default())
+        registry_names(&registry(&[&key, "/s", "/v", "DriverDesc"]))
     };
     let device = |kind| move |name: String| Device { kind, vendor: vendor(&name), name };
     let mut out: Vec<Device> = names("{4d36e968-e325-11ce-bfc1-08002be10318}").into_iter().map(device("gpu")).collect();
@@ -108,6 +105,61 @@ pub fn report(cpu: &str, isa: &str, hw: &desireeia::HardwareProfile) -> Value {
         out.push(json!({ "kind": "npu", "vendor": "Axelera", "name": "Axelera", "used": true, "technology": "Axelera" }));
     }
     json!(out)
+}
+
+/// The lines `    Name    REG_SZ    value` of the Windows registry, each with the key it is under.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn registry_values(text: &str, name: &str) -> Vec<(String, String)> {
+    let mut key = String::new();
+    let mut out = Vec::new();
+    for l in text.lines() {
+        if l.starts_with("HKEY_") {
+            key = l.trim().to_string();
+        } else if let Some(v) = l.trim().strip_prefix(name).and_then(|r| r.trim_start().strip_prefix("REG_SZ")) {
+            out.push((key.clone(), v.trim().to_string()));
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn registry(args: &[&str]) -> String {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("reg.exe").arg("query").args(args).creation_flags(0x0800_0000).output();
+    out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+}
+
+/// Maker and model of the computer, its firmware, and the drivers of its graphics cards.
+pub fn computer() -> Value {
+    static FOUND: OnceLock<Value> = OnceLock::new();
+    FOUND.get_or_init(read_computer).clone()
+}
+
+#[cfg(windows)]
+fn read_computer() -> Value {
+    let bios = registry(&[r"HKLM\HARDWARE\DESCRIPTION\System\BIOS"]);
+    let value = |n: &str| registry_values(&bios, n).into_iter().next().map(|v| v.1);
+    let class = r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    let versions = registry_values(&registry(&[class, "/s", "/v", "DriverVersion"]), "DriverVersion");
+    let names = registry_values(&registry(&[class, "/s", "/v", "DriverDesc"]), "DriverDesc");
+    let drivers = names.iter().filter_map(|(k, n)| Some(json!({ "name": n, "version": versions.iter().find(|v| v.0 == *k)?.1 })));
+    json!({ "maker": value("SystemManufacturer"), "model": value("SystemProductName"), "family": value("SystemFamily"),
+            "firmware": value("BIOSVersion"), "graphics_drivers": drivers.collect::<Vec<_>>() })
+}
+
+#[cfg(not(windows))]
+fn read_computer() -> Value {
+    let read = |p: &str| std::fs::read_to_string(p).ok().and_then(|t| t.lines().next().map(|l| l.trim().to_string())).filter(|t| !t.is_empty());
+    let dmi = |f: &str| read(&format!("/sys/class/dmi/id/{f}"));
+    let drivers = [("NVIDIA", "/proc/driver/nvidia/version"), ("AMD", "/sys/module/amdgpu/version")];
+    let drivers = drivers.iter().filter_map(|(n, p)| Some(json!({ "name": n, "version": read(p)? }))).collect::<Vec<_>>();
+    let mac = || {
+        let out = std::process::Command::new("sysctl").args(["-n", "hw.model"]).output().ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let model = if cfg!(target_os = "macos") { mac() } else { dmi("product_name").or_else(|| read("/sys/firmware/devicetree/base/model")) };
+    let maker = if cfg!(target_os = "macos") { Some("Apple".to_string()) } else { dmi("sys_vendor") };
+    json!({ "maker": maker, "model": model, "family": dmi("product_family"), "firmware": dmi("bios_version"), "graphics_drivers": drivers })
 }
 
 const PAGE: usize = 4096;

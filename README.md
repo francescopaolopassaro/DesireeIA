@@ -1132,7 +1132,7 @@ More in the [crate's guide](rust/README.md) and in the [chat example](rust/examp
 ```sh
 npm install -g desireeia-server            # or: cargo install desireeia-server --locked
 desireeia-server pull qwen3:4b
-desireeia-server                           # open http://127.0.0.1:8080
+desireeia-server                           # open http://127.0.0.1:8080, user admin, password admin (change it soon)
 ```
 
 - **Chat** with images, documents, web search, sharing between users, in English, Italian, Spanish and French.

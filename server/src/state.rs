@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sysinfo::System;
 
-use crate::access::{random_hex, Access, Identity, Role};
+use crate::access::{Access, Identity, Role};
 use crate::admin::{Chats, Pulls};
 use crate::agent::{self, Agents};
 use crate::config::Settings;
@@ -61,6 +61,7 @@ pub struct Metrics {
     pub tool_calls: AtomicU64,
     /// Finished generations of the last minutes: end, model, figures.
     recent: Mutex<VecDeque<(u64, String, Stats)>>,
+    pub network: crate::network::Network,
 }
 
 impl Metrics {
@@ -277,8 +278,6 @@ pub struct App {
     pub secure: bool,
     pub system: Mutex<System>,
     pub started: Instant,
-    /// Lets the first administrator be created from another computer.
-    pub setup_code: String,
 }
 
 impl App {
@@ -305,7 +304,6 @@ impl App {
             secure,
             system: Mutex::new(System::new_all()),
             started: Instant::now(),
-            setup_code: random_hex(4),
         }))
     }
 
@@ -336,9 +334,16 @@ impl App {
         let dir = std::path::absolute(&dir).unwrap_or(dir);
         let disks = sysinfo::Disks::new_with_refreshed_list();
         let disk = disks.iter().filter(|d| dir.starts_with(d.mount_point())).max_by_key(|d| d.mount_point().as_os_str().len());
+        let devices = crate::devices::report(s.cpus().first().map_or("", |c| c.brand().trim()), &isa.join(", "), &hw);
+        let groups = self.pool.groups();
+        let used: std::collections::BTreeSet<usize> = groups.iter().flat_map(|g| g.placements()).flat_map(|p| p.cards).map(|c| c.index).collect();
+        let found = devices.as_array().map_or(0, |d| d.iter().filter(|d| d["kind"] == "gpu").count());
         json!({
+            "computer": crate::devices::computer(),
+            "os": { "name": System::long_os_version(), "kernel": System::kernel_version(), "arch": std::env::consts::ARCH },
+            "gpu_count": { "present": found, "usable_by_the_engine": hw.gpus.len(), "in_use_now": used.len() },
             "cpu_name": s.cpus().first().map(|c| c.brand().trim().to_string()),
-            "devices": crate::devices::report(s.cpus().first().map_or("", |c| c.brand().trim()), &isa.join(", "), &hw),
+            "devices": devices,
             "cpu_threads": hw.cpu_threads,
             "cpu_percent": s.global_cpu_usage(),
             "isa": isa.join(", "),

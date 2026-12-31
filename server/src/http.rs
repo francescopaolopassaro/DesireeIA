@@ -147,6 +147,15 @@ pub async fn layer(State(app): State<Arc<App>>, req: Request, next: Next) -> Res
     let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
     let origin = req.headers().get(header::ORIGIN).cloned();
     let allowed = origin.filter(|o| app.settings().cors_origins.iter().any(|a| a == "*" || a.as_bytes() == o.as_bytes()));
+    let from = req.extensions().get::<ConnectInfo<SocketAddr>>().map_or_else(|| "?".into(), |c| c.0.ip().to_canonical().to_string());
+    let call = app.metrics.network.arrived(from, method.as_str(), &route);
+    let req = match &call {
+        Some(c) => {
+            let (parts, body) = req.into_parts();
+            Request::from_parts(parts, c.count(body, false))
+        }
+        None => req,
+    };
     let mut response = if method == Method::OPTIONS && allowed.is_some() {
         StatusCode::NO_CONTENT.into_response()
     } else {
@@ -165,7 +174,10 @@ pub async fn layer(State(app): State<Arc<App>>, req: Request, next: Next) -> Res
         h.insert("x-request-id", id);
     }
     app.metrics.request(method.as_str(), &route, status, clock.elapsed().as_secs_f64());
-    response
+    let Some(call) = call else { return response };
+    call.answered(status);
+    let (parts, body) = response.into_parts();
+    Response::from_parts(parts, call.count(body, true))
 }
 
 pub fn sse(stream: impl Stream<Item = SseEvent> + Send + 'static) -> Response {

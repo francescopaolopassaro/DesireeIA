@@ -43,6 +43,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/admin/api/models/{id}/unload", post(unload))
         .route("/admin/api/updates", post(update))
         .route("/admin/api/cache", delete(clear_cache))
+        .route("/admin/api/tuning/shell", post(allow_shell))
         .route("/admin/api/tuning", get(tuning).post(open_tuning).delete(close_tuning))
 }
 
@@ -70,7 +71,7 @@ async fn state(State(app): State<Arc<App>>, _a: Admin) -> ApiResult<Json<Value>>
     });
     let count = |c: &AtomicU64| c.load(Ordering::Relaxed);
     Ok(Json(json!({
-        "machine": machine, "now": unix_now(), "speed": speed, "writing": writing, "pace": pace, "first_token_ms": first, "models": models.collect::<Vec<_>>(),
+        "machine": machine, "now": unix_now(), "speed": speed, "writing": writing, "pace": pace, "first_token_ms": first, "network": app.metrics.network.report(12), "models": models.collect::<Vec<_>>(),
         "running": app.active.list(), "tuning": app.tuning.status(), "tuning_allowed": app.settings().allow_tuning,
         "secure": app.secure, "updates": app.updates.status(), "versions": app.updates.versions(), "pulls": app.pulls.list(),
         "tokens": { "generations": count(&app.metrics.generations), "prompt": count(&app.metrics.prompt_tokens),
@@ -405,6 +406,12 @@ async fn open_tuning(State(app): State<Arc<App>>, admin: Admin, Body_(b): Body_)
         return Err(ApiError::forbidden("this server was started with --no-dev-tuning-engine"));
     }
     app.tuning.open(openai::integer(&b, "minutes")?.unwrap_or(0).max(0) as u64, &admin.0.name)?;
+    Ok(tuning(State(app), admin).await)
+}
+
+/// `hours` 0 turns it off.
+async fn allow_shell(State(app): State<Arc<App>>, admin: Admin, Body_(b): Body_) -> ApiResult<Json<Value>> {
+    app.tuning.allow_shell(openai::integer(&b, "hours")?.unwrap_or(0).max(0) as u64, &admin.0.name)?;
     Ok(tuning(State(app), admin).await)
 }
 

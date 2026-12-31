@@ -33,13 +33,16 @@ desireeia-server pull qwen3:4b      # download a model
 desireeia-server                    # then open http://127.0.0.1:8080
 ```
 
-Until you create an administrator the server answers only this computer. To share it with the office:
+**First sign-in: user `admin`, password `admin`.** The pages show a warning until it is changed: do it before
+sharing the server with the office. Password lost: stop the server and run `desireeia-server reset-admin`.
+
+To share it, start it with:
 
 ```sh
 desireeia-server --host 0.0.0.0 --tls-self-signed
 ```
 
-Open the address from any computer: the first page creates the administrator, with the setup code printed by the server.
+Without `--host 0.0.0.0` only this computer reaches it.
 
 To start it with the machine, from an administrator terminal (`sudo` on Linux):
 

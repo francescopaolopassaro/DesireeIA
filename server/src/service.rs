@@ -64,7 +64,7 @@ pub fn install(args: &[String]) -> Outcome {
     run("systemctl", &["daemon-reload"])?;
     run("systemctl", &["enable", "desireeia-server"])?;
     run("systemctl", &["restart", "desireeia-server"])?;
-    println!("DesireeIA server starts with this machine. Data: {DATA}\nLog and setup code: journalctl -u desireeia-server");
+    println!("DesireeIA server starts with this machine. Data: {DATA}\nLog: journalctl -u desireeia-server");
     Ok(())
 }
 

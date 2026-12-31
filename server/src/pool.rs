@@ -127,8 +127,17 @@ pub struct Placement {
     pub ssd_mb: u64,
     /// Everything the load took from the video memory, buffers included.
     pub gpu_total_mb: u64,
+    /// The same for each graphics card that holds part of the model.
+    pub cards: Vec<Card>,
     pub load_ms: u64,
     pub context: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Card {
+    pub index: usize,
+    pub name: String,
+    pub mb: u64,
 }
 
 pub struct Loaded {
@@ -407,6 +416,12 @@ fn backend_of(s: &Settings) -> Backend {
         _ if s.n_gpu_layers == Some(0) => Backend::Cpu,
         _ => Backend::Unconfigured,
     }
+}
+
+/// Memory in use on each graphics card the engine sees.
+fn video_by_card() -> Vec<(String, u64)> {
+    let cards = desireeia::gpus().unwrap_or_default();
+    cards.into_iter().map(|g| (g.name, g.total_bytes.saturating_sub(g.free_bytes) >> 20)).collect()
 }
 
 fn used_video_mb() -> u64 {
@@ -691,7 +706,7 @@ impl Pool {
             Some(a) => a.plan.clone(),
             None => desireeia::build_plan(Some(&group.path), Some(&wanted))?,
         };
-        let (video, ram) = (used_video_mb(), process_mb());
+        let (video, ram, cards) = (used_video_mb(), process_mb(), video_by_card());
         let id = group.id.clone();
         let mut model = LocalModel::load_with_logger(&group.path, &plan, move |line| log::engine(&id, line))?;
         if !group.info.embedding && !group.info.decision {
@@ -719,6 +734,12 @@ impl Pool {
             ram_mb: ram,
             ssd_mb: file - gpu - ram,
             gpu_total_mb: gpu_total,
+            // A few MB are only the driver waking a card up.
+            cards: std::iter::zip(video_by_card(), cards)
+                .enumerate()
+                .map(|(index, ((name, now), (_, before)))| Card { index, name, mb: now.saturating_sub(before) })
+                .filter(|c| c.mb >= 64)
+                .collect(),
             load_ms: start.elapsed().as_millis() as u64,
             context: context as u64,
         };

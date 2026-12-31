@@ -17,11 +17,13 @@ mod gguf;
 mod http;
 mod log;
 mod misc;
+mod network;
 mod openai;
 mod pages;
 mod pool;
 mod pull;
 mod service;
+mod shell;
 mod state;
 mod store;
 mod terminal;
@@ -85,12 +87,19 @@ enum Command {
     Uninstall,
     /// Install the last version of the server, the engine and StabiaIA
     Update,
+    /// Give the user admin the password admin back, with the server stopped
+    ResetAdmin,
     /// Prints the version of the engine: a new one is tried this way before it is used
     #[command(hide = true)]
     EngineCheck,
     /// One measurement of the engine, read from standard input (used by dev-tuning-engine)
     #[command(hide = true)]
     EngineBench,
+}
+
+/// Whether no server is listening where these settings say.
+fn stopped(s: &config::Settings) -> bool {
+    std::net::TcpListener::bind((s.host.as_str(), s.port)).is_ok()
 }
 
 fn router(app: Arc<App>) -> Router {
@@ -170,8 +179,11 @@ async fn serve(args: config::ServeArgs) -> Result<(), Box<dyn std::error::Error>
     let app = App::new(settings.clone())?;
     let url = format!("{}://{}", if tls.is_some() { "https" } else { "http" }, listener.local_addr()?);
     log::info(format!("DesireeIA server {} listening on {url}", state::VERSION));
-    if !app.access.has_admin() && !address.ip().is_loopback() {
-        log::info(format!("first administrator: open {url}/login.html from another computer with the setup code {}", app.setup_code));
+    if !settings.no_auth {
+        app.access.create_default_admin().map_err(|e| e.message)?;
+        if app.access.is_new() {
+            log::warning("the user admin still has the password admin: anybody who reaches this server can use it, change it as soon as possible");
+        }
     }
 
     let handle = axum_server::Handle::new();
@@ -191,7 +203,7 @@ async fn serve(args: config::ServeArgs) -> Result<(), Box<dyn std::error::Error>
             app2.agents.tick(&app2);
             update::Updates::tick(&app2);
             if app2.updates.restart_due(&app2) {
-                log::info("restarting with the new version");
+                log::info("restarting");
                 app2.restarting.store(true, std::sync::atomic::Ordering::SeqCst);
                 app2.agents.close(&app2);
                 handle2.graceful_shutdown(Some(Duration::from_secs(5)));
@@ -272,6 +284,12 @@ async fn command(command: Command, args: config::ServeArgs) -> Result<(), Box<dy
             return service::install(&options).map_err(Into::into);
         }
         Command::Uninstall => return service::uninstall().map_err(Into::into),
+        Command::ResetAdmin => {
+            if !stopped(&s) {
+                return Err("the server is running: stop it first, or it would write its own users over the change".into());
+            }
+            access::Access::open(s.data_dir().join("access.json"), &[])?.reset_admin().map(|()| println!("The user admin has the password admin: change it as soon as possible."))
+        }
         Command::Update => {
             log::init("info", None);
             let app = App::new(s)?;

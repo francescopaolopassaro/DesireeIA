@@ -41,6 +41,8 @@ pub struct User {
     pub group: String,
     pub role: Role,
     pub password: String,
+    /// The password is one everybody knows: the pages ask to change it.
+    pub must_change: bool,
     pub web: bool,
     pub api: bool,
     /// May use the agent, which works on the server itself.
@@ -92,8 +94,11 @@ struct Data {
     users: Vec<User>,
     keys: Vec<Key>,
     usage: HashMap<String, Usage>,
+    /// By the digest of their token: a restart signs nobody out.
+    sessions: HashMap<String, Session>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Session {
     user: String,
     expires: u64,
@@ -103,7 +108,6 @@ struct Session {
 struct Inner {
     data: Data,
     dirty: bool,
-    sessions: HashMap<String, Session>,
     /// Keys lent to programs the server runs for somebody.
     lent: HashMap<String, Identity>,
     recent: HashMap<String, VecDeque<u64>>,
@@ -154,6 +158,9 @@ pub struct Access {
     startup: Vec<String>,
     inner: Mutex<Inner>,
 }
+
+const DEFAULT_LOGIN: &str = "admin";
+const DEFAULT_PASSWORD: &str = "admin";
 
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -240,6 +247,44 @@ impl Access {
             || g.data.keys.iter().any(|k| k.role == Role::Admin && k.enabled && k.expires.is_none())
     }
 
+    /// The administrator every new server starts with.
+    pub fn create_default_admin(&self) -> ApiResult<()> {
+        if self.has_admin() { Ok(()) } else { self.reset_admin() }
+    }
+
+    /// Gives the user `admin` its first password back, creating it when missing. The others stay as they are.
+    pub fn reset_admin(&self) -> ApiResult<()> {
+        let old = self.lock().data.users.iter().find(|u| u.login == DEFAULT_LOGIN).cloned();
+        if let Some(mut user) = old {
+            (user.role, user.web, user.password) = (Role::Admin, true, hash_password(DEFAULT_PASSWORD));
+            let mut user = self.put_user(user)?;
+            user.must_change = true;
+            return self.put_user(user).map(drop);
+        }
+        let user = User {
+            login: DEFAULT_LOGIN.into(), name: "Admin".into(), role: Role::Admin, web: true, api: true, agent: true, password: hash_password(DEFAULT_PASSWORD), must_change: true,
+            ..Default::default()
+        };
+        self.put_user(user).map(drop)
+    }
+
+    /// Whether the first administrator still has the password everybody knows.
+    pub fn is_new(&self) -> bool {
+        self.lock().data.users.iter().any(|u| u.must_change && u.login == DEFAULT_LOGIN)
+    }
+
+    /// Replaces a password after checking the old one. Slow on purpose, like `login`.
+    pub fn change_password(&self, login: &str, old: &str, new: &str) -> ApiResult<()> {
+        check_password_rules(new)?;
+        let (mut user, token) = self.login(login, old)?;
+        self.logout(&token);
+        if new == old {
+            return Err(ApiError::param("new_password", "the new password is the same as the old one"));
+        }
+        user.password = hash_password(new);
+        self.put_user(user).map(drop)
+    }
+
     // ---- who is calling -------------------------------------------------------
 
     pub fn by_key(&self, secret: &str) -> Option<Identity> {
@@ -288,7 +333,7 @@ impl Access {
     pub fn by_session(&self, token: &str) -> Option<Identity> {
         let now = unix_now();
         let mut g = self.lock();
-        let id = g.sessions.get(&digest(token)).filter(|s| s.expires > now)?.user.clone();
+        let id = g.data.sessions.get(&digest(token)).filter(|s| s.expires > now)?.user.clone();
         let u = g.data.users.iter_mut().find(|u| u.id == id && u.web)?;
         u.last_seen = now;
         Some(Identity { name: u.name.clone(), role: u.role, user: id, key: String::new(), web: true, models: u.models.clone(), think: None })
@@ -318,14 +363,17 @@ impl Access {
             return Err(ApiError::new(401, "authentication_error", "wrong_password", "wrong name or password"));
         };
         g.failures.remove(&name);
-        g.sessions.retain(|_, s| s.expires > now);
+        g.data.sessions.retain(|_, s| s.expires > now);
         let token = random_hex(32);
-        g.sessions.insert(digest(&token), Session { user: user.id.clone(), expires: now + SESSION_SECONDS });
+        g.data.sessions.insert(digest(&token), Session { user: user.id.clone(), expires: now + SESSION_SECONDS });
+        g.dirty = true;
         Ok((user, token))
     }
 
     pub fn logout(&self, token: &str) {
-        self.lock().sessions.remove(&digest(token));
+        let mut g = self.lock();
+        g.data.sessions.remove(&digest(token));
+        g.dirty = true;
     }
 
     // ---- limits ---------------------------------------------------------------
@@ -427,9 +475,12 @@ impl Access {
             }
             let old = g.data.users.iter_mut().find(|u| u.id == user.id).ok_or_else(|| ApiError::not_found("no such user"))?;
             let changed = old.password != user.password;
+            if changed {
+                user.must_change = false;
+            }
             *old = user.clone();
             if changed {
-                g.sessions.retain(|_, s| s.user != user.id);
+                g.data.sessions.retain(|_, s| s.user != user.id);
             }
         }
         self.save(&mut g)?;
@@ -447,7 +498,7 @@ impl Access {
         g.data.users.retain(|u| u.id != id);
         g.data.keys.retain(|k| k.user != id);
         g.data.usage.remove(id);
-        g.sessions.retain(|_, s| s.user != id);
+        g.data.sessions.retain(|_, s| s.user != id);
         self.save(&mut g)
     }
 
@@ -534,6 +585,26 @@ mod tests {
 
     fn person(login: &str, role: Role) -> User {
         User { login: login.into(), role, web: true, api: true, password: hash_password("correct horse"), ..Default::default() }
+    }
+
+    #[test]
+    fn the_first_administrator_changes_password() {
+        let (a, path) = open("first");
+        a.create_default_admin().unwrap();
+        a.create_default_admin().unwrap();
+        assert_eq!((a.users().len(), a.is_new()), (1, true));
+        assert!(a.change_password("admin", "wrong", "a-longer-one-1").is_err() && a.change_password("admin", "admin", "admin").is_err());
+        a.change_password("admin", "admin", "a-longer-one-1").unwrap();
+        assert!(a.login("admin", "admin").is_err() && !a.is_new());
+        a.reset_admin().unwrap();
+        assert!(a.is_new() && a.login("admin", "admin").is_ok());
+        a.change_password("admin", "admin", "a-longer-one-1").unwrap();
+        let token = a.login("admin", "a-longer-one-1").unwrap().1;
+        a.flush().unwrap();
+        let again = Access::open(path.clone(), &[]).unwrap();
+        assert!(again.by_session(&token).is_some(), "a restart signs nobody out");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(&token));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

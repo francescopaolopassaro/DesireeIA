@@ -73,6 +73,8 @@ fieldset.f{border:0;padding:0;margin:0}.ck{display:flex;gap:10px;align-items:cen
 }
 @media(max-width:640px){.stack thead{display:none}.stack tr{display:grid;padding:12px 0;border-bottom:1px solid var(--line)}.stack td{display:flex;justify-content:space-between;gap:16px;border:0;padding:5px 0;text-align:right}.stack td::before{content:attr(data-l);color:var(--dim)}.stack td:first-child{text-align:left;font-size:17px}.stack td:first-child::before{content:none}.stack td:empty{display:none}h1{font-size:28px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+.warn{display:flex;gap:12px;align-items:center;flex-wrap:wrap;background:#b3261e;color:#fff;padding:10px 18px;font-weight:600}.warn span{flex:1 1 260px}.warn button{min-height:44px;padding:0 16px;border-radius:10px;border:0;background:#fff;color:#8c1d18;font-weight:700;cursor:pointer}
+.warn{border-radius:12px;margin:0 0 20px}
 </style>
 </head>
 <body>
@@ -130,7 +132,17 @@ const KINDS = { cpu: '{{Processor}}', gpu: '{{Graphics card}}', npu: 'NPU' };
 const STATES = { loaded: ['on', '{{Ready}}'], loading: ['wait', '{{Loading}}'], error: ['wait', '{{Error}}'], unloaded: ['', '{{Not in memory}}'] };
 const PARTS = { server: 'DesireeIA server', engine: '{{Engine}}', agent: 'StabiaIA' };
 const UPD = { current: '{{Up to date}}', available: '{{New version available}}', installing: '{{Installing}}', restart: '{{Ready: used from the next restart}}', error: '{{Error}}' };
+const size = (b) => b < 1024 ? `${n(b)} B` : b < 1048576 ? `${n(b / 1024, 1)} KB` : `${n(b / 1048576, 1)} MB`;
 const live = {
+  net() {
+    const w = D.state.network, sum = (a) => a.reduce((x, y) => x + y, 0), rate = (a) => size((a[58] + a[59]) / 10) + '/s';
+    return `<p class="lead">${T('{{%1 open now, %2 in the last 5 minutes, %3 refused. In %4, out %5}}', n(w.open), n(sum(w.calls)), n(sum(w.refused)), rate(w.received), rate(w.sent))}</p>` +
+      table(['{{Time}}', '{{From}}', '{{Call}}', '{{Answer code}}', '{{In and out}}', '{{Duration}}'], w.last.map((c) => [new Date(c.time * 1000).toLocaleTimeString('{{lang}}'), esc(c.from), `${esc(c.method)} ${esc(c.route)}`, c.status >= 400 ? `<b style="color:var(--hot)">${c.status}</b>` : c.status || '-', `${size(c.received)}, ${size(c.sent)}`, c.ms < 1000 ? `${n(c.ms)} ms` : `${n(c.ms / 1000, 1)} s`]), '{{No call yet.}}');
+  },
+  pc() {
+    const m = D.state.machine, c = m.computer, g = m.gpu_count, row = (k, v) => v ? `<tr><td>${k}</td><td><b>${esc(v)}</b></td></tr>` : '';
+    return `<div class="tab"><table><tbody>${row('{{Computer}}', [c.maker, c.model].filter(Boolean).join(' '))}${row('{{Operating system}}', [m.os.name, m.os.arch].filter(Boolean).join(', '))}${row('{{Graphics cards}}', T('{{%1 present, %2 usable by the engine, %3 in use now}}', g.present, g.usable_by_the_engine, g.in_use_now))}${c.graphics_drivers.map((d) => row('{{Driver}}', d.name + ', ' + d.version)).join('')}</tbody></table></div>`;
+  },
   ver() { const v = D.state.versions; return `DesireeIA ${v.server} · {{engine}} ${v.engine || '-'}${v.agent ? ` · StabiaIA ${v.agent}` : ''}`; },
   upd() {
     const u = D.state.updates;
@@ -191,7 +203,9 @@ const field = (k, label, help = '', type = 'number', extra = '') => `<label clas
 const P = {
   status: () => `<div class="top"><h1>{{Status}}</h1></div><div class="nums" data-live="nums">${live.nums()}</div>
     <h2>{{Where the weights are}}</h2>${box('weights')}
-    <div class="two"><div><h2>{{Tokens per second, last 5 minutes}}</h2><svg class="ch" id="chart" role="img" aria-label="{{Tokens per second, last 5 minutes}}"></svg></div><div><h2>{{This machine}}</h2>${box('mach')}</div></div>
+    <div class="two"><div><h2>{{Tokens per second, last 5 minutes}}</h2><svg class="ch" id="chart" role="img" aria-label="{{Tokens per second, last 5 minutes}}"></svg></div><div><h2>{{Incoming calls every 5 seconds}}</h2><svg class="ch" id="net-chart" role="img" aria-label="{{Incoming calls every 5 seconds}}"></svg></div></div>
+    <h2>{{Network}}</h2>${box('net')}
+    <h2>{{This machine}}</h2>${box('mach')}
     <h2>{{Who is using the engine now}}</h2>${box('running')}<h2>{{Prompt cache}}</h2>${box('tokens')}<button class="b q s" data-do="clear">{{Empty the cache}}</button>`,
 
   users: () => `<div class="top"><h1>{{Users and access}}</h1><button class="b" data-do="user">{{Add a user}}</button></div>
@@ -214,9 +228,9 @@ OPENAI_API_KEY=dsr-...</pre></div>`,
     const t = D.tuning;
     return `<div class="top"><h1>{{Engine}}</h1></div>
     <section class="door${t.open ? ' open' : ''}"><div><h2>dev-tuning-engine: ${t.open ? (t.until ? T('{{open until %1}}', when(t.until)) : '{{open}}') : '{{closed}}'}</h2><p>{{For DesireeIA developers only: they measure this machine and tune the engine. They see hardware, speed, quantization and engine logs, never chats, users or keys. Every action is written in the log.}}</p>
-      ${t.open ? `<p>{{Address}}: <code>${esc(location.origin)}/dev-tuning-engine</code><br>{{User}}: <code>${esc(t.user)}</code><br>{{Password}}: <code id="pw">••••••••</code> <button class="b q s" data-do="reveal">{{Show}}</button></p>${t.secure ? '' : '<p>{{This server does not use HTTPS: the access works only from this computer or through a tunnel.}}</p>'}` : ''}</div>
+      ${t.open ? `<p>{{Address}}: <code>${esc(location.origin)}/dev-tuning-engine</code><br>{{User}}: <code>${esc(t.user)}</code><br>{{Password}}: <code id="pw">••••••••</code> <button class="b q s" data-do="reveal">{{Show}}</button></p>${t.secure ? '' : '<p>{{This server does not use HTTPS: the access works only from this computer or through a tunnel.}}</p>'}<p>${t.shell_until ? T('{{Shell of this computer: on until %1.}}', when(t.shell_until)) : '{{Shell of this computer: off.}}'} <button class="b q s" data-do="shell">${t.shell_until ? '{{Turn it off}}' : '{{Allow it for 8 hours}}'}</button><br><small>{{With the shell a developer can run any command and read any file with the rights of the server, chats included. Allow it only when you asked for help.}}</small></p>` : ''}</div>
       <div class="line">${!t.allowed ? '' : t.open ? '<button class="b" data-do="shut">{{Close}}</button><button class="b q" data-do="open">{{New password}}</button>' : '<select id="mins" aria-label="{{Duration}}"><option value="0">{{Always open}}</option><option value="60">{{1 hour}}</option><option value="480">{{8 hours}}</option><option value="10080">{{7 days}}</option></select><button class="b" data-do="open">{{Open}}</button>'}</div></section>
-    <h2>{{Hardware found}}</h2>${box('devices')}<h2>{{Where the weights are}}</h2>${box('weights')}`;
+    <h2>{{This computer}}</h2>${box('pc')}<h2>{{Hardware found}}</h2>${box('devices')}<h2>{{Where the weights are}}</h2>${box('weights')}`;
   },
 
   log: () => `<div class="top"><h1>{{Log}}</h1><select id="log-f" aria-label="{{Filter}}"><option value="">{{Everything}}</option><option value="access">{{Access}}</option><option value="engine">{{Engine}}</option><option value="server">{{Server}}</option></select><button class="b q" data-do="dl">{{Download}}</button></div><div class="log" id="log"></div>`,
@@ -235,8 +249,9 @@ function drawLog() {
   l.innerHTML = D.log.filter((x) => !f || x.source === f).map((x) => `<span${x.level === 'warning' || x.level === 'error' ? ' class="w"' : ''}>${new Date(x.time * 1000).toLocaleTimeString('{{lang}}')}  ${esc(x.text)}</span>`).join('\n') || '{{Nothing yet}}';
   if (near) l.scrollTop = 1e9;
 }
-function chart() {
-  const s = $('chart'); if (!s) return; const v = D.state.speed, top = Math.max(10, Math.ceil(Math.max(...v) / 10) * 10), W = s.clientWidth, H = 220, x = (i) => 40 + i * (W - 46) / 59, y = (k) => H - 26 - k * (H - 40) / top;
+function chart() { draw('chart', D.state.speed); draw('net-chart', D.state.network.calls); }
+function draw(id, v) {
+  const s = $(id); if (!s) return; const top = Math.max(10, Math.ceil(Math.max(...v) / 10) * 10), W = s.clientWidth, H = 220, x = (i) => 40 + i * (W - 46) / 59, y = (k) => H - 26 - k * (H - 40) / top;
   const pts = v.map((k, i) => `${x(i).toFixed(1)},${y(k).toFixed(1)}`).join(' ');
   s.setAttribute('viewBox', `0 0 ${W} ${H}`);
   s.innerHTML = [0, top / 2, top].map((k) => `<path d="M40 ${y(k)}H${W}" stroke="var(--line)"/><text x="0" y="${y(k) + 5}" fill="var(--dim)" font-size="14">${n(k)}</text>`).join('') +
@@ -255,10 +270,11 @@ async function show() {
   const id = page();
   try {
     if (!D.state) D.state = await api('state');
+    D.me = await (await fetch('session')).json();
     await Promise.all((NEED[id] || []).map(async (k) => D[k] = await api(k)));
   } catch (e) { return toast(e.message); }
   if (id !== page()) return;
-  $('page').innerHTML = P[id]();
+  $('page').innerHTML = (D.me.default_password ? `<div class="warn" id="warn" role="alert"><span>{{The administrator still has the password admin: change it as soon as possible, anybody could come in.}}</span><button type="button" data-do="mypass">{{Change the password}}</button></div>` : '') + P[id]();
   document.querySelectorAll('aside a').forEach((a) => a.getAttribute('href') === '#' + id ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
   chart();
   if (id === 'log') { D.log = await api('logs'); $('log-f').onchange = drawLog; drawLog(); $('log').scrollTop = 1e9; }
@@ -280,6 +296,16 @@ function form(title, body, ok, done) {
 }
 const picker = (chosen) => `<fieldset class="f"><legend>{{Models}}</legend><small>{{None ticked = all}}</small>${chatModels().map((m) => `<label class="ck"><input type="checkbox" name="models" value="${esc(m.id)}"${chosen.includes(m.id) ? ' checked' : ''}> ${esc(m.id)}</label>`).join('')}</fieldset>`;
 const actions = {
+  mypass() {
+    $('dlg').onclose = null;
+    $('dlg').innerHTML = `<h2>{{Change the password}}</h2><form id="mypw" class="form" style="grid-template-columns:1fr"><label class="f">{{Password now}}<input id="pw-o" type="password" autocomplete="current-password" required></label><label class="f">{{New password, at least 10 characters}}<input id="pw-n" type="password" autocomplete="new-password" minlength="10" required></label><p id="pw-e" role="alert"></p><p><button class="b">{{Change the password}}</button></p></form>`;
+    $('dlg').showModal();
+    $('mypw').onsubmit = async (e) => {
+      e.preventDefault();
+      const r = await fetch('session', { method: 'POST', body: JSON.stringify({ username: D.me.login, password: $('pw-o').value, new_password: $('pw-n').value }) });
+      if (r.ok) { $('dlg').close(); toast('{{Password changed}}'); show(); } else $('pw-e').textContent = r.status === 401 ? '{{The password now is wrong.}}' : (await r.json()).error.message;
+    };
+  },
   user({ id }) {
     const u = D.users.find((u) => u.id === id) || { login: '', name: '', group: '', role: 'user', daily_tokens: 0, models: [], web: true, api: false };
     form(id ? esc(u.name) : '{{New user}}', `<label class="f">{{Name}}<input name="name" required value="${esc(u.name)}"></label><label class="f">{{User name}}<input name="login" required autocapitalize="none" value="${esc(u.login)}"></label><label class="f">{{Password}}<input name="password" type="password" autocomplete="new-password" minlength="10" ${id ? '' : 'required'}><small>${id ? '{{Empty = unchanged}}' : '{{At least 10 characters}}'}</small></label>
@@ -312,6 +338,7 @@ const actions = {
   update: () => api('updates', 'POST', { install: true }).then(poll),
   clear: () => api('cache', 'DELETE').then(() => { toast('{{Cache emptied}}'); poll(); }),
   open: () => api('tuning', 'POST', { minutes: +($('mins')?.value || 0) }).then(show),
+  shell: () => api('tuning/shell', 'POST', { hours: D.tuning.shell_until ? 0 : 8 }).then(show),
   shut: () => api('tuning', 'DELETE').then(show),
   reveal() { $('pw').textContent = D.tuning.password; },
   dl() { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([D.log.map((x) => `${new Date(x.time * 1000).toISOString()} ${x.level} ${x.source} ${x.text}`).join('\n')])); a.download = 'desireeia-server.log'; a.click(); },

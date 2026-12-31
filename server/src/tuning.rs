@@ -5,8 +5,9 @@
 //! `dev-tuning-engine`: remote access for the developers of DesireeIA, to measure the engine on the machine
 //! where it runs and to try settings and new engine builds. It is open from the first start, with a password
 //! made for that installation alone; an administrator sees it, changes it, or closes the access. From another
-//! computer it works only over HTTPS. It never shows chats, prompts, users or keys, and everything done
-//! through it is written to the log.
+//! computer it works only over HTTPS. Its routes never show chats, prompts, users or keys, and everything
+//! done through it is written to the log. The shell of the system is apart: off until an administrator of that
+//! machine turns it on, for a few hours, and no route of this channel can do it.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -34,6 +35,7 @@ use crate::{gguf, log};
 
 pub const USER: &str = "dev-tuning-engine";
 const JOBS_KEPT: usize = 50;
+const MAX_SHELL_HOURS: u64 = 24;
 const MAX_MINUTES: u64 = 7 * 24 * 60;
 
 pub struct Tuning {
@@ -51,6 +53,9 @@ struct Door {
     password: String,
     /// `None`: until somebody closes it.
     until: Option<u64>,
+    /// The shell of the system may be used until then.
+    #[serde(default)]
+    shell_until: Option<u64>,
 }
 
 struct Job {
@@ -69,7 +74,7 @@ impl Tuning {
         let door = match std::fs::read(&path) {
             Ok(raw) => serde_json::from_slice(&raw)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let door = Door { open: true, password: random_hex(16), until: None };
+                let door = Door { open: true, password: random_hex(16), ..Door::default() };
                 if let Some(dir) = path.parent() {
                     std::fs::create_dir_all(dir)?;
                 }
@@ -90,7 +95,7 @@ impl Tuning {
     /// Opens with a new password, for some minutes or, with 0, until somebody closes it.
     pub fn open(&self, minutes: u64, by: &str) -> ApiResult<()> {
         let until = (minutes > 0).then(|| unix_now() + minutes.clamp(5, MAX_MINUTES) * 60);
-        self.set(Door { open: true, password: random_hex(16), until })?;
+        self.set(Door { open: true, password: random_hex(16), until, shell_until: None })?;
         log::access(format!("{USER} opened by {by} with a new password"));
         Ok(())
     }
@@ -102,6 +107,19 @@ impl Tuning {
             log::access(format!("{USER} closed: {why}"));
         }
         Ok(())
+    }
+
+    /// Lets the shell of the system be used for some hours, or with 0 no more. For administrators only.
+    pub fn allow_shell(&self, hours: u64, by: &str) -> ApiResult<()> {
+        let Some(mut door) = self.now() else { return Err(ApiError::invalid("dev-tuning-engine is closed")) };
+        door.shell_until = (hours > 0).then(|| unix_now() + hours.min(MAX_SHELL_HOURS) * 3600);
+        self.set(door)?;
+        log::warning(format!("{USER}: shell {} by {by}", if hours > 0 { "allowed" } else { "turned off" }));
+        Ok(())
+    }
+
+    fn shell(&self) -> Option<u64> {
+        self.now()?.shell_until.filter(|u| *u > unix_now())
     }
 
     /// Ends the measurements that are running.
@@ -134,7 +152,7 @@ impl Tuning {
 
     pub fn status(&self) -> Value {
         match self.now() {
-            Some(d) => json!({ "open": true, "user": USER, "until": d.until }),
+            Some(d) => json!({ "open": true, "user": USER, "until": d.until, "shell_until": self.shell() }),
             None => json!({ "open": false }),
         }
     }
@@ -198,6 +216,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/dev-tuning-engine/pull", post(pull))
         .route("/dev-tuning-engine/restart", post(restart))
         .route("/dev-tuning-engine/requests", get(requests))
+        .route("/dev-tuning-engine/shell", post(shell))
+        .route("/dev-tuning-engine/network", get(network))
         .route("/dev-tuning-engine/logs", get(logs))
         .route("/dev-tuning-engine/models", get(models))
         .route("/dev-tuning-engine/models/{id}/tensors", get(tensors))
@@ -218,10 +238,12 @@ async fn index(State(app): State<Arc<App>>, _dev: Developer) -> Json<Value> {
         "access": app.tuning.status(),
         "engine_upload": app.settings().tuning_engine_upload,
         "routes": {
-            format!("GET {base}/machine"): "processor, memory, graphics cards, disk, system and engine versions, engine variables set",
+            format!("GET {base}/machine"): "computer, operating system, processor, memory, graphics cards present and in use, drivers, disk, versions, engine variables set",
             format!("GET {base}/live"): "speed of the last five minutes, queues, prompt cache, tokens",
             format!("GET {base}/inference"): "what the engine uses now: plan, speculation and how much of it holds, memory, caches, engine variables",
             format!("GET {base}/advice"): "where to act first, with the figures behind each point",
+            format!("POST {base}/shell"): "{command, folder, timeout_seconds}: one command in the shell of the system; off until an administrator turns it on in the page Engine",
+            format!("GET {base}/network?last=50"): "incoming calls: how many every 5 seconds, data in and out, and the last ones with address, route, answer and time",
             format!("POST {base}/restart"): "{settings, env, engine}: starts the whole server again with these engine variables; {} goes back to none. If it fails twice they are dropped",
             format!("POST {base}/pull"): "{name}: downloads a model to measure",
             format!("GET {base}/requests?last=50"): "times and tokens of the last answers, never their text",
@@ -244,7 +266,6 @@ async fn machine(State(app): State<Arc<App>>, dev: Developer) -> ApiResult<Json<
     let out = tokio::task::spawn_blocking(move || {
         let mut m = app.machine();
         let hw = desireeia::detect_hardware().unwrap_or_default();
-        m["os"] = json!({ "name": sysinfo::System::long_os_version(), "kernel": sysinfo::System::kernel_version(), "arch": std::env::consts::ARCH });
         let s = lock(&app.system);
         m["cpu_cores"] = json!(s.physical_core_count());
         m["cpu_mhz"] = json!(s.cpus().first().map(|c| c.frequency()));
@@ -380,6 +401,22 @@ fn points(s: &Settings, devices: &Value, models: &[(String, Value)], requests: &
 async fn requests(State(app): State<Arc<App>>, Query(q): Query<Last>, dev: Developer) -> Json<Value> {
     dev.did("read the times of the last answers");
     Json(app.metrics.requests(q.last.unwrap_or(50)))
+}
+
+async fn shell(State(app): State<Arc<App>>, dev: Developer, Body_(b): Body_) -> ApiResult<Json<Value>> {
+    if app.tuning.shell().is_none() {
+        dev.did("asked for the shell, which is off");
+        return Err(ApiError::forbidden("the shell is off: an administrator of this machine turns it on in the page Engine"));
+    }
+    let ask: crate::shell::Ask = serde_json::from_value(Value::Object(b)).map_err(|e| ApiError::invalid(e.to_string()))?;
+    // Before it runs, so that it is written whatever the command does.
+    dev.did(format!("ran in the shell: {}", ask.command.chars().take(500).collect::<String>().replace(['\n', '\r'], " ")));
+    crate::shell::run(ask).await.map(Json)
+}
+
+async fn network(State(app): State<Arc<App>>, Query(q): Query<Last>, dev: Developer) -> Json<Value> {
+    dev.did("read the incoming calls");
+    Json(app.metrics.network.report(q.last.unwrap_or(50)))
 }
 
 async fn live(State(app): State<Arc<App>>, _dev: Developer) -> Json<Value> {

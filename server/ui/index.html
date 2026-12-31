@@ -130,6 +130,8 @@ dialog pre{overflow-x:auto;font:14px/1.6 "Cascadia Code",Consolas,monospace}
 .btn{min-height:42px;padding:0 16px;background:var(--key);color:var(--on-key);font-weight:600}.btn.q{background:none;color:var(--ink);border:1.5px solid var(--line)}
 #dlg textarea.code{width:100%;height:56vh;border:1.5px solid var(--line);border-radius:10px;background:var(--bg);padding:12px;font:14px/1.55 "Cascadia Code",Consolas,Menlo,monospace}
 .files button.nm{min-height:42px;text-align:left;padding:0 6px;overflow-wrap:anywhere}.files td:last-child{text-align:right}#dlg input[type=text]{width:100%;min-height:44px;border:1.5px solid var(--line);border-radius:10px;background:var(--bg);padding:0 12px}
+#warn[hidden]{display:none}#pw input{width:100%;min-height:44px;border:1.5px solid var(--line);border-radius:10px;background:var(--bg);padding:0 12px}#pw-e{color:var(--red)}
+.warn{display:flex;gap:12px;align-items:center;flex-wrap:wrap;background:#b3261e;color:#fff;padding:10px 18px;font-weight:600}.warn span{flex:1 1 260px}.warn button{min-height:44px;padding:0 16px;border-radius:10px;border:0;background:#fff;color:#8c1d18;font-weight:700;cursor:pointer}
 </style>
 </head>
 <body>
@@ -166,6 +168,7 @@ dialog pre{overflow-x:auto;font:14px/1.6 "Cascadia Code",Consolas,monospace}
     <p class="ver" id="ver"></p>
   </aside>
   <main>
+<div class="warn" id="warn" role="alert" hidden><span>{{The administrator still has the password admin: change it as soon as possible, anybody could come in.}}</span><button type="button" id="warn-b">{{Change the password}}</button></div>
     <header>
       <button class="ico" id="menu" aria-label="{{Open the chats}}"><svg class="i"><use href="#menu-i"/></svg></button>
       <h1 id="title"></h1>
@@ -210,6 +213,14 @@ const T = (s, ...a) => s.replace(/%(\d)/g, (_, i) => a[i - 1]);
 const num = (x, d = 0) => Number(x).toLocaleString('{{lang}}', { maximumFractionDigits: d });
 const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 const size = (n) => n > 1e6 ? num(n / 1e6, 1) + ' MB' : Math.max(1, Math.round(n / 1e3)) + ' KB';
+async function sendPassword(login, done) {
+  $('pw').onsubmit = async (e) => {
+    e.preventDefault();
+    const r = await fetch('session', { method: 'POST', body: JSON.stringify({ username: login, password: $('pw-o').value, new_password: $('pw-n').value }) });
+    if (r.ok) { $('warn').hidden = true; done(); } else $('pw-e').textContent = r.status === 401 ? '{{The password now is wrong.}}' : (await r.json()).error.message;
+  };
+}
+function changePassword() { view('{{Change the password}}', `<form id="pw"><p><label>{{Password now}}<input id="pw-o" type="password" autocomplete="current-password" required></label></p><p><label>{{New password, at least 10 characters}}<input id="pw-n" type="password" autocomplete="new-password" minlength="10" required></label></p><p id="pw-e" role="alert"></p><p><button class="btn">{{Change the password}}</button></p></form>`); sendPassword(S.me.login, () => { $('dlg').close(); toast('{{Password changed}}'); }); }
 const S = { chats: [], cur: null, tray: [], busy: null, me: null, models: [], filter: '' };
 let toastT;
 const toast = (t) => { $('toast').textContent = t; $('toast').hidden = false; clearTimeout(toastT); toastT = setTimeout(() => $('toast').hidden = true, 2600); };
@@ -537,6 +548,7 @@ const backend = {
     $('stat').innerHTML = S.models.length ? '<span class="dot"></span>{{Everything stays on this server}}' : S.me.admin ? '<a href="admin.html#models">{{Download the first model}}</a>' : '{{An administrator has to add a model.}}';
     $('agent-b').hidden = $('files-b').hidden = !S.me.agent;
     const v = S.me.versions; $('ver').textContent = `DesireeIA ${v.server} · {{engine}} ${v.engine || '-'}${v.agent ? ` · StabiaIA ${v.agent}` : ''}`;
+    $('warn').hidden = !S.me.default_password; $('warn-b').onclick = changePassword;
     drawMe(); newChat(); drawTray(); grow();
   },
   async load(c) { c.msgs = (await api(`chats/${c.id}`)).messages.map((m) => ({ ...m, files: m.files?.map((a) => ({ ...a, url: a.data })) })); },
@@ -622,9 +634,11 @@ const backend = {
     view(m.account ? m.name : '{{This computer}}', `${m.admin ? '<p><a href="admin.html">{{Open the administration}}</a></p>' : ''}<p>${m.daily_tokens ? T('{{Used today: %1 of %2 tokens.}}', num(m.usage.today), num(m.daily_tokens)) : T('{{Used today: %1 tokens.}}', num(m.usage.today))}</p>
       <p><label>{{Language}} <select id="lang" style="min-height:44px">${Object.entries(langs).map(([k, v]) => `<option value="${k}"${k === '{{lang}}' ? ' selected' : ''}>${v}</option>`).join('')}</select></label></p>
       ${S.chats.some((c) => c.mine && c.saved) ? '<p><button id="wipe" class="btn q" style="color:var(--red)">{{Delete all my chats}}</button></p>' : ''}
-      ${m.account ? '<p><button id="out" class="tog" aria-pressed="true">{{Sign out}}</button></p>' : m.setup.needed ? '<p><a href="login.html">{{Create the administrator to share this server}}</a></p>' : ''}`);
+      ${m.account ? '<p><button id="pass" class="btn q">{{Change the password}}</button></p>' : ''}
+      ${m.account ? '<p><button id="out" class="tog" aria-pressed="true">{{Sign out}}</button></p>' : ''}`);
     $('lang').onchange = (e) => { document.cookie = `desireeia_lang=${e.target.value}; path=/; max-age=31536000; samesite=lax`; location.reload(); };
     if ($('wipe')) $('wipe').onclick = () => { $('dlg').close(); backend.remove(S.chats.filter((c) => c.mine && c.saved)); };
+    if ($('pass')) $('pass').onclick = () => { $('dlg').close(); changePassword(); };
     if ($('out')) $('out').onclick = async () => { await api('session', 'DELETE'); location.replace('login.html'); };
   },
   async share(c) {
