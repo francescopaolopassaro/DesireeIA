@@ -2,6 +2,8 @@
 
 ![DesireeIA server](https://raw.githubusercontent.com/francescopaolopassaro/DesireeIA/master/images/desireeia-server.gif)
 
+Qwen4 35B (28.8 GB of files) on a laptop with a 6 GB NVIDIA RTX 1000 Ada, Core Ultra 7 155H and 32 GB of RAM, 1 January 2027: 52 and 67 tokens per second in the two answers, shown in real time. The speed depends on the text: in the same chat server, other questions ran at 38 to 45.
+
 A private AI server for one computer or a whole office, in a single program: the inference engine, a web chat, users
 and keys, administration, and an OpenAI-compatible API. Nothing leaves your network.
 

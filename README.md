@@ -19,7 +19,9 @@ No cloud, no API bills, no data leaving the machine.
 
 <img src="images/DesireIASponsor.png" />
 
-<img src="images/desireeia-server.gif" alt="DesireeIA server: chat with a file, answers from a local model, administration with live charts" width="900" />
+<img src="images/desireeia-server.gif" alt="DesireeIA server with Qwen4 35B on a laptop with a 6 GB graphics card: chat with a file, two answers, administration with live charts" width="900" />
+
+<sub>Qwen4 35B (28.8 GB of files) on a laptop with a 6 GB NVIDIA RTX 1000 Ada, Core Ultra 7 155H and 32 GB of RAM, 1 January 2027: 52 and 67 tokens per second in the two answers, shown in real time. The speed depends on the text: in the same chat server, other questions ran at 38 to 45.</sub>
 
 </div>
 
