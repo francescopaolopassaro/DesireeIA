@@ -5,7 +5,9 @@
 #include "file_map.h"
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdio>
+#include <system_error>
 #include <thread>
 
 #ifdef _WIN32
@@ -101,6 +103,72 @@ void FileMap::prefetch(const std::vector<std::pair<uint64_t, uint64_t>>& ranges)
         madvise(const_cast<uint8_t*>(data_ + from), (size_t) (r.first + r.second - from), MADV_WILLNEED);
     }
 #endif
+}
+
+std::shared_ptr<FileReader> FileReader::open(const std::string& path) {
+    std::shared_ptr<FileReader> r(new FileReader);
+#ifdef _WIN32
+    const HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return nullptr;
+    r->file_ = file;
+#else
+    r->file_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (r->file_ < 0) return nullptr;
+#endif
+    return r;
+}
+
+FileReader::~FileReader() {
+#ifdef _WIN32
+    if (file_) CloseHandle(file_);
+#else
+    if (file_ >= 0) ::close(file_);
+#endif
+}
+
+bool FileReader::piece(uint64_t offset, uint8_t* to, size_t bytes) const {
+    while (bytes > 0) {
+#ifdef _WIN32
+        OVERLAPPED at{};                                   // the position goes with the request: threads share the handle
+        at.Offset = (DWORD) offset;
+        at.OffsetHigh = (DWORD) (offset >> 32);
+        DWORD got = 0;
+        if (!ReadFile(file_, to, (DWORD) std::min<size_t>(bytes, 1u << 30), &got, &at) || got == 0) return false;
+#else
+        const ssize_t got = ::pread(file_, to, std::min<size_t>(bytes, 1u << 30), (off_t) offset);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+#endif
+        offset += (uint64_t) got;
+        to += got;
+        bytes -= (size_t) got;
+    }
+    return true;
+}
+
+bool FileReader::read(uint64_t offset, void* to, size_t bytes) const {
+    constexpr size_t kPiece = 2u << 20, kThreads = 8;
+    uint8_t* const out = static_cast<uint8_t*>(to);
+    const size_t pieces = (bytes + kPiece - 1) / kPiece;
+    const size_t threads = std::min({pieces, kThreads, (size_t) std::max(1u, std::thread::hardware_concurrency())});
+    if (threads < 2) return piece(offset, out, bytes);
+    std::atomic<size_t> next{0};
+    std::atomic<bool> ok{true};
+    auto work = [&] {
+        for (size_t i; ok.load(std::memory_order_relaxed) && (i = next.fetch_add(1)) < pieces;) {
+            const size_t from = i * kPiece;
+            if (!piece(offset + from, out + from, std::min(kPiece, bytes - from))) ok.store(false);
+        }
+    };
+    std::vector<std::thread> others;
+    others.reserve(threads - 1);
+    try {
+        for (size_t i = 1; i < threads; ++i) others.emplace_back(work);
+    } catch (const std::system_error&) {}                  // no more threads to be had: the ones there do the work
+    work();
+    for (std::thread& t : others) t.join();
+    return ok.load();
 }
 
 #ifdef _WIN32

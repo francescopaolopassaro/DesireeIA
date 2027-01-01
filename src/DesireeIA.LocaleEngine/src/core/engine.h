@@ -765,8 +765,16 @@ struct HyLayer {                       // the vectors are host memory, copied by
                 *ngram_norm_conv = nullptr, *ngram_conv = nullptr;
 };
 struct HyDev;
+// What surrounds the block that guesses the token after the next: it reads the streams of a position joined with the embedding of
+// the token that follows. The block itself is the last of the layers.
+struct HyDraft { HyMat join; const float *token_norm = nullptr, *stream_norm = nullptr; HyMix head; };
 DESIREEIA_INTERNAL HyDev* hy_dev_open(const HyConfig& c, const std::vector<HyLayer>& layers, const HyMat& head, const float* out_norm,
-                                      const HyMix* head_mix = nullptr, HyExpertHost* experts = nullptr);
+                                      const HyMix* head_mix = nullptr, HyExpertHost* experts = nullptr, const HyDraft* draft = nullptr);
+// Guessing with that block, `past` tokens being in the cache. First: the first position it has still to read, `past` when it cannot
+// guess. Then a call for positions [at, at + n), the last of them past - 1, with the embeddings of the tokens that follow each;
+// and, `chained`, one more token at a time, each after the one just guessed. sure: the probability the block gives its guess.
+DESIREEIA_INTERNAL size_t hy_dev_draft_from(HyDev* d, size_t past);
+DESIREEIA_INTERNAL bool hy_dev_draft(HyDev* d, const float* rows, size_t n, size_t at, bool chained, uint32_t words, int32_t& token, float& sure);
 // The n-gram rows of the tokens of the next call. With `later` they need not be there yet: it is called, once, when the first
 // layer that uses them is reached, and returns when they are.
 DESIREEIA_INTERNAL void hy_dev_embedded(HyDev* d, const float* rows, std::function<void()> later = {});
@@ -996,6 +1004,8 @@ DESIREEIA_INTERNAL int matmul_q2_k_batch(const uint8_t* data, size_t rows, size_
 DESIREEIA_INTERNAL int matmul_q3_k(const uint8_t* data, size_t rows, size_t cols, const float* x, float* y);
 // The table-based formats (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL), by their code in the file.
 // Rows r0 to r1 of one of them times an activation already in int8, on the calling thread. y[0] is row r0.
+// The same for two activations, unpacking the weights once. False when the format has no kernel for it.
+DESIREEIA_INTERNAL bool matmul_iq_rows2(int qtype, const uint8_t* data, size_t r0, size_t r1, size_t cols, const int8_t* const* xq, const float* const* xs, float* const* y);
 DESIREEIA_INTERNAL void matmul_iq_rows(int qtype, const uint8_t* data, size_t r0, size_t r1, size_t cols, const int8_t* xq, const float* xs, float* y);
 // The same for Q4_K, where has_q4_k_rows(). The activation is that of quantize_q8_0, a scale for every 32 values, and `sums`
 // comes from activation_sums: the minimums of the format need it.

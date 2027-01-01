@@ -9,7 +9,10 @@ No cloud, no API bills, no data leaving the machine.
 
 [![NuGet](https://img.shields.io/nuget/v/DesireeIA?label=NuGet)](https://www.nuget.org/packages/DesireeIA)
 [![PyPI](https://img.shields.io/pypi/v/desireeia?label=PyPI)](https://pypi.org/project/desireeia/)
+![Engine](https://img.shields.io/badge/engine-v0.5.3-blue)
 [![crates.io](https://img.shields.io/crates/v/desireeia?label=crates.io)](https://crates.io/crates/desireeia)
+[![Server on npm](https://img.shields.io/npm/v/desireeia-server?label=server%20npm)](https://www.npmjs.com/package/desireeia-server)
+[![Server on crates.io](https://img.shields.io/crates/v/desireeia-server?label=server%20crates.io)](https://crates.io/crates/desireeia-server)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 [Qwen4 0.5.0](#-050-qwen4-35b-on-a-6-gb-laptop-gpu) · [Quick start](#-quick-start) · [Why DesireeIA](#-why-desireeia) · [Performance](#measured-performance) · [Agents](#agentic-engine) · [Models](#supported-architectures) · [Server](#server-web-chat-users-openai-compatible-api)
@@ -20,7 +23,7 @@ No cloud, no API bills, no data leaving the machine.
 
 </div>
 
-> **0.5.1** fixes a severe slowdown on Linux (free memory was under-reported); same API. The packages run on **NVIDIA GPUs (CUDA) or on the CPU**.
+> **0.5.3** writes faster with Qwen4 on a small GPU when speculation is on: the model drafts its own next words (57 tok/s instead of 45 after a 512-token prompt, 51 instead of 42 after 2,048, on a 6 GB laptop GPU); same API. The packages run on **NVIDIA GPUs (CUDA), on Radeon and Ryzen AI graphics on Linux (ROCm), or on the CPU**, and pick the right one by themselves.
 
 ## 🖥️ DesireeIA server: install and start
 
@@ -95,6 +98,12 @@ from one run to the next.
 The engine is inside every package: nothing to compile, no CUDA Toolkit to install. An NVIDIA GPU is found and used by itself on Windows
 and Linux x64 (it needs a driver supporting CUDA 13); without one, the CPU is used.
 
+**AMD graphics, Linux x64.** Radeon RX 6000, 7000 and 9000 and the graphics of recent Ryzen processors, Ryzen AI included (RDNA2 or newer:
+gfx1030-1036, gfx1100-1103, gfx1150-1153, gfx1200-1201), with the ROCm 7 runtime installed and the user in the `render` group. The
+choice is automatic and follows the hardware: an NVIDIA card uses CUDA; otherwise a supported AMD GPU uses ROCm; otherwise, or when the ROCm
+runtime is missing, the CPU is used. `DESIREEIA_AMD=0` turns ROCm off. The ROCm engine is new in 0.5.3: it is built and checked without an AMD
+card, and there are no measurements on one yet. The NPU of Ryzen AI is not used.
+
 | For | Download | Where | Needs |
 |---|---|---|---|
 | .NET | `dotnet add package DesireeIA` | [NuGet](https://www.nuget.org/packages/DesireeIA) | .NET 10 |
@@ -108,7 +117,7 @@ for Rust, `cargo add desireeia@0.5`.
 | Engine in the packages | GPU |
 |---|---|
 | Windows x64 | CUDA |
-| Linux x64 (glibc 2.35 or newer) | CUDA |
+| Linux x64 (glibc 2.35 or newer) | CUDA, ROCm |
 | Linux ARM64 | CPU only |
 | macOS | not included: [build it from source](#building) |
 
@@ -262,7 +271,7 @@ Three calls that make the engine usable as a building block, not only as a chat 
 - **Scoring** — `ScoreTokens(tokens, fromIndex)` / `score_tokens` / `score_text(text, prefix)` return the log-probability of each token of a text the model did not write, and the entropy of its distribution at that position, without generating anything. Compare two versions of a prompt, see which tokens surprise the model, pick a label by the likelihood of each option. The server exposes it as `POST /v1/score`: `{"prompt": "...", "text": "..."}` gives tokens, log-probabilities, entropy, total, mean and perplexity; `{"prompt": "...", "candidates": ["yes", "no"]}` ranks the candidates.
 - **Logit bias** — `SetLogitBias({tokenId: bias})` / `set_logit_bias`: added to those tokens' logits before every draw (`-100` forbids a token). `desireeia-server` reads the OpenAI `logit_bias` field.
 
-**Speculative decoding from the text itself (0.3.1, off by default).** `SetSpeculation(8)` (Python `set_speculation(8)`, server `--speculation 8`): with greedy sampling and no JSON schema, logit bias, attention probe or token probabilities, the engine looks for the last four tokens earlier in the context and tries what followed them as the next tokens; the guess and the token before it go through the model in one batched pass, the guess is kept up to the first position where the model chose differently and the model's own choice there is the next token. So the text is the one the model would have written (a batched pass and a one-token decode add up in a different order, so at a near-tie they can pick differently, as a prefill and a decode already can; identical on every test text here). `GetSpeculationInfo()` says rounds, tokens guessed and tokens kept. A gate stops trying when the guesses stop paying (after a few rounds that gained less than they cost, or 24 tokens with no guess at all) and the pipelined GPU draw takes over again. Honest numbers: on the RTX 1000 Ada a check pass costs about 3.5 one-token steps, so a round that keeps 3 of 8 guesses roughly breaks even; the gain is real where long stretches repeat verbatim and tokenize the same way (Spark-X2.5 4B copying a file: 49 → 53–59 tok/s), absent on MiniCPM5 2B. It is aimed at CPU-only machines and long verbatim copies; leave it off elsewhere.
+**Speculative decoding from the text itself (off by default in the libraries, on in the server).** `SetSpeculation(15)` (Python `set_speculation(15)`, server `--speculation 15`): when the last tokens of the answer already occur earlier in the context, the engine tries what followed them there as the next tokens. The guess goes through the model in one batched pass and is kept up to the first position where the model chose differently, so the text is the one the model would have written (a batched pass and a one-token decode add up in a different order, so at a near-tie they can pick differently, as a prefill and a decode already can). Since 0.5.2 it works with a temperature too: each token is drawn from the model's own distribution, and a guess is kept only when the draw equals it. Since 0.5.3, where the text does not repeat, Qwen4 files that carry a drafting block (MTP) use it on the GPU for the guesses, checked in the same way. It steps aside for a JSON schema, a logit bias, the attention probe and token probabilities. `GetSpeculationInfo()` says rounds, tokens guessed and tokens kept. Measured on the RTX 1000 Ada with Qwen3 4B Q4_K_M at temperature 0.7: rewriting a file 59 → 87 tok/s, a story 56 → 55 (no guess, no cost).
 
 `desireeia-server` also honours `response_format` (`json_object` and `json_schema`) with the engine's schema constraint instead of a prompt instruction, and answers `n` > 1 (up to 8, not streamed): the prompt is prefilled once and the answers are drawn one after the other.
 
@@ -472,6 +481,8 @@ Reasoning models now get their native generation prompt (often a `<think>` block
 
 - **GGUF**
 - **safetensors**, including models with Mixture-of-Experts weights streamed from disk
+
+GGUF weights: F32, F16, BF16, Q8_0, Q8_1, Q4_0 to Q5_1, Q2_K to Q6_K, IQ1_S to IQ4_XS, IQ4_NL, TQ1_0, TQ2_0, Q1_0, Q2_0, MXFP4, NVFP4. Formats without a kernel of their own are rewritten while loading in one that has it: ternary, 1 and 2-bit and MXFP4 weights keep the same values; NVFP4, and 16 and 32-bit weights on a GPU, are rounded to 8 bits (`DESIREEIA_KEEP_FLOAT=1` keeps 16 and 32-bit weights as they are, on the CPU).
 
 ## Supported architectures
 
@@ -1039,7 +1050,7 @@ ground, not a difference.
 
 ## Measured performance
 
-Measured with DesireeIA **0.5.0** on 27 December 2026 on a deliberately **modest business laptop**: Intel Core Ultra 7 155H (16 cores,
+Measured with DesireeIA **0.5.0** on 27 December 2026 (the RustingStrata tables: **0.5.2**, 31 December, and **0.5.3**, 1 January 2027) on a deliberately **modest business laptop**: Intel Core Ultra 7 155H (16 cores,
 hybrid P/E), **NVIDIA RTX 1000 Ada Laptop GPU with 6 GB** (20 SMs), 32 GB RAM, Windows 11. Laptop thermals make repeated runs vary by
 roughly ±10%. GPUs with more SMs scale up accordingly. Qwen4 35B has [its own tables at the top](#-050-qwen4-35b-on-a-6-gb-laptop-gpu).
 
@@ -1094,6 +1105,37 @@ DesireeIA was ahead in both. "After 2,048 tokens" means with that much context a
 OLMoE, every expert on the GPU: from the start, three alternated runs of 160 tokens (`llama-bench -p 0 -n 160`); after 2,048 tokens, our run
 against llama.cpp's best from an earlier session. The table lists the tests
 where DesireeIA is ahead.
+
+**DesireeIA vs RustingStrata on the same laptop** — same GGUF file, whole model on the GPU, one engine after the other, 128 tokens written
+after each prompt. Tokens per second.
+
+| Model | Test | DesireeIA 0.5.2 | RustingStrata 1.9.5 | DesireeIA faster by |
+|---|---|---:|---:|---:|
+| Qwen3 4B Q4_K_M | Prefill 512 | **2519** | 1423 | **+77%** |
+| Qwen3 4B Q4_K_M | Prefill 2048 | **2563** | 1503 | **+71%** |
+| Qwen3 4B Q4_K_M | Generation, after 512 tokens | **60.0** | 45.4 | **+32%** |
+| Qwen3 4B Q4_K_M | Generation, after 2,048 tokens | **54.2** | 46.7 | **+16%** |
+
+Measured on 31 December 2026. RustingStrata: the figure its own `bench` command reports for 3 runs (`--backend cuda
+--mtp 0 --ctx 4096`), built from source, default settings, without its optional `calibrate` step. DesireeIA: median of 8 runs on random
+prompts through the Python package; for writing, only the 4 or 5 runs whose reply did not end early. One model on one machine: other
+models and hardware can give different results. RustingStrata is an independent project, not connected with DesireeIA.
+
+**With experts that do not fit on the GPU, and drafting on** — Qwen4 35B-A3B UD-IQ3_XXS, 6 GB of video memory, both engines drafting with the
+model's own MTP block, same text, 128 tokens written after each prompt. Mean tokens per second, lowest and highest run in brackets.
+
+| Test | DesireeIA 0.5.3 | RustingStrata 1.9.5 | DesireeIA faster by |
+|---|---:|---:|---:|
+| Prefill 512 | **721** (695-735) | 493 (452-514) | **+46%** |
+| Prefill 2048 | **1083** (1040-1112) | 844 (759-907) | **+28%** |
+| Generation, after 512 tokens | **57.2** (52.0-60.2) | 46.1 (41.7-49.1) | **+24%** |
+| Generation, after 2,048 tokens | **50.9** (46.1-53.7) | 49.3 (47.0-50.8) | **+3%** |
+
+DesireeIA 0.5.3: 1 January 2027, three series of 3 runs through the Python package with
+`set_speculation(15)`; drafting is off unless you ask for it, and without it the same build writes 45.1 and 42.0 tokens per second.
+RustingStrata: one series of 3 runs of its own `bench`, 31 December 2026, after its `calibrate` step, which chose one draft per step. After
+2,048 tokens the single runs of the two engines overlap, so read that +3% as level or slightly ahead. How much drafting gains depends on the
+text: this one is a page of RustingStrata's documentation, and we also used it while tuning DesireeIA.
 
 **Mixture-of-Experts models that do not fit on the GPU** — OLMoE 1B-7B Q4_K_M with only 1.8 GB of VRAM for its experts, the rest in RAM
 (`DESIREEIA_EXPERT_VRAM_MB=1800`), writing new text, 160 tokens, greedy, median of five starts on the same laptop:
@@ -1152,6 +1194,7 @@ inside your program:
 |---|---|---|
 | Windows x64 | [`desireeia-native-win-x64`](https://crates.io/crates/desireeia-native-win-x64) | CUDA |
 | Linux x64 | [`desireeia-native-linux-x64`](https://crates.io/crates/desireeia-native-linux-x64) | CUDA |
+| Linux x64, AMD GPUs | [`desireeia-native-linux-x64-hip`](https://crates.io/crates/desireeia-native-linux-x64-hip) | ROCm |
 | Linux ARM64 | [`desireeia-native-linux-arm64`](https://crates.io/crates/desireeia-native-linux-arm64) | CPU only |
 
 To use an engine you built yourself (or on macOS), leave the bundled one out and say where the library is:

@@ -9,7 +9,8 @@ decision models, vision, context memory and automatic configuration.
 
 Nothing to install: on Windows x64 and Linux (x64, ARM64) the default `bundled` feature puts the engine inside your
 program, which writes it to the user's cache folder the first time it runs. Windows x64 and Linux x64 include CUDA
-(an NVIDIA driver supporting CUDA 13 is needed to use the GPU); Linux ARM64 is CPU only. Linux x64 needs glibc 2.35 or
+(an NVIDIA driver supporting CUDA 13 is needed to use the GPU); Linux ARM64 is CPU only.
+Linux x64 also carries an engine for AMD GPUs (ROCm 7), used only on a machine that has one and no NVIDIA card. Linux x64 needs glibc 2.35 or
 newer. With `default-features = false`, or on other platforms, provide the library yourself.
 
 It is searched in this order:
@@ -29,6 +30,7 @@ target you build for.
 |---|---|---|
 | Windows x64 | [`desireeia-native-win-x64`](https://crates.io/crates/desireeia-native-win-x64) | CUDA |
 | Linux x64 (glibc) | [`desireeia-native-linux-x64`](https://crates.io/crates/desireeia-native-linux-x64) | CUDA |
+| Linux x64 (glibc), AMD GPUs | [`desireeia-native-linux-x64-hip`](https://crates.io/crates/desireeia-native-linux-x64-hip) | ROCm 7 |
 | Linux ARM64 (glibc) | [`desireeia-native-linux-arm64`](https://crates.io/crates/desireeia-native-linux-arm64) | CPU only |
 
 The usual case, with the engine inside your program (`cargo add desireeia`):

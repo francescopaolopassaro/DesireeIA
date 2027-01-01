@@ -9,6 +9,7 @@
 #include "expert_tier.h"
 #include "../core/profile.h"
 #include "../core/i8gemm.h"
+#include "../quant/convert.h"
 #include "../quant/quant.h"
 #include "../kv/kv_quant.h"
 #include "../core/mem_lock.h"
@@ -1577,6 +1578,33 @@ static bool quant_format_for(int quant_type, uint32_t cols, MatVecFormat& fmt) {
     return false;
 }
 
+// read_tensor_raw, with the rare formats rewritten in one the products have a kernel for (see convert.h). `device`: the
+// matrix is going to live on the GPU.
+static bool read_fast(ModelReader& rd, const std::string& name, std::vector<uint8_t>& raw, int& type, uint64_t& cols,
+                      uint64_t& rows, bool device) {
+    if (!rd.read_tensor_raw(name, raw, type, cols, rows)) return false;
+    const int to = fast_type_for(type, (size_t) cols, device);
+    if (to == type || rows == 0 || raw.size() % rows != 0) return true;
+    const size_t from_row = raw.size() / (size_t) rows, to_row = desireeia_row_size(to, (int64_t) cols);
+    std::vector<uint8_t> out(to_row * (size_t) rows);
+    std::atomic<bool> ok{true};
+    parallel_rows((size_t) rows, [&](size_t r0, size_t r1) {
+        std::vector<float> room((size_t) cols);
+        for (size_t r = r0; r < r1 && ok.load(std::memory_order_relaxed); ++r)
+            if (!convert_row(type, raw.data() + r * from_row, to, out.data() + r * to_row, (size_t) cols, room.data())) ok.store(false);
+    });
+    if (ok.load()) { raw.swap(out); type = to; }            // else: as it was, multiplied as floats
+    return true;
+}
+
+static bool on_gpu() {
+#ifdef DESIREEIA_CUDA_ENABLED
+    return g_active_backend == DESIREEIA_BACKEND_CUDA;
+#else
+    return false;
+#endif
+}
+
 // Opt-in: rewrite Q6_K tensors as Q4_K while loading them.
 //
 // Decode is bandwidth-bound — every weight is read once per token and the
@@ -1805,7 +1833,7 @@ bool DenseForward::load_matrix(ModelReader& rd, const std::string& name, uint32_
     std::vector<uint8_t> raw;
     int quant_type = 0;
     uint64_t ne0 = 0, tensor_rows = 0;
-    if (rd.read_tensor_raw(name, raw, quant_type, ne0, tensor_rows) &&
+    if (read_fast(rd, name, raw, quant_type, ne0, tensor_rows, loading_persistent_ && on_gpu()) &&
         ne0 == cols && tensor_rows == rows) {
         MatVecFormat fmt;
         if (quant_format_for(quant_type, cols, fmt)) {
@@ -1843,7 +1871,7 @@ bool DenseForward::load_matrix(ModelReader& rd, const std::string& name, uint32_
                     [src, tensor, rows, cols, hd, rot, requant](std::vector<uint8_t>& dst) {
                         int qt = 0;
                         uint64_t ne0 = 0, nr = 0;
-                        if (!src->read_tensor_raw(tensor, dst, qt, ne0, nr)) return false;
+                        if (!read_fast(*src, tensor, dst, qt, ne0, nr, true)) return false;
                         if (requant) requantize_q6k_to_q4k(dst, rows, cols);
                         if (hd > 0) permute_rope_rows(dst.data(), rows, dst.size() / rows, hd, rot);
                         return true;
@@ -2168,7 +2196,7 @@ bool DenseForward::load_gate_up_fused(ModelReader& rd, const std::string& name,
     std::vector<uint8_t> raw;
     int quant_type = 0;
     uint64_t ne0 = 0, tensor_rows = 0;
-    if (rd.read_tensor_raw(name, raw, quant_type, ne0, tensor_rows) &&
+    if (read_fast(rd, name, raw, quant_type, ne0, tensor_rows, loading_persistent_ && on_gpu()) &&
         ne0 == cols && tensor_rows == total_rows) {
         MatVecFormat fmt;
         if (quant_format_for(quant_type, cols, fmt) && total_rows > 0 && raw.size() % total_rows == 0) {
@@ -2206,7 +2234,7 @@ bool DenseForward::load_qkv_fused(ModelReader& rd, const std::string& name,
     std::vector<uint8_t> raw;
     int quant_type = 0;
     uint64_t ne0 = 0, tensor_rows = 0;
-    if (rd.read_tensor_raw(name, raw, quant_type, ne0, tensor_rows) &&
+    if (read_fast(rd, name, raw, quant_type, ne0, tensor_rows, loading_persistent_ && on_gpu()) &&
         ne0 == cols && tensor_rows == total_rows) {
         MatVecFormat fmt;
         if (quant_format_for(quant_type, cols, fmt) && total_rows > 0 && raw.size() % total_rows == 0) {
@@ -4934,7 +4962,7 @@ bool mv_load(ModelReader& rd, const std::string& name, uint32_t rows, uint32_t c
     std::vector<uint8_t> raw;
     int quant_type = 0;
     uint64_t ne0 = 0, tensor_rows = 0;
-    if (rd.read_tensor_raw(name, raw, quant_type, ne0, tensor_rows) && ne0 == cols && tensor_rows == rows) {
+    if (read_fast(rd, name, raw, quant_type, ne0, tensor_rows, resident && on_gpu()) && ne0 == cols && tensor_rows == rows) {
         MatVecFormat fmt;
         if (quant_format_for(quant_type, cols, fmt)) {
 #ifdef DESIREEIA_CUDA_ENABLED

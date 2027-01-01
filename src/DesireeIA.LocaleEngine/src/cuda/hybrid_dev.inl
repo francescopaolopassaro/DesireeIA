@@ -577,6 +577,125 @@ __global__ void hy_silu_mul_f16_kernel(const V* __restrict__ up, const V* __rest
     }
     if (threadIdx.x == 0) row_scale[blockIdx.x] = scale;
 }
+// Eight heads of 256 values that share their keys and values: each cached position is read once for all of them, where a
+// block per head would read it eight times. Same output as hy_part_wide_kernel; the grid is the shared heads by the parts.
+__global__ void __launch_bounds__(256) hy_part_eight_kernel(const float* __restrict__ q, const __half* __restrict__ kc,
+                                const __half* __restrict__ vc, float* __restrict__ part, float* __restrict__ part_max,
+                                const uint32_t* at_pos, const uint8_t* mask, uint32_t pool) {
+    constexpr int D = 256, STEPS = kHyPart / 8, AHEAD = 4;
+    __shared__ float sc[8][kHyPart], red[8][2][D];
+    const uint32_t g = blockIdx.x, p = blockIdx.y, first = p * kHyPart, span = *at_pos + 1;
+    if (first >= span) return;
+    const int count = (int) min((uint32_t) kHyPart, span - first), id = (int) threadIdx.x, lane = id % 32, warp = id / 32;
+    const size_t row = (size_t) gridDim.x * D, base = first * row + (size_t) g * D + lane * 8;
+    const size_t slot = ((size_t) p * gridDim.x + g) * 8;
+    // A few reads in flight together; this thread's positions are warp + 8 * i.
+    auto read = [&](const __half* from, int i, int4 (&raw)[AHEAD]) {
+        #pragma unroll
+        for (int a = 0; a < AHEAD; ++a) {
+            const int at = warp + (i + a) * 8;
+            raw[a] = at < count ? *reinterpret_cast<const int4*>(from + base + at * row) : make_int4(0, 0, 0, 0);
+        }
+    };
+    auto widen = [](const int4& v, float (&out)[8]) {
+        const int w[4] = {v.x, v.y, v.z, v.w};
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w[k]));
+            out[2 * k] = f.x;
+            out[2 * k + 1] = f.y;
+        }
+    };
+    {
+        float qs[8][8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float4* from = reinterpret_cast<const float4*>(q + ((size_t) g * 8 + j) * D) + lane * 2;
+            const float4 a = from[0], b = from[1];
+            qs[j][0] = a.x; qs[j][1] = a.y; qs[j][2] = a.z; qs[j][3] = a.w;
+            qs[j][4] = b.x; qs[j][5] = b.y; qs[j][6] = b.z; qs[j][7] = b.w;
+        }
+        const int head = ((lane >> 4) & 1) * 4 + ((lane >> 3) & 1) * 2 + ((lane >> 2) & 1);
+        for (int i = 0; i < STEPS; i += AHEAD) {
+            int4 raw[AHEAD];
+            read(kc, i, raw);
+            #pragma unroll
+            for (int a = 0; a < AHEAD; ++a) {
+                float k[8], v[8];
+                widen(raw[a], k);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    v[j] = 0.0f;
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) v[j] += k[e] * qs[j][e];
+                }
+                // The eight sums over the lanes at once: at each step half of the lanes go on with half of the heads.
+                #pragma unroll
+                for (int half = 4; half > 0; half >>= 1) {
+                    const int o = half * 4;
+                    #pragma unroll
+                    for (int j = 0; j < half; ++j) {
+                        const float keep = lane & o ? v[j + half] : v[j], give = lane & o ? v[j] : v[j + half];
+                        v[j] = keep + __shfl_xor_sync(0xffffffffu, give, o);
+                    }
+                }
+                v[0] += __shfl_xor_sync(0xffffffffu, v[0], 2);
+                v[0] += __shfl_xor_sync(0xffffffffu, v[0], 1);
+                const int at = warp + (i + a) * 8;
+                if ((lane & 3) == 0) sc[head][at] = at < count && (!mask || mask[(first + at) / pool]) ? v[0] : -3.0e38f;
+            }
+        }
+    }
+    __syncthreads();
+    {                                                  // a warp per head
+        constexpr int EACH = kHyPart / 32;
+        float s[EACH], best = -3.0e38f, sum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < EACH; ++k) { s[k] = sc[warp][lane + 32 * k]; best = fmaxf(best, s[k]); }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, o));
+        #pragma unroll
+        for (int k = 0; k < EACH; ++k) {
+            s[k] = s[k] > -3.0e38f ? expf(s[k] - best) : 0.0f;
+            sc[warp][lane + 32 * k] = s[k];
+            sum += s[k];
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        if (lane == 0) { part_max[2 * (slot + warp)] = best; part_max[2 * (slot + warp) + 1] = sum; }
+    }
+    __syncthreads();
+    float acc[8][8] = {};
+    for (int i = 0; i < STEPS; i += AHEAD) {
+        int4 raw[AHEAD];
+        read(vc, i, raw);
+        #pragma unroll
+        for (int a = 0; a < AHEAD; ++a) {
+            float v[8];
+            widen(raw[a], v);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float w = sc[j][warp + (i + a) * 8];
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) acc[j][e] += w * v[e];
+            }
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; j += 2) {
+        __syncthreads();
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) { red[warp][0][lane * 8 + e] = acc[j][e]; red[warp][1][lane * 8 + e] = acc[j + 1][e]; }
+        __syncthreads();
+        #pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) sum += red[w][b][id];
+            part[(slot + j + b) * D + id] = sum;
+        }
+    }
+}
 __global__ void hy_join_kernel(const float* __restrict__ part, const float* __restrict__ part_max, const float* __restrict__ qg,
                                float* __restrict__ out, int d, const uint32_t* at_pos) {
     const int e = (int) threadIdx.x, parts = (int) (*at_pos / kHyPart) + 1;
@@ -680,6 +799,67 @@ __global__ void hy_head_guess_kernel(const uint8_t* __restrict__ bits, const int
     }
 }
 
+// The same bounds for T tokens: the bits, which are nearly all there is to read, are read once.
+template <int T>
+__global__ void hy_head_guess_few_kernel(const uint8_t* __restrict__ bits, const int8_t* __restrict__ scales, const __half* __restrict__ d,
+                                         const int8_t* __restrict__ xq, const float* __restrict__ xs, uint32_t n_super, uint32_t rows,
+                                         float* __restrict__ low, float* __restrict__ high) {
+    constexpr int R = 4;
+    const uint32_t row0 = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * R, lane = threadIdx.x % 32;
+    if (row0 >= rows) return;
+    float acc[T][R] = {}, var[T][R] = {};
+    for (uint32_t b = lane; b < n_super * 8; b += 32) {
+        const uint32_t sup = b >> 3, half = (b & 7) >> 2, g = b & 3;
+        int a[T][8], sum[T][2] = {}, energy[T][2] = {};
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const int4* a4 = reinterpret_cast<const int4*>(xq + ((size_t) t * n_super * 8 + b) * 32);
+            const int4 a0 = a4[0], a1 = a4[1];
+            a[t][0] = a0.x; a[t][1] = a0.y; a[t][2] = a0.z; a[t][3] = a0.w;
+            a[t][4] = a1.x; a[t][5] = a1.y; a[t][6] = a1.z; a[t][7] = a1.w;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                sum[t][k >> 2] = desireeia_dp4a(0x01010101, a[t][k], sum[t][k >> 2]);
+                energy[t][k >> 2] = desireeia_dp4a(a[t][k], a[t][k], energy[t][k >> 2]);
+            }
+        }
+        #pragma unroll
+        for (int q = 0; q < R; ++q) {
+            const uint32_t row = min(row0 + q, rows - 1);
+            const size_t at = (size_t) row * n_super + sup;
+            const int4* h4 = reinterpret_cast<const int4*>(bits + at * 64 + half * 32);
+            const int4 h0 = h4[0], h1 = h4[1];
+            const int hs[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+            const char2 sc = *reinterpret_cast<const char2*>(scales + at * 16 + half * 8 + g * 2);
+            const float scale = __half2float(d[at]);
+            #pragma unroll
+            for (int t = 0; t < T; ++t) {
+                int dot[2] = {};
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) dot[k >> 2] = desireeia_dp4a((hs[k] >> (2 * g)) & 0x03030303, a[t][k], dot[k >> 2]);
+                const float m = xs[t * n_super * 8 + b] * scale, s0 = m * (float) sc.x, s1 = m * (float) sc.y;
+                acc[t][q] += s0 * (16.0f * (float) dot[0] - 24.5f * (float) sum[t][0]) + s1 * (16.0f * (float) dot[1] - 24.5f * (float) sum[t][1]);
+                var[t][q] += s0 * s0 * (float) energy[t][0] + s1 * s1 * (float) energy[t][1];
+            }
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < T; ++t)
+        #pragma unroll
+        for (int q = 0; q < R; ++q) {
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                acc[t][q] += __shfl_xor_sync(0xffffffffu, acc[t][q], o);
+                var[t][q] += __shfl_xor_sync(0xffffffffu, var[t][q], o);
+            }
+            if (lane == 0 && row0 + q < rows) {
+                const float spread = kHySigmas * sqrtf(21.25f * var[t][q]);
+                low[(size_t) t * rows + row0 + q] = acc[t][q] - spread;
+                high[(size_t) t * rows + row0 + q] = acc[t][q] + spread;
+            }
+        }
+}
+
 // work: [0] candidates found, [1..kHyBins] histogram of the lower bounds below the best one. tops: [grid] and the bar.
 // This and the next four: grid.y = tokens, each with its own row of scores, tops, work and ids.
 __global__ void hy_head_top_kernel(const float* __restrict__ low, uint32_t rows, float* __restrict__ tops) {
@@ -749,6 +929,16 @@ __global__ void hy_head_exact_kernel(const uint8_t* __restrict__ w, const int8_t
     const uint32_t at = blockIdx.x * blockDim.y + threadIdx.y;
     if (at >= min(work[0], kHyCandidates)) return;
     q6k_row_group(w + (size_t) ids[at] * n_super * 210, xq, xs, n_super, 1, values + at, nullptr, 0);
+}
+
+// grid.y = tokens, `room` candidates each.
+__global__ void hy_head_exact_few_kernel(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xs,
+                                         uint32_t n_super, const uint32_t* __restrict__ work, const uint32_t* __restrict__ ids,
+                                         float* __restrict__ values, uint32_t room) {
+    const uint32_t at = blockIdx.x * blockDim.y + threadIdx.y, t = blockIdx.y;
+    if (at >= min(work[t * (kHyBins + 1)], room)) return;
+    q6k_row_group(w + (size_t) ids[t * room + at] * n_super * 210, xq + (size_t) t * n_super * 256, xs + (size_t) t * n_super * 8, n_super, 1,
+                  values + (size_t) t * room + at, nullptr, 0);
 }
 
 // Two matrices the file joined, side by side in every row of `in`.
@@ -887,6 +1077,8 @@ struct HyDev {
         for (void* p : owned) cudaFree(p);
         for (float* p : saved) if (p) cudaFreeHost(p);
         if (spare) cudaFree(spare);
+        if (few_found) cudaFree(few_found);
+        if (few_host) cudaFreeHost(few_host);
         for (HyDevLayer& l : layers) for (void* p : {(void*) l.kc, (void*) l.vc, (void*) l.index_raw, (void*) l.index_pooled}) if (p) cudaFree(p);
         if (arena) cudaFree(arena);
         if (notes) cudaFree(notes);
@@ -961,6 +1153,8 @@ struct HyDev {
     bool feed_only = false;                          // h was not written: its FP16 form in g_tc is all there is
     void input() { quantized = converted = false; }   // the next product reads a new activation
 
+    // The product of a few tokens, already in xq, reading the weights once for several of them. False: one by one.
+    virtual bool mm_few(const HyMat&, size_t, float*, cudaStream_t) { return false; }
     // y [n][rows] = in [n][cols] x m
     // Tokens in a block from which the tensor cores pay for preparing the weights.
     static constexpr size_t kFew = kHyGuess + 1;
@@ -997,6 +1191,7 @@ struct HyDev {
                 launch_matmul_q6_k_batch(w, xq, xs, m.cols, m.rows, (uint32_t) n, out, s);
             return true;
         }
+        if (n > 1 && n <= kHyGuess && mm_few(m, n, out, s)) return true;
         for (size_t t = 0; t < n; ++t) {
             if (m.format == 0) {
                 launch_matmul_q8_0(static_cast<const int8_t*>(m.w), static_cast<const __half*>(m.scale), xq + t * m.cols,
@@ -1096,6 +1291,13 @@ struct HyDev {
         return false;
     }
 
+    uint32_t* few_at = nullptr;                       // the position of each token of a short block
+    bool open_few_at() {
+        if (few_at) return true;
+        if (!claim_memory(&few_at, kHyGuess * sizeof(uint32_t))) return false;
+        owned.push_back(few_at);
+        return true;
+    }
     bool attention(HyDevLayer& l, size_t n, size_t past, cudaStream_t s) {
         const int d = (int) c.head_dim, half = (int) c.n_rot / 2;
         const HyMat* const ms[3] = {&l.m.q, &l.m.k, &l.m.v};
@@ -1128,11 +1330,28 @@ struct HyDev {
         if (n == 1) {
             const dim3 parts(c.n_head, (unsigned) ((kv_cap + kHyPart - 1) / kHyPart));
             const uint32_t group = c.n_head / c.n_head_kv;
-            if (d == 64) hy_part_wide_kernel<64><<<parts, 256, 0, s>>>(w4, l.kc, l.vc, part, part_max, group, c.n_head_kv, at_pos, mask, c.pool);
+            if (d == 256 && group == 8) hy_part_eight_kernel<<<dim3(c.n_head_kv, parts.y), 256, 0, s>>>(w4, l.kc, l.vc, part, part_max, at_pos, mask, c.pool);
+            else if (d == 64) hy_part_wide_kernel<64><<<parts, 256, 0, s>>>(w4, l.kc, l.vc, part, part_max, group, c.n_head_kv, at_pos, mask, c.pool);
             else if (d == 128) hy_part_wide_kernel<128><<<parts, 256, 0, s>>>(w4, l.kc, l.vc, part, part_max, group, c.n_head_kv, at_pos, mask, c.pool);
             else if (d == 256) hy_part_wide_kernel<256><<<parts, 256, 0, s>>>(w4, l.kc, l.vc, part, part_max, group, c.n_head_kv, at_pos, mask, c.pool);
             else hy_part_kernel<<<parts, 256, 0, s>>>(w4, l.kc, l.vc, part, part_max, d, group, c.n_head_kv, at_pos, mask, c.pool);
             hy_join_kernel<<<c.n_head, 256, 0, s>>>(part, part_max, gate, w5, d, at_pos);
+        } else if (mask && n <= kHyGuess && (d == 64 || d == 128 || d == 256) && open_few_at()) {
+            // One token after the other, each with the whole device: a block per head would read all the positions by itself.
+            uint32_t at[kHyGuess];
+            for (size_t t = 0; t < n; ++t) at[t] = (uint32_t) (past + t);
+            cudaMemcpyAsync(few_at, at, n * sizeof(uint32_t), cudaMemcpyHostToDevice, s);
+            const dim3 parts(c.n_head, (unsigned) ((past + n + kHyPart - 1) / kHyPart));
+            const uint32_t group = c.n_head / c.n_head_kv;
+            for (size_t t = 0; t < n; ++t) {
+                const float* const qt = w4 + t * q_dim;
+                const uint8_t* const row = mask + t * mask_stride;
+                if (d == 256 && group == 8) hy_part_eight_kernel<<<dim3(c.n_head_kv, parts.y), 256, 0, s>>>(qt, l.kc, l.vc, part, part_max, few_at + t, row, c.pool);
+                else if (d == 64) hy_part_wide_kernel<64><<<parts, 256, 0, s>>>(qt, l.kc, l.vc, part, part_max, group, c.n_head_kv, few_at + t, row, c.pool);
+                else if (d == 128) hy_part_wide_kernel<128><<<parts, 256, 0, s>>>(qt, l.kc, l.vc, part, part_max, group, c.n_head_kv, few_at + t, row, c.pool);
+                else hy_part_wide_kernel<256><<<parts, 256, 0, s>>>(qt, l.kc, l.vc, part, part_max, group, c.n_head_kv, few_at + t, row, c.pool);
+                hy_join_kernel<<<c.n_head, 256, 0, s>>>(part, part_max, gate ? gate + t * q_dim : nullptr, w5 + t * q_dim, d, few_at + t);
+            }
         } else if (!mask && attention_tc(l, n, past, s)) {
             if (gate) hy_gate_kernel<<<hy_grid(n * c.n_head * d), 256, 0, s>>>(w5, w1, d, (int) (n * c.n_head * d));
         } else {
@@ -1167,31 +1386,74 @@ struct HyDev {
         host_values.resize(kHyCandidates);
     }
 
-    void short_head(cudaStream_t s) {                 // reads xq, the quantized output of the last norm
+    // The same for a few tokens with outputs in h. What they found goes to few_host: counts, ids, values.
+    static constexpr size_t kShortFew = 8;
+    static constexpr uint32_t kFewRoom = kHyCandidates;
+    static constexpr size_t kFewCells = kShortFew * (kHyBins + 1 + 2 * (size_t) kFewRoom);
+    uint32_t *few_found = nullptr, *few_host = nullptr;
+    size_t short_done = 0;                            // tokens of the last block that went this way
+    bool short_few(size_t n, cudaStream_t s) {
+        static const bool off = std::getenv("DESIREEIA_CUDA_FULL_HEAD_FEW") != nullptr;
+        if (off || !head_bits || n > kShortFew || !best || !logits_few || (!few_found && !claim_memory(&few_found, kFewCells * 4)) ||
+            (!few_host && cudaHostAlloc((void**) &few_host, kFewCells * 4, cudaHostAllocDefault) != cudaSuccess)) { cudaGetLastError(); return false; }
+        const uint32_t ns = head.cols / 256, rows = head.rows;
+        float *const lows = logits_few, *const highs = logits_few + kShortFew * rows, *const top = reinterpret_cast<float*>(best);
+        uint32_t *const count = few_found, *const id = count + kShortFew * (kHyBins + 1);
+        float* const value = reinterpret_cast<float*>(id + kShortFew * kFewRoom);
+        quantize_q8_0_kernel<<<(unsigned) (n * head.cols / 32), 32, 0, s>>>(h, n * head.cols, xq, xs, xsum);
+        input();                                       // whoever comes next makes its own
+        for (size_t t = 0; t < n;) {
+            const size_t now = std::min<size_t>(4, n - t);
+            auto run = [&](auto kern) {
+                kern<<<(rows + 31) / 32, 256, 0, s>>>(head_bits, reinterpret_cast<const int8_t*>(head_scales), head_d, xq + t * head.cols,
+                                                      xs + t * (head.cols / 32), ns, rows, lows + t * rows, highs + t * rows);
+            };
+            if (now == 4) run(hy_head_guess_few_kernel<4>);
+            else if (now == 3) run(hy_head_guess_few_kernel<3>);
+            else if (now == 2) run(hy_head_guess_few_kernel<2>);
+            else run(hy_head_guess_few_kernel<1>);
+            t += now;
+        }
+        const dim3 scan(64, (unsigned) n), one_each(1, (unsigned) n);
+        cudaMemcpyAsync(at_pos + 1, &best_wanted, sizeof(best_wanted), cudaMemcpyHostToDevice, s);
+        hy_head_top_kernel<<<scan, 256, 0, s>>>(lows, rows, top);
+        hy_head_clear_kernel<<<one_each, 256, 0, s>>>(top, 64, count);
+        hy_head_count_kernel<<<scan, 256, 0, s>>>(lows, rows, top, count);
+        hy_head_bar_kernel<<<one_each, 256, 0, s>>>(top, count, at_pos + 1);
+        hy_head_pick_kernel<<<scan, 256, 0, s>>>(highs, rows, top, count, id, kFewRoom, nullptr);
+        hy_head_exact_few_kernel<<<dim3(kFewRoom / 8, (unsigned) n), dim3(32, 8), 0, s>>>(static_cast<const uint8_t*>(head.w), xq, xs, ns, count, id, value, kFewRoom);
+        cudaMemcpyAsync(few_host, count, kShortFew * (kHyBins + 1) * 4, cudaMemcpyDeviceToHost, s);   // the rest when it is known how many
+        short_done = n;
+        return true;
+    }
+
+    void short_head(cudaStream_t s, uint32_t rows = 0) {   // reads xq, the quantized output of the last norm; of the first `rows` tokens, or all
+        if (!rows) rows = head.rows;
         const uint32_t ns = head.cols / 256;
         const unsigned scan = 64;
-        hy_head_guess_kernel<<<(head.rows + 31) / 32, 256, 0, s>>>(head_bits, reinterpret_cast<const int8_t*>(head_scales), head_d,
-                                                                   xq, xs, ns, head.rows, low, high);
-        hy_head_top_kernel<<<scan, 256, 0, s>>>(low, head.rows, tops);
+        hy_head_guess_kernel<<<(rows + 31) / 32, 256, 0, s>>>(head_bits, reinterpret_cast<const int8_t*>(head_scales), head_d,
+                                                                   xq, xs, ns, rows, low, high);
+        hy_head_top_kernel<<<scan, 256, 0, s>>>(low, rows, tops);
         hy_head_clear_kernel<<<1, 256, 0, s>>>(tops, (int) scan, work);
-        hy_head_count_kernel<<<scan, 256, 0, s>>>(low, head.rows, tops, work);
+        hy_head_count_kernel<<<scan, 256, 0, s>>>(low, rows, tops, work);
         hy_head_bar_kernel<<<1, 256, 0, s>>>(tops, work, at_pos + 1);
-        hy_head_pick_kernel<<<scan, 256, 0, s>>>(high, head.rows, tops, work, ids, kHyCandidates, nullptr);
+        hy_head_pick_kernel<<<scan, 256, 0, s>>>(high, rows, tops, work, ids, kHyCandidates, nullptr);
         hy_head_exact_kernel<<<kHyCandidates / 8, dim3(32, 8), 0, s>>>(static_cast<const uint8_t*>(head.w), xq, xs, ns, work, ids, values);
     }
 
     // Whether a block of guessed tokens leaves its logits in logits_few, where best_few() can look for the largest.
     virtual bool few_ready() { return false; }
-    void best_few(size_t n, cudaStream_t s) {
+    void best_few(size_t n, cudaStream_t s, uint32_t rows = 0) {  // of the first `rows` tokens of the vocabulary, or of all
+        if (!rows) rows = head.rows;
         const dim3 scan(64, (unsigned) n), one_each(1, (unsigned) n);
         float* const top = reinterpret_cast<float*>(best);
         uint32_t *const count = best + kBestTops, *const id = count + kHyGuess * (kHyBins + 1);
         cudaMemcpyAsync(at_pos + 1, &best_wanted, sizeof(best_wanted), cudaMemcpyHostToDevice, s);
-        hy_head_top_kernel<<<scan, 256, 0, s>>>(logits_few, head.rows, top);
+        hy_head_top_kernel<<<scan, 256, 0, s>>>(logits_few, rows, top);
         hy_head_clear_kernel<<<one_each, 256, 0, s>>>(top, 64, count);
-        hy_head_count_kernel<<<scan, 256, 0, s>>>(logits_few, head.rows, top, count);
+        hy_head_count_kernel<<<scan, 256, 0, s>>>(logits_few, rows, top, count);
         hy_head_bar_kernel<<<one_each, 256, 0, s>>>(top, count, at_pos + 1);
-        hy_head_pick_kernel<<<scan, 256, 0, s>>>(logits_few, head.rows, top, count, id, kHyBest, reinterpret_cast<float*>(id + kHyGuess * kHyBest));
+        hy_head_pick_kernel<<<scan, 256, 0, s>>>(logits_few, rows, top, count, id, kHyBest, reinterpret_cast<float*>(id + kHyGuess * kHyBest));
         cudaMemcpyAsync(best_host, count, kBestCells * 4, cudaMemcpyDeviceToHost, s);
     }
     // A block of guessed tokens. 1: the `wanted` largest logits of each, at least, in `out`. 2: all of them in `full`.
@@ -1205,9 +1467,37 @@ struct HyDev {
             return block(x_in, n, past, true, full.data()) == DESIREEIA_OK ? 2 : -1;
         }
         best_wanted = wanted;
+        short_done = 0;
         const int rc = block(x_in, n, past, true, nullptr);
         best_wanted = 0;
         if (rc != DESIREEIA_OK) return -1;
+        if (short_done == n) {
+            bool enough = true;
+            for (size_t t = 0; t < n; ++t) { const uint32_t found = few_host[t * (kHyBins + 1)]; enough = enough && found >= wanted && found <= kFewRoom; }
+            if (!enough) {                    // no useful bound this time: the whole product, h is still there
+                cudaStream_t s = scratch_stream();
+                input();
+                if (!mm(head, h, n, logits_few, s)) return -1;
+                full.resize(n * c.n_vocab);
+                cudaMemcpyAsync(full.data(), logits_few, n * c.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, s);
+                if (cudaStreamSynchronize(s) != cudaSuccess) return -1;
+                return 2;
+            }
+            constexpr size_t kIds = kShortFew * (kHyBins + 1), kValues = kIds + kShortFew * (size_t) kFewRoom;
+            for (size_t t = 0; t < n; ++t)
+                for (const size_t from : {kIds + t * kFewRoom, kValues + t * kFewRoom})
+                    cudaMemcpyAsync(few_host + from, few_found + from, few_host[t * (kHyBins + 1)] * 4, cudaMemcpyDeviceToHost, scratch_stream());
+            if (cudaStreamSynchronize(scratch_stream()) != cudaSuccess) return -1;
+            const uint32_t* const id = few_host + kIds;
+            const float* const value = reinterpret_cast<const float*>(id + kShortFew * kFewRoom);
+            out.resize(n);
+            for (size_t t = 0; t < n; ++t) {
+                const uint32_t found = few_host[t * (kHyBins + 1)];
+                out[t].ids.assign(id + t * kFewRoom, id + t * kFewRoom + found);
+                out[t].values.assign(value + t * kFewRoom, value + t * kFewRoom + found);
+            }
+            return 1;
+        }
         const uint32_t *const id = best_host + kHyGuess * (kHyBins + 1), *const value = id + kHyGuess * kHyBest;
         for (size_t t = 0; t < n; ++t) {
             const uint32_t found = best_host[t * (kHyBins + 1)];

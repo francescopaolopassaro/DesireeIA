@@ -109,13 +109,12 @@ bool HybridForward::open(ModelReader& rd, const ModelMeta& meta, int32_t backend
     const uint32_t qkv_dim = state_size_ * k_heads_ * 2 + inner_;
     layers_.clear();
     layers_.resize(n_layers);
-    for (uint32_t i = 0; i < n_layers; ++i) {
-        gpu_split::use_layer(i, n_layers);
-        Layer& l = layers_[i];
+    auto load_layer = [&](uint32_t i, Layer& l) {
+        gpu_split::use_layer(std::min(i, n_layers - 1), n_layers);
         char buf[32];
         std::snprintf(buf, sizeof(buf), "blk.%u.", i);
         const std::string p = buf;
-        l.recurrent = (i + 1) % interval != 0;
+        l.recurrent = i < n_layers && (i + 1) % interval != 0;
         const std::string ffn = n_expert_ ? "_shexp.weight" : ".weight";
         if (!qwen4 && (!vec(p + "attn_norm.weight", n_embd_, l.attn_norm) ||
                        !vec(p + "post_attention_norm.weight", n_embd_, l.ffn_norm))) return false;
@@ -178,11 +177,32 @@ bool HybridForward::open(ModelReader& rd, const ModelMeta& meta, int32_t backend
                 !vec(p + "ple_norm_conv.weight", flat, g.norm_conv) ||
                 !vec(p + "ple_conv1d.weight", (size_t) flat * ngram_kernel_, g.conv)) return false;
         }
+        return true;
+    };
+    for (uint32_t i = 0; i < n_layers; ++i) if (!load_layer(i, layers_[i])) return false;
+    // The block that guesses further tokens. The model does without it when something in it is not as expected.
+    drafter_.reset();
+    const char* const no_draft = std::getenv("DESIREEIA_NO_DRAFT_BLOCK");
+    if (qwen4 && extra == 1 && n_expert_ && on_cuda_ && gpu_split::slots() <= 1 && !std::getenv("DESIREEIA_HYBRID_HOST") &&
+        !(no_draft && std::strcmp(no_draft, "0") != 0)) {
+        auto d = std::make_unique<Drafter>();
+        const std::string p = "blk." + std::to_string(n_layers) + ".", q = p + "nextn.";
+        const uint32_t flat = streams_ * n_embd_;
+        if (load_layer(n_layers, d->layer) && matrix(q + "eh_proj.weight", n_embd_, 2 * n_embd_, d->join) &&
+            vec(q + "enorm.weight", n_embd_, d->token_norm) && vec(q + "hnorm.weight", flat, d->stream_norm) &&
+            vec(q + "hc_head_norm.weight", flat, d->head.norm) && matrix(q + "hc_head_down.weight", mix_rank_, flat, d->head.down) &&
+            matrix(q + "hc_head_up.weight", flat, mix_rank_, d->head.up)) drafter_ = std::move(d);
+        if (std::getenv("DESIREEIA_EXPERT_LOG")) std::fprintf(stderr, "drafting block: %s\n", drafter_ ? "loaded" : fail_.c_str());
+        fail_.clear();
     }
     if (n_expert_) {
-        std::vector<uint32_t> all(n_layers);
-        std::iota(all.begin(), all.end(), 0u);
-        if (!tier_.open(rd, all, n_embd_, n_ff_expert_, n_expert_, ExpertTier::vram_budget(), fail_)) return false;
+        auto open_tier = [&](uint32_t count) {
+            std::vector<uint32_t> all(count);
+            std::iota(all.begin(), all.end(), 0u);
+            return tier_.open(rd, all, n_embd_, n_ff_expert_, n_expert_, ExpertTier::vram_budget(), fail_);
+        };
+        if (drafter_ && !open_tier(n_layers + 1)) { drafter_.reset(); fail_.clear(); }
+        if (!drafter_ && !open_tier(n_layers)) return false;
     }
     open_device();
     reset_cache();
@@ -256,7 +276,11 @@ void HybridForward::open_device() {
     };
     const uint32_t kv = n_head_kv_ * head_dim_;
     std::vector<HyLayer> layers;
-    for (const Layer& l : layers_) {
+    std::vector<const Layer*> blocks;
+    for (const Layer& l : layers_) blocks.push_back(&l);
+    if (drafter_) blocks.push_back(&drafter_->layer);
+    for (const Layer* at : blocks) {
+        const Layer& l = *at;
         if (l.joined_qkv != l.joined_beta || (l.joined_qkv && !streams_)) return;
         HyLayer d;
         d.joined = l.joined_qkv;
@@ -312,6 +336,7 @@ void HybridForward::open_device() {
                 d.index_k_norm = l.index_k_norm.data();
             }
         }
+        if (!all && at != &layers_.back() && drafter_ && at == &drafter_->layer) { drafter_.reset(); all = true; break; }
         if (!all) return;
         layers.push_back(d);
     }
@@ -329,7 +354,19 @@ void HybridForward::open_device() {
     c.idx_heads = idx_heads_; c.idx_dim = idx_dim_; c.pool = pool_ ? pool_ : 1; c.top_k = top_k_; c.weight_scale = weight_scale_;
     c.ngram = ngram_; c.ngram_taps = ngram_kernel_; c.ngram_cols = ngram_ ? (ngram_ - 1) * heads_per_ngram_ * ngram_dim_ : 0;
     const HyMix top = mixer(head_mix_, false);
-    if (all) dev_ = hy_dev_open(c, layers, head, nullptr, &top, &tier_);
+    HyDraft extra;
+    if (all && drafter_) {
+        extra.join = mat(drafter_->join, n_embd_, 2 * n_embd_);
+        extra.token_norm = drafter_->token_norm.data();
+        extra.stream_norm = drafter_->stream_norm.data();
+        extra.head = mixer(drafter_->head, false);
+        if (all) dev_ = hy_dev_open(c, layers, head, nullptr, &top, &tier_, &extra);
+        if (!dev_) {
+            if (std::getenv("DESIREEIA_EXPERT_LOG")) std::fprintf(stderr, "drafting block: no room for it on the device\n");
+            drafter_.reset(); layers.pop_back(); all = true;
+        }
+    }
+    if (all && !dev_) dev_ = hy_dev_open(c, layers, head, nullptr, &top, &tier_);
     if (!dev_) tier_.set_slots(tier_.default_slots());   // the host path uses the slots its own way
 #endif
 }
@@ -1002,6 +1039,46 @@ int HybridForward::step_candidates(ModelReader& rd, const int32_t* tokens, size_
     (void) tokens; (void) n_tokens; (void) kk; (void) ids; (void) vals; (void) logits;
     return 0;
 #endif
+}
+
+size_t HybridForward::draft(int32_t last, size_t most, std::vector<int32_t>& out) {
+    out.clear();
+#ifdef DESIREEIA_CUDA_ENABLED
+    if (!can_draft() || !most || last < 0 || (uint32_t) last >= n_vocab_ || tokens_.size() != n_past_) return 0;
+    constexpr float kUnsure = 0.5f;                    // of all the guesses together
+    const size_t from = hy_dev_draft_from(dev_, n_past_);
+    if (from >= n_past_) return 0;
+    size_t n = n_past_ - from, at = from;
+    std::vector<float> x(n * n_embd_);
+    for (size_t t = 0; t < n; ++t) embed((uint32_t) (from + t + 1 < n_past_ ? tokens_[from + t + 1] : last), x.data() + t * n_embd_);
+    // The head is most of what a guess costs. Tokens are numbered by how common they are, more or less: where the text has
+    // hardly any of the rare ones, it is not worth looking there. Other languages than English do have them.
+    constexpr uint32_t kCommon = 98304;
+    const size_t back = std::min<size_t>(tokens_.size(), 64);
+    const auto rare = std::count_if(tokens_.end() - (std::ptrdiff_t) back, tokens_.end(), [&](auto t) { return (uint32_t) t >= kCommon; });
+    const uint32_t words = rare > 1 ? 0 : kCommon;
+    float all = 1.0f;
+    // What it has not read yet goes in blocks no longer than those the device keeps every expert in place for.
+    constexpr size_t kRead = 512;
+    for (; n > kRead; n -= kRead, at += kRead) {
+        int32_t token = -1;
+        float sure = 0.0f;
+        if (!hy_dev_draft(dev_, x.data(), kRead, at, false, words, token, sure)) return 0;
+        x.erase(x.begin(), x.begin() + (std::ptrdiff_t) (kRead * n_embd_));
+    }
+    while (out.size() < most) {
+        int32_t token = -1;
+        float sure = 0.0f;
+        if (!hy_dev_draft(dev_, x.data(), n, at, !out.empty(), words, token, sure) || token < 0 || (uint32_t) token >= n_vocab_ || (all *= sure) < kUnsure) break;
+        out.push_back(token);
+        at += n;
+        n = 1;
+        embed((uint32_t) token, x.data());
+    }
+#else
+    (void) last; (void) most;
+#endif
+    return out.size();
 }
 
 size_t HybridForward::max_guess() const {

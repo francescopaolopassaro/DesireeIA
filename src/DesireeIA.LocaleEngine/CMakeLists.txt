@@ -35,8 +35,9 @@ endif()
 # Excludes CUDA: one library carries one GPU runtime.
 option(DESIREEIA_ENABLE_HIP "Build the ROCm/HIP backend" OFF)
 # RDNA2 and newer only: the kernels need a 32-lane warp.
-set(DESIREEIA_HIP_ARCH "gfx1030;gfx1031;gfx1032;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1200;gfx1201"
-    CACHE STRING "AMD GPU targets to build (dev: one, e.g. gfx1152)")
+# The generic targets run on every GPU of their family: gfx1030-1036, gfx1100-1103 with gfx1150-1153, gfx1200-1201.
+set(DESIREEIA_HIP_ARCH "gfx10-3-generic;gfx11-generic;gfx12-generic"
+    CACHE STRING "AMD GPU targets to build (one exact chip also works, e.g. gfx1152)")
 if(DESIREEIA_ENABLE_HIP)
     if(DESIREEIA_ENABLE_CUDA)
         message(FATAL_ERROR "DESIREEIA_ENABLE_HIP and DESIREEIA_ENABLE_CUDA exclude each other")
@@ -86,6 +87,7 @@ add_library(DesireeIALocaleEngine SHARED
     src/tokenizer/tokenizer.cpp
     src/gguf/gguf_reader.cpp
     src/quant/quant.cpp
+    src/quant/convert.cpp
     src/safetensors/st_reader.cpp
     src/kv/kv_cache.cpp
     src/kv/kv_quant.cpp
@@ -139,6 +141,10 @@ if(DESIREEIA_ENABLE_HIP)
     # DESIREEIA_CUDA_ENABLED means "has the GPU backend" for the host code.
     target_compile_definitions(DesireeIALocaleEngine PRIVATE DESIREEIA_CUDA_ENABLED DESIREEIA_HIP)
     target_link_libraries(DesireeIALocaleEngine PRIVATE hip::host)
+    # hipError_t is "nodiscard"; the clean-up calls ignore it on purpose, as with CUDA.
+    target_compile_options(DesireeIALocaleEngine PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-value -Wno-unused-result -ferror-limit=0>)
+    # The kernels of every family packed small; the ROCm runtime unpacks them at load.
+    target_compile_options(DesireeIALocaleEngine PRIVATE $<$<COMPILE_LANGUAGE:HIP>:--offload-compress>)
 endif()
 
 target_include_directories(DesireeIALocaleEngine PUBLIC include)

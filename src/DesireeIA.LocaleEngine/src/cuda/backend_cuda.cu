@@ -5953,7 +5953,9 @@ __global__ void act_to_i8q_kernel(const float* __restrict__ x, size_t k, uint32_
 // asm), so it is not hoisted ahead of the products that precede it.
 __device__ __forceinline__ float2 lds_f2_pinned(const float2* p) {
 #ifdef DESIREEIA_HIP
-    return *static_cast<const volatile float2*>(p);
+    const volatile float* f = reinterpret_cast<const volatile float*>(p);
+    const float x = f[0], y = f[1];
+    return make_float2(x, y);
 #else
     float2 v;
     const unsigned a = (unsigned) __cvta_generic_to_shared(p);

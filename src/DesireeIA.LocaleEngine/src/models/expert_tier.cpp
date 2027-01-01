@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <thread>
 
@@ -497,10 +498,15 @@ void ExpertTier::host_sum(uint32_t layer, const float* x, const Job* jobs, size_
             activation_sums(q1.data(), s1.data(), cols, sums.data() + t * (cols / 32));
         }
     };
-    // One token for all: its input is quantized once, here, and the pool wakes up only once.
+    // A few tokens for all: the input of each is quantized once, here, and the pool wakes up only once.
+    constexpr uint32_t kShared = 16;
+    struct Shared { std::vector<int8_t> q; std::vector<float> scale, sums; } shared[kShared];
     bool one = types[0] || types[1];
-    for (size_t k = 0; k < n_jobs; ++k) one = one && jobs[k].n == 1 && jobs[k].tokens[0] == jobs[0].tokens[0];
-    if (one && n_jobs) quantize(x + (size_t) jobs[0].tokens[0] * e, e, 1, work[0].xq, work[0].xs, work[0].xsums);
+    for (size_t k = 0; k < n_jobs && one; ++k) for (uint32_t t = 0; t < jobs[k].n; ++t) one = one && jobs[k].tokens[t] < kShared;
+    if (one) for (size_t k = 0; k < n_jobs; ++k) for (uint32_t t = 0; t < jobs[k].n; ++t) {
+        const uint32_t at = jobs[k].tokens[t];
+        if (shared[at].q.empty()) quantize(x + (size_t) at * e, e, 1, shared[at].q, shared[at].scale, shared[at].sums);
+    }
     auto prepare = [&](size_t from, size_t to) {
         std::vector<float> row;
         for (size_t k = from; k < to; ++k) {
@@ -527,18 +533,33 @@ void ExpertTier::host_sum(uint32_t layer, const float* x, const Job* jobs, size_
             const size_t r0 = (down ? at : at % in_parts) * step, r1 = std::min(r0 + step, rows);
             const Job& job = jobs[k];
             Work& w = work[k];
-            const Work& in = one ? work[0] : w;        // whose quantized input it reads
             if (down) while (!w.ready.load(std::memory_order_acquire)) std::this_thread::yield();
             const Matrix& m = part == 0 ? l.gate : part == 1 ? l.up : l.down;
             size_t bytes_all = 0;
             const uint8_t* data = bytes(layer, job.expert, part, bytes_all);
             float* dst = (part == 0 ? w.gate : part == 1 ? w.up : w.out).data();
+            auto input = [&](size_t t, const int8_t*& xq, const float*& xs) {
+                const Shared* const in = one && !down ? &shared[job.tokens[t]] : nullptr;
+                xq = in ? in->q.data() : (down ? w.q : w.xq).data() + t * cols;
+                xs = in ? in->scale.data() : (down ? w.scale : w.xs).data() + t * (cols / 32);
+            };
             for (size_t t = 0; t < job.n; ++t) {
                 float* to_rows = dst + t * rows + r0;
                 if (types[part]) {
-                    const int8_t* xq = (down ? w.q : in.xq).data() + t * cols;
-                    const float* xs = (down ? w.scale : in.xs).data() + t * (cols / 32);
-                    if (types[part] == DESIREEIA_QTYPE_Q4_K) matmul_q4_k_rows(data, r0, r1, cols, xq, xs, (down ? w.sums : in.xsums).data() + t * (cols / 32), to_rows);
+                    const Shared* const in = one && !down ? &shared[job.tokens[t]] : nullptr;
+                    const size_t block = t * (cols / 32);
+                    const int8_t* xq;
+                    const float* xs;
+                    input(t, xq, xs);
+                    if (t + 1 < job.n) {
+                        const int8_t* q2[2] = {xq, nullptr};
+                        const float* s2[2] = {xs, nullptr};
+                        float* const y2[2] = {to_rows, to_rows + rows};
+                        input(t + 1, q2[1], s2[1]);
+                        if (matmul_iq_rows2(types[part], data, r0, r1, cols, q2, s2, y2)) { ++t; continue; }
+                    }
+                    const float* sums = in ? in->sums.data() : (down ? w.sums : w.xsums).data() + block;
+                    if (types[part] == DESIREEIA_QTYPE_Q4_K) matmul_q4_k_rows(data, r0, r1, cols, xq, xs, sums, to_rows);
                     else matmul_iq_rows(types[part], data, r0, r1, cols, xq, xs, to_rows);
                 } else
                     mv_apply_raw(m.format, data + r0 * m.row_bytes, r1 - r0, cols, down ? w.up.data() + t * f : x + (size_t) job.tokens[t] * e, 1, to_rows);

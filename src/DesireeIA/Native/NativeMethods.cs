@@ -10,6 +10,21 @@ internal static class NativeMethods
 {
     private const string Lib = "DesireeIALocaleEngine";
 
+    // Runs before the first native call. The resolver is installed only where it has something to choose.
+    static NativeMethods()
+    {
+        if (!AmdGpu.Present())
+            return;
+        try
+        {
+            NativeLibrary.SetDllImportResolver(typeof(NativeMethods).Assembly, AmdGpu.Resolve);
+        }
+        catch (InvalidOperationException)
+        {
+            // The application installed its own resolver: that one decides.
+        }
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     internal struct HwInfo
     {

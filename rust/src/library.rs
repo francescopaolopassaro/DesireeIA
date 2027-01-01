@@ -53,11 +53,44 @@ pub(crate) fn loaded() -> &'static Api {
     API.get().expect("a native handle exists only after the engine was loaded")
 }
 
+const AMD_NAME: &str = "DesireeIALocaleEngineHip.so";
+
+/// Families the ROCm engine is built for, as the kernel driver writes them (110502 is gfx1152).
+const AMD_GPUS: [std::ops::RangeInclusive<u32>; 4] =
+    [100300..=100306, 110000..=110003, 110500..=110503, 120000..=120001];
+
+/// Linux x64 with an AMD GPU the ROCm engine supports and no NVIDIA one, which comes first.
+/// `DESIREEIA_AMD=0` turns the ROCm engine off.
+fn amd_gpu() -> bool {
+    cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && std::env::var_os("DESIREEIA_AMD").is_none_or(|v| v != "0")
+        && amd_gpu_in(Path::new("/"))
+}
+
+fn amd_gpu_in(root: &Path) -> bool {
+    if root.join("proc/driver/nvidia/version").exists() {
+        return false;
+    }
+    let Ok(nodes) = std::fs::read_dir(root.join("sys/class/kfd/kfd/topology/nodes")) else { return false };
+    nodes.flatten().filter_map(|n| std::fs::read_to_string(n.path().join("properties")).ok()).any(|text| {
+        text.lines()
+            .filter_map(|l| l.strip_prefix("gfx_target_version ")?.trim().parse::<u32>().ok())
+            .any(|v| AMD_GPUS.iter().any(|family| family.contains(&v)))
+    })
+}
+
 fn search() -> Result<Api> {
     if let Some(path) = std::env::var_os("DESIREEIA_NATIVE_LIB").filter(|p| !p.is_empty()) {
         return open(Path::new(&path));
     }
     let beside_exe: Option<PathBuf> = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    // An AMD GPU has an engine of its own; without the ROCm runtime it does not load and the usual one is used.
+    if amd_gpu() {
+        let beside = beside_exe.as_ref().map(|d| d.join(AMD_NAME)).filter(|p| p.is_file());
+        if let Some(Ok(api)) = beside.or_else(|| crate::bundled::extract_amd().ok().flatten()).map(|p| open(&p)) {
+            return Ok(api);
+        }
+    }
     if let Some(dir) = beside_exe {
         if let Some(found) = NAMES.iter().map(|n| dir.join(n)).find(|p| p.is_file()) {
             return open(&found);
@@ -122,5 +155,26 @@ fn plain(path: PathBuf) -> PathBuf {
     match path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
         Some(s) if !s.starts_with("UNC\\") => PathBuf::from(s),
         _ => path,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amd_engine_only_with_its_hardware() {
+        let root = std::env::temp_dir().join(format!("desireeia-amd-{}", std::process::id()));
+        let node = root.join("sys/class/kfd/kfd/topology/nodes/1");
+        assert!(!amd_gpu_in(&root));
+        std::fs::create_dir_all(&node).unwrap();
+        for (version, wanted) in [("0", false), ("90012", false), ("100302", true), ("110502", true), ("120001", true)] {
+            std::fs::write(node.join("properties"), format!("simd_count 8\ngfx_target_version {version}\n")).unwrap();
+            assert_eq!(amd_gpu_in(&root), wanted, "{version}");
+        }
+        std::fs::create_dir_all(root.join("proc/driver/nvidia")).unwrap();
+        std::fs::write(root.join("proc/driver/nvidia/version"), "x").unwrap();
+        assert!(!amd_gpu_in(&root));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

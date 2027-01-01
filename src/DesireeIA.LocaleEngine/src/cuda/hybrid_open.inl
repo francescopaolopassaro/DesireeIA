@@ -5,7 +5,7 @@
 // Opening the device engines and what the host calls on them. Included by backend_cuda.cu after the two of them.
 
 HyDev* hy_dev_open(const HyConfig& c, const std::vector<HyLayer>& layers, const HyMat& head, const float* out_norm,
-                   const HyMix* head_mix, HyExpertHost* experts) {
+                   const HyMix* head_mix, HyExpertHost* experts, const HyDraft* draft) {
     slot_use(0);
     if (cuda_sm_major() < 5 || (!c.plain && c.state_size != 64 && c.state_size != 128 && c.state_size != 256) || c.head_dim > 256 || c.head_dim % 32) return nullptr;
     int limit = 0, dev = 0;
@@ -92,7 +92,18 @@ HyDev* hy_dev_open(const HyConfig& c, const std::vector<HyLayer>& layers, const 
     if (multi && ok) {
         if (c.plain) multi->head_mix.norm = d->out_norm; else multi->head_mix = mixer(*head_mix);
         multi->host = experts;
-        if (c.ngram) {
+        multi->stack = (uint32_t) layers.size() - (draft ? 1 : 0);
+        if (draft) {
+            HyMulti::Drafter& a = multi->drafter;
+            a.join = draft->join;
+            own(a.join);
+            a.token_norm = up(draft->token_norm, c.n_embd);
+            a.stream_norm = up(draft->stream_norm, flat);
+            a.head = mixer(draft->head);
+            ok = ok && cudaMalloc(&a.rows, HyMulti::kDraftRows * flat * sizeof(float)) == cudaSuccess;
+            if (a.rows) d->owned.push_back(a.rows);
+        }
+        if (ok && c.ngram) {
             ok = cudaMalloc(&multi->tail, (size_t) (c.ngram_taps - 1) * c.ngram * flat * sizeof(float)) == cudaSuccess;
             if (ok) d->owned.push_back(multi->tail);
         }
@@ -106,6 +117,11 @@ HyDev* hy_dev_open(const HyConfig& c, const std::vector<HyLayer>& layers, const 
 }
 
 void hy_dev_close(HyDev* d) { delete d; }
+
+size_t hy_dev_draft_from(HyDev* d, size_t past) { return d->c.streams ? static_cast<HyMulti*>(d)->draft_from(past) : past; }
+bool hy_dev_draft(HyDev* d, const float* rows, size_t n, size_t at, bool chained, uint32_t words, int32_t& token, float& sure) {
+    return d->c.streams && static_cast<HyMulti*>(d)->draft(rows, n, at, chained, words, token, sure);
+}
 
 void hy_dev_embedded(HyDev* d, const float* rows, std::function<void()> later) {
     if (!d->c.streams) return;

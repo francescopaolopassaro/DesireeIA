@@ -369,9 +369,6 @@ fn points(s: &Settings, devices: &Value, models: &[(String, Value)], requests: &
             say("speculation", format!("{id}: only {}% of the guesses hold", d["accepted_percent"]), "bench speculation 0, 4 and 8 with the prompts of this server");
         }
     }
-    if s.speculation > 0 && s.temperature > 0.0 && !models.is_empty() {
-        say("speculation", format!("speculation is on, but answers with a temperature ({}) do not use it", s.temperature), "the engine guesses only at temperature 0: checking the guesses with the sampler would extend it to every chat");
-    }
     if s.speculation == 0 && !models.is_empty() {
         say("speculation", "speculation is off".into(), "bench with speculation 0, 4, 8 and 15: text that repeats its prompt (code edits, summaries) gains most");
     }
@@ -788,9 +785,9 @@ mod tests {
             let p = points(s, &devices, &[("m".into(), copy.clone())], &json!([]), loads, profile);
             p.iter().map(|p| p["area"].as_str().unwrap().to_string()).collect::<Vec<_>>()
         };
-        assert_eq!(areas(&Settings::default(), 1, ""), ["loading", "speculation", "devices"]);
-        let on = Settings { speculation: 8, ..Default::default() };
-        assert_eq!(areas(&on, 9, "x f32_fallback=12.50ms(3c)"), ["loading", "speculation", "memory", "kernels", "devices"]);
+        let off = Settings { speculation: 0, ..Default::default() };
+        assert_eq!(areas(&off, 1, ""), ["loading", "speculation", "devices"]);
+        assert_eq!(areas(&Settings::default(), 9, "x f32_fallback=12.50ms(3c)"), ["loading", "memory", "kernels", "devices"]);
     }
 
     #[test]

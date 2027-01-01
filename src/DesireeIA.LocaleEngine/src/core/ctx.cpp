@@ -118,6 +118,10 @@ struct EngineContext {
     int spec_dry = 0, spec_rounds = 0;
     int64_t spec_align = -1;                 // where in the history the text being copied is expected to continue (-1 = not following any)
     double spec_gain = 1.5;
+    // The same for the guesses of the model's own drafting block, where it has one.
+    int draft_cooldown = 0, draft_rounds = 0;
+    size_t spec_held = 0;                    // tokens the last copied guess got right
+    double draft_gain = 2.0;
     uint64_t spec_rounds_total = 0, spec_proposed = 0, spec_accepted = 0;
     // Per-token logit bias (desireeia_set_logit_bias): empty = off.
     std::vector<std::pair<int32_t, float>> bias;
@@ -1252,35 +1256,41 @@ static void rb_apply(EngineContext* c, int32_t& token) {
 // model would have written; what changes is that several tokens cost one pass. (The batched pass and the one-token decode do
 // their sums in a different order, so at a near-tie the two can pick differently, as a prefill and a decode already can.)
 //
-// Greedy decoding only, and only when nothing needs to look at every token on its own: no constraint, no bias, no probe, no
-// confidence tracking. A gate keeps it from costing anything where the text does not repeat: after a few rounds that gained
+// With a temperature it is just as exact: at every position the token is DRAWN from the model's distribution as usual, and the
+// guess is kept only if the draw came out equal to it, so each token has the probability it would have had one at a time.
+//
+// Only when nothing needs to look at every token on its own: no constraint, no bias, no probe, no confidence tracking. A gate keeps it from costing anything where the text does not repeat: after a few rounds that gained
 // less than they cost it switches off for a while, and the pipelined GPU path takes over again.
 
 namespace {
-constexpr size_t kSpecNgram = 4;        // tokens that must match earlier text
+constexpr size_t kSpecNgram = 4;        // tokens that must match earlier text while a copy is under way
+constexpr size_t kSpecNgramStart = 6;   // to begin one: shorter runs are common phrases, and a wrong guess costs a pass
 constexpr size_t kSpecMinDraft = 3;     // shorter guesses are not worth a batched pass
 constexpr double kSpecGainHybrid = 1.5; // extra tokens a round must bring where a pass of a few tokens costs more
 constexpr int kSpecCooldown = 48;       // tokens decoded the normal way after the gate closes
-constexpr int kSpecDryLimit = 24;       // tokens in a row without any guess before the gate closes
+constexpr size_t kDraftMost = 7;        // tokens asked of the model's own drafting block
+constexpr double kDraftGain = 0.5;      // extra tokens one of its rounds must bring
+constexpr int kSpecDryLimit = 24;       // tokens in a row without any guess before the place in the source is forgotten
 
-// A guess for what follows `h + [last]`: the continuation of an earlier occurrence of its last kSpecNgram tokens. When a copy is under way
+// A guess for what follows `h + [last]`: the continuation of an earlier occurrence of its last few tokens. When a copy is under way
 // (`align` says where the source is expected to continue) the occurrence nearest to that place wins: in code the same four tokens recur
 // with different continuations, and the latest occurrence is then usually the wrong one; without a copy, the latest wins.
 // `cont_out` is where the chosen continuation starts in the history.
 bool spec_draft(const std::vector<int32_t>& h, int32_t last, size_t max_draft, int64_t align, std::vector<int32_t>& out, int64_t& cont_out) {
     const size_t L = h.size() + 1;
-    if (L < kSpecNgram + 1) return false;
+    const size_t ngram = align < 0 ? kSpecNgramStart : kSpecNgram;
+    if (L < ngram + 1) return false;
     auto at = [&](size_t i) { return i < h.size() ? h[i] : last; };
-    const size_t tail = L - kSpecNgram;
+    const size_t tail = L - ngram;
     int64_t best = -1, best_dist = INT64_MAX;
     int seen = 0;
     for (size_t start = tail; start-- > 0; ) {
         bool match = true;
-        for (size_t j = 0; j < kSpecNgram; ++j) {
+        for (size_t j = 0; j < ngram; ++j) {
             if (at(start + j) != at(tail + j)) { match = false; break; }
         }
         if (!match) continue;
-        const int64_t cont = (int64_t) (start + kSpecNgram);
+        const int64_t cont = (int64_t) (start + ngram);
         if (cont >= (int64_t) L - 1) continue;                // nothing after it that is not the tail itself
         if (align < 0) { best = cont; break; }                 // no copy under way: the latest occurrence
         const int64_t dist = cont > align ? cont - align : align - cont;
@@ -1296,12 +1306,16 @@ bool spec_draft(const std::vector<int32_t>& h, int32_t last, size_t max_draft, i
 }
 
 static bool spec_possible(const EngineContext* c) {
-    if (c->spec_max_draft <= 0 || c->spec_cooldown > 0) return false;
-    if (c->sampler.params().temperature > 0.0f) return false;
+    if (c->spec_max_draft <= 0) return false;
     if (c->sampler.track_stats() || c->sampler.force_host()) return false;
     if (c->tool.constraining() || c->tool.armed() || c->json.constraining() || !c->bias.empty() || rb_active(c)) return false;
     if (const HybridForward* hf = dynamic_cast<const HybridForward*>(c->gf)) return hf->max_guess() > kSpecMinDraft;
     return dynamic_cast<const DenseForward*>(c->gf) != nullptr;
+}
+
+static bool draft_possible(const EngineContext* c) {
+    const HybridForward* hf = c->draft_cooldown > 0 ? nullptr : dynamic_cast<const HybridForward*>(c->gf);
+    return hf && hf->can_draft();
 }
 
 // 1 = a round was run (out_token set, the rest queued), 0 = the pass failed, -1 = no guess this time (nothing was done).
@@ -1311,12 +1325,24 @@ static int spec_round(EngineContext* c, int32_t& out_token) {
     const size_t longest = hf ? std::min<size_t>((size_t) c->spec_max_draft, hf->max_guess() - 1) : (size_t) c->spec_max_draft;
     std::vector<int32_t> draft;
     int64_t cont = 0;
-    if ((!df && !hf) || !spec_draft(c->history, c->last_token, longest, c->spec_align, draft, cont)) {
-        if (c->spec_align >= 0) ++c->spec_align;             // a plain token: the source moves on with it
-        if (++c->spec_dry >= kSpecDryLimit) { c->spec_cooldown = kSpecCooldown; c->spec_dry = 0; c->spec_gain = 1.5; c->spec_rounds = 0; c->spec_align = -1; }
-        return -1;
+    if (!df && !hf) return -1;
+    const bool copied = c->spec_cooldown == 0 && spec_draft(c->history, c->last_token, longest, c->spec_align, draft, cont);
+    bool follow = copied;
+    if (c->spec_align < 0) c->spec_held = 0;
+    // Where a block of its own guesses too, a copy begins short and grows while it holds.
+    if (copied && hf && hf->can_draft()) draft.resize(std::min(draft.size(), std::max<size_t>(kDraftMost, 2 * c->spec_held)));
+    if (draft_possible(c) && (!copied || c->spec_held < kSpecMinDraft)) {
+        // The model's own block has its say before a copy begins, or goes on after going wrong: one that it contradicts is most often
+        // wrong, and long.
+        std::vector<int32_t> own;
+        hf->draft(c->last_token, std::min(longest, kDraftMost), own);
+        const size_t both = std::min(own.size(), draft.size());
+        if (!copied || !both || !std::equal(own.begin(), own.begin() + both, draft.begin())) {
+            draft.swap(own);
+            follow = false;
+        }
     }
-    c->spec_dry = 0;
+    if (draft.empty() || (!copied && !draft_possible(c))) return -1;
     const size_t m = draft.size();
     std::vector<int32_t> in;
     in.reserve(m + 1);
@@ -1372,11 +1398,22 @@ static int spec_round(EngineContext* c, int32_t& out_token) {
     for (size_t k = 1; k < outs.size(); ++k) c->spec_out.push_back(outs[k]);
     c->last_token = outs.back();
 
-    // the copy goes on after the slot the model just filled (right or not: a renamed word keeps the source in step)
-    c->spec_align = cont + (int64_t) accepted + 1;
     ++c->spec_rounds_total;
     c->spec_proposed += m;
     c->spec_accepted += accepted;
+    if (!follow) {
+        if (c->spec_align >= 0) c->spec_align += (int64_t) accepted;
+        c->draft_gain = 0.9 * c->draft_gain + 0.1 * (double) accepted;
+        if (++c->draft_rounds >= 8 && c->draft_gain < kDraftGain) {
+            c->draft_cooldown = kSpecCooldown;
+            c->draft_rounds = 0;
+            c->draft_gain = 2.0;
+        }
+        return 1;
+    }
+    // the copy goes on after the slot the model just filled (right or not: a renamed word keeps the source in step)
+    c->spec_align = cont + (int64_t) accepted + 1;
+    c->spec_held = accepted;
     // the gate: how many extra tokens a round brings, smoothed; a pass costs a bit more than a one-token step
     c->spec_gain = 0.6 * c->spec_gain + 0.4 * (double) accepted;
     if (++c->spec_rounds >= 3 && c->spec_gain < (hf ? kSpecGainHybrid : 0.7)) {
@@ -1387,9 +1424,23 @@ static int spec_round(EngineContext* c, int32_t& out_token) {
     return 1;
 }
 
+// Whether there is a guess to check at this token. Looking for one costs nothing next to a decode, so a text that does not
+// repeat keeps the pipelined path all along.
+static bool spec_ready(EngineContext* c) {
+    if (!spec_possible(c)) return false;
+    if (c->spec_cooldown > 0) return draft_possible(c);
+    std::vector<int32_t> draft;
+    int64_t cont = 0;
+    const HybridForward* hf = dynamic_cast<const HybridForward*>(c->gf);
+    const size_t longest = hf ? std::min<size_t>((size_t) c->spec_max_draft, hf->max_guess() - 1) : (size_t) c->spec_max_draft;
+    if (spec_draft(c->history, c->last_token, longest, c->spec_align, draft, cont)) { c->spec_dry = 0; return true; }
+    if (c->spec_align >= 0) ++c->spec_align;                 // a plain token: the source moves on with it
+    if (++c->spec_dry >= kSpecDryLimit) { c->spec_dry = 0; c->spec_align = -1; }
+    return draft_possible(c);
+}
+
 static bool tool_needs_host(const EngineContext* c) {
-    return rb_active(c) || !c->bias.empty() || c->json.constraining() || (c->tool.configured() && (c->tool.constraining() || c->tool.armed()))
-           || spec_possible(c);
+    return rb_active(c) || !c->bias.empty() || c->json.constraining() || (c->tool.configured() && (c->tool.constraining() || c->tool.armed()));
 }
 
 bool engine_score_tokens(desireeia_ctx* ctx, const int32_t* tokens, size_t n, size_t from,
@@ -1468,6 +1519,7 @@ bool engine_set_speculation(desireeia_ctx* ctx, int32_t max_draft) {
     drain_pipeline(c);
     c->spec_max_draft = max_draft;
     c->spec_cooldown = 0; c->spec_dry = 0; c->spec_rounds = 0; c->spec_gain = 1.5; c->spec_align = -1;
+    c->draft_cooldown = 0; c->draft_rounds = 0; c->draft_gain = 2.0; c->spec_held = 0;
     if (max_draft == 0) c->spec_out.clear();
     return true;
 }
@@ -1589,6 +1641,9 @@ static bool diffusion_predict(EngineContext* c, DenseForward* df, const int32_t*
     return true;
 }
 
+static bool spec_possible(const EngineContext* c);
+static bool draft_possible(const EngineContext* c);
+
 bool engine_predict(desireeia_ctx* ctx, const int32_t* tokens, size_t n_tokens, int32_t& out_token) {
     EngineContext* c = reinterpret_cast<EngineContext*>(ctx);
     if (!c) return false;
@@ -1665,6 +1720,11 @@ bool engine_predict(desireeia_ctx* ctx, const int32_t* tokens, size_t n_tokens, 
     c->has_session = true;
     c->pending.clear();
     c->spec_out.clear();
+    // The drafting block reads the prompt now: it is part of reading it, not of writing the answer.
+    if (spec_possible(c) && draft_possible(c)) {
+        std::vector<int32_t> first;
+        static_cast<HybridForward*>(c->gf)->draft(out_token, 1, first);
+    }
     return true;
 }
 
@@ -1790,9 +1850,11 @@ bool engine_next_token(desireeia_ctx* ctx, int32_t& out_token) {
     }
     if (DenseForward* df = dynamic_cast<DenseForward*>(c->gf); df && df->diffusion()) return false;   // block used up
     if (c->spec_cooldown > 0) { --c->spec_cooldown; if (c->spec_align >= 0) ++c->spec_align; }
+    if (c->draft_cooldown > 0) --c->draft_cooldown;
 
+    const bool guess = spec_ready(c);
 #ifdef DESIREEIA_CUDA_ENABLED
-    if (!tool_needs_host(c)) {
+    if (!guess && !tool_needs_host(c)) {
         const int r = next_token_pipelined(c, out_token);
         if (r == 1) {
             tool_accept(c, out_token);
@@ -1807,7 +1869,7 @@ bool engine_next_token(desireeia_ctx* ctx, int32_t& out_token) {
         drain_pipeline(c);
     }
 #endif
-    if (spec_possible(c)) {
+    if (guess) {
         const int r = spec_round(c, out_token);
         if (r >= 0) return r == 1;
     }

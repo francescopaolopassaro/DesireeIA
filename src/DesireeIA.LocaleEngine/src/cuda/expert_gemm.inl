@@ -180,7 +180,7 @@ __device__ __forceinline__ uint32_t eu_load4(const unsigned char* p) {     // 2-
 // silu(gate) * up / kGatedScale in FP16, the input of the third product: neither of the two goes through memory.
 // Without `scale`, the input was made that way.
 template <int FMT, int M, bool Gated = false>
-__global__ void __launch_bounds__(kEuThreads, M < kEuMany && eu_split<FMT, M>() ? 2 : 1) eu_gemm_kernel(const ExTile* __restrict__ tiles, size_t off0, size_t off1, const __half* __restrict__ A,
+__global__ void __launch_bounds__(kEuThreads, (M < kEuMany && eu_split<FMT, M>() ? 2 : 1)) eu_gemm_kernel(const ExTile* __restrict__ tiles, size_t off0, size_t off1, const __half* __restrict__ A,
                                                        const float* __restrict__ scale, const uint32_t* __restrict__ who, float* __restrict__ y0,
                                                        float* __restrict__ y1, uint32_t turn, uint32_t k, uint32_t rows, bool halves) {
     // halves: y0 and y1 are FP16. What reads them next is FP16 as well, and the memory bus has half the work.

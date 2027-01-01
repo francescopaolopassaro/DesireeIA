@@ -424,10 +424,11 @@ dependencies = [
 
 [[package]]
 name = "desireeia"
-version = "0.5.1"
+version = "0.5.3"
 dependencies = [
  "desireeia-native-linux-arm64",
  "desireeia-native-linux-x64",
+ "desireeia-native-linux-x64-hip",
  "desireeia-native-win-x64",
  "libloading",
  "serde",
@@ -436,19 +437,23 @@ dependencies = [
 
 [[package]]
 name = "desireeia-native-linux-arm64"
-version = "0.5.1"
+version = "0.5.3"
 
 [[package]]
 name = "desireeia-native-linux-x64"
-version = "0.5.1"
+version = "0.5.3"
+
+[[package]]
+name = "desireeia-native-linux-x64-hip"
+version = "0.5.3"
 
 [[package]]
 name = "desireeia-native-win-x64"
-version = "0.5.1"
+version = "0.5.3"
 
 [[package]]
 name = "desireeia-server"
-version = "0.6.1"
+version = "0.6.3"
 dependencies = [
  "axum",
  "axum-server",

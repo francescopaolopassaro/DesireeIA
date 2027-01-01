@@ -39,6 +39,28 @@ private:
     uint64_t size_ = 0;
 };
 
+// Large pieces of a file copied into memory by several threads at once. One thread asking for one block at a time leaves
+// most of an SSD's speed unused, and is slow also when the file is already in the system's cache.
+class FileReader {
+public:
+    static std::shared_ptr<FileReader> open(const std::string& path); // null on failure
+    ~FileReader();
+    FileReader(const FileReader&) = delete;
+    FileReader& operator=(const FileReader&) = delete;
+
+    // False unless every byte was read. Safe to call from several threads.
+    bool read(uint64_t offset, void* to, size_t bytes) const;
+
+private:
+    FileReader() = default;
+    bool piece(uint64_t offset, uint8_t* to, size_t bytes) const;
+#ifdef _WIN32
+    void* file_ = nullptr;
+#else
+    int file_ = -1;
+#endif
+};
+
 // Thousands of small pieces scattered over a file much larger than memory, read straight from the disk with many
 // requests in flight: more than twice as fast as page faults, and nothing else is pushed out of memory. Windows only
 // (elsewhere the hint of FileMap::prefetch does the same), and only while this process has no mapping of the file,

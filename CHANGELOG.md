@@ -1,5 +1,36 @@
 # Changelog
 
+## `DesireeIA` 0.5.3 · engine 0.5.3 (ABI 6)
+
+- Qwen4, with speculation on: when the text does not repeat, the guesses come from the drafting block (MTP) the model file carries.
+  Every guess is checked by the whole model before it is kept. Writing on a 6 GB laptop GPU (Qwen4 35B-A3B UD-IQ3_XXS):
+  57 tok/s instead of 45 after a 512-token prompt, 51 instead of 42 after 2,048. How much it gains depends on the text.
+- Less video memory is read to choose the words when guesses are checked, and the CPU computes the experts of two tokens together.
+- When video memory runs out while a recorded pass is being prepared, the engine makes room and tries again instead of stopping.
+- AMD GPUs on Linux x64: the packages carry a second engine built with ROCm 7 for RDNA2 and newer (Radeon RX 6000, 7000, 9000, Ryzen and
+  Ryzen AI graphics). Python, .NET and Rust load it only on a machine with such a GPU and no NVIDIA card; without the ROCm runtime they
+  use the CPU as before. `DESIREEIA_AMD=0` turns it off. Not measured on an AMD card yet.
+
+## `desireeia-server` 0.6.3 (npm, crates.io) · engine 0.5.3
+
+- Engine 0.5.3. Speculation was already on by default, so Qwen4 uses the new drafts without any setting.
+- Linux x64: on a machine with a supported AMD GPU and the ROCm 7 runtime, the server uses it.
+
+## `DesireeIA` 0.5.2 · engine 0.5.2 (ABI 6)
+
+- Loading from disk about three times faster: the weights are read in pieces by several threads. A 2.5 GB model is ready
+  in under 3 seconds instead of 10 (NVMe disk, RTX 1000 Ada laptop).
+- Speculation from the text itself now works also with a temperature: every token is drawn from the model's distribution
+  as usual, and a guess is kept only when the draw equals it. Copying text at temperature 0.7: 59 → 87 tok/s
+  (Qwen3 4B); on text that does not repeat it costs nothing, because the fast path stays on until there is a guess.
+- Weights in Q1_0, Q2_0, TQ1_0, TQ2_0, MXFP4, IQ1_S, IQ1_M and Q8_1 are rewritten while loading in a format the GPU and
+  the CPU have a kernel for, with the same values (IQ1_S: same but for the rounding of one scale). NVFP4, and on a GPU
+  F16, BF16 and F32, are rounded to 8 bits; `DESIREEIA_KEEP_FLOAT=1` keeps 16 and 32-bit weights as they are.
+
+## `desireeia-server` 0.6.2 (npm, crates.io) · engine 0.5.2
+
+- Engine 0.5.2. Speculation is on by default (`--speculation 15`; 0 turns it off).
+
 ## `desireeia-server` 0.6.1 (npm, crates.io) · engine 0.5.1
 
 - Fixed: installed as a Windows service, the server did not start again after an update, a restart asked through

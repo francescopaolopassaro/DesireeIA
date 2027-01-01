@@ -128,7 +128,7 @@ impl Default for Settings {
             log_level: "info".into(),
             max_upload_mb: 100 * 1024,
             max_request_mb: 32,
-            speculation: 0,
+            speculation: 15,
             search_url: String::new(),
             data_dir: None,
             config_path: None,

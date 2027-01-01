@@ -854,6 +854,19 @@ int i8_gemm(I8Src src, const uint8_t* data, size_t rows, size_t cols,
 constexpr size_t kI8MinTokens = 4;
 } // namespace
 
+bool matmul_iq_rows2(int qtype, const uint8_t* data, size_t r0, size_t r1, size_t cols, const int8_t* const* xq, const float* const* xs, float* const* y) {
+    const IqDots dots = iq_dots2(qtype);
+    if (!dots) return false;
+    const size_t row_bytes = desireeia_row_size(qtype, (int64_t) cols);
+    for (size_t r = r0; r < r1; ++r) {
+        float v[2];
+        dots(data + r * row_bytes, cols, xq, xs, v);
+        y[0][r - r0] = v[0];
+        y[1][r - r0] = v[1];
+    }
+    return true;
+}
+
 void matmul_iq_rows(int qtype, const uint8_t* data, size_t r0, size_t r1, size_t cols, const int8_t* xq, const float* xs, float* y) {
     const size_t row_bytes = desireeia_row_size(qtype, (int64_t) cols);
     if (const IqDot dot = iq_dot(qtype)) {

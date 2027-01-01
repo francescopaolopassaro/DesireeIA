@@ -1,5 +1,5 @@
 # DesireeIA
-![Version 0.5.1](https://img.shields.io/badge/version-v0.5.1-blue)
+![Version 0.5.3](https://img.shields.io/badge/version-v0.5.3-blue)
 [![Status](https://img.shields.io/badge/status-stable-brightgreen.svg)](#)
 
 > **DesireeIA 0.5.0 — Qwen4 35B on a 6 GB laptop GPU.** New architectures (several verified on synthetic models only),
@@ -10,7 +10,7 @@
 >   session KV reuse, speculative decoding from the text.
 > - **Decision models**: Laya, English and multilingual, typed answers with a probability
 >   for every option, on the GPU or the CPU.
-> - **Platforms**: win-x64 (CPU + CUDA), linux-x64 (CPU + CUDA) and linux-arm64 (CPU) native libraries in this package.
+> - **Platforms**: win-x64 (CPU + CUDA), linux-x64 (CPU + CUDA + ROCm) and linux-arm64 (CPU) native libraries in this package.
 >
 > Full notes: [CHANGELOG.md](https://github.com/francescopaolopassaro/DesireeIA/blob/main/CHANGELOG.md).
 
@@ -18,7 +18,7 @@
 
 A local large language model inference engine for the .NET ecosystem: a native C++17 core exposed through a stable C ABI, with an idiomatic .NET wrapper on top.
 <img src="https://raw.githubusercontent.com/francescopaolopassaro/DesireeIA/main/images/DesireeIA.jpg" />
-> **0.5.1** fixes a severe slowdown on Linux (free memory was under-reported); same API. The packages run on **NVIDIA GPUs (CUDA) or on the CPU**.
+> **0.5.3** writes faster with Qwen4 on a small GPU when speculation is on: the model drafts its own next words (57 tok/s instead of 45 after a 512-token prompt, 51 instead of 42 after 2,048, on a 6 GB laptop GPU); same API. The packages run on **NVIDIA GPUs (CUDA), on Radeon and Ryzen AI graphics on Linux (ROCm), or on the CPU**, and pick the right one by themselves.
 
 ## 🖥️ DesireeIA server: install and start
 
@@ -93,6 +93,12 @@ from one run to the next.
 The engine is inside every package: nothing to compile, no CUDA Toolkit to install. An NVIDIA GPU is found and used by itself on Windows
 and Linux x64 (it needs a driver supporting CUDA 13); without one, the CPU is used.
 
+**AMD graphics, Linux x64.** Radeon RX 6000, 7000 and 9000 and the graphics of recent Ryzen processors, Ryzen AI included (RDNA2 or newer:
+gfx1030-1036, gfx1100-1103, gfx1150-1153, gfx1200-1201), with the ROCm 7 runtime installed and the user in the `render` group. The
+choice is automatic and follows the hardware: an NVIDIA card uses CUDA; otherwise a supported AMD GPU uses ROCm; otherwise, or when the ROCm
+runtime is missing, the CPU is used. `DESIREEIA_AMD=0` turns ROCm off. The ROCm engine is new in 0.5.3: it is built and checked without an AMD
+card, and there are no measurements on one yet. The NPU of Ryzen AI is not used.
+
 | For | Download | Where | Needs |
 |---|---|---|---|
 | .NET | `dotnet add package DesireeIA` | [NuGet](https://www.nuget.org/packages/DesireeIA) | .NET 10 |
@@ -106,7 +112,7 @@ for Rust, `cargo add desireeia@0.5`.
 | Engine in the packages | GPU |
 |---|---|
 | Windows x64 | CUDA |
-| Linux x64 (glibc 2.35 or newer) | CUDA |
+| Linux x64 (glibc 2.35 or newer) | CUDA, ROCm |
 | Linux ARM64 | CPU only |
 | macOS | not included: [build it from source](#building) |
 
@@ -889,7 +895,7 @@ ground, not a difference.
 
 ## Measured performance
 
-Measured with DesireeIA **0.5.0** on 27 December 2026 on a deliberately **modest business laptop**: Intel Core Ultra 7 155H (16 cores,
+Measured with DesireeIA **0.5.0** on 27 December 2026 (the RustingStrata tables: **0.5.2**, 31 December, and **0.5.3**, 1 January 2027) on a deliberately **modest business laptop**: Intel Core Ultra 7 155H (16 cores,
 hybrid P/E), **NVIDIA RTX 1000 Ada Laptop GPU with 6 GB** (20 SMs), 32 GB RAM, Windows 11. Laptop thermals make repeated runs vary by
 roughly ±10%. GPUs with more SMs scale up accordingly. Qwen4 35B has its own tables above.
 
@@ -944,6 +950,37 @@ DesireeIA was ahead in both. "After 2,048 tokens" means with that much context a
 OLMoE, every expert on the GPU: from the start, three alternated runs of 160 tokens (`llama-bench -p 0 -n 160`); after 2,048 tokens, our run
 against llama.cpp's best from an earlier session. The table lists the tests
 where DesireeIA is ahead.
+
+**DesireeIA vs RustingStrata on the same laptop** — same GGUF file, whole model on the GPU, one engine after the other, 128 tokens written
+after each prompt. Tokens per second.
+
+| Model | Test | DesireeIA 0.5.2 | RustingStrata 1.9.5 | DesireeIA faster by |
+|---|---|---:|---:|---:|
+| Qwen3 4B Q4_K_M | Prefill 512 | **2519** | 1423 | **+77%** |
+| Qwen3 4B Q4_K_M | Prefill 2048 | **2563** | 1503 | **+71%** |
+| Qwen3 4B Q4_K_M | Generation, after 512 tokens | **60.0** | 45.4 | **+32%** |
+| Qwen3 4B Q4_K_M | Generation, after 2,048 tokens | **54.2** | 46.7 | **+16%** |
+
+Measured on 31 December 2026. RustingStrata: the figure its own `bench` command reports for 3 runs (`--backend cuda
+--mtp 0 --ctx 4096`), built from source, default settings, without its optional `calibrate` step. DesireeIA: median of 8 runs on random
+prompts through the Python package; for writing, only the 4 or 5 runs whose reply did not end early. One model on one machine: other
+models and hardware can give different results. RustingStrata is an independent project, not connected with DesireeIA.
+
+**With experts that do not fit on the GPU, and drafting on** — Qwen4 35B-A3B UD-IQ3_XXS, 6 GB of video memory, both engines drafting with the
+model's own MTP block, same text, 128 tokens written after each prompt. Mean tokens per second, lowest and highest run in brackets.
+
+| Test | DesireeIA 0.5.3 | RustingStrata 1.9.5 | DesireeIA faster by |
+|---|---:|---:|---:|
+| Prefill 512 | **721** (695-735) | 493 (452-514) | **+46%** |
+| Prefill 2048 | **1083** (1040-1112) | 844 (759-907) | **+28%** |
+| Generation, after 512 tokens | **57.2** (52.0-60.2) | 46.1 (41.7-49.1) | **+24%** |
+| Generation, after 2,048 tokens | **50.9** (46.1-53.7) | 49.3 (47.0-50.8) | **+3%** |
+
+DesireeIA 0.5.3: 1 January 2027, three series of 3 runs through the Python package with
+`set_speculation(15)`; drafting is off unless you ask for it, and without it the same build writes 45.1 and 42.0 tokens per second.
+RustingStrata: one series of 3 runs of its own `bench`, 31 December 2026, after its `calibrate` step, which chose one draft per step. After
+2,048 tokens the single runs of the two engines overlap, so read that +3% as level or slightly ahead. How much drafting gains depends on the
+text: this one is a page of RustingStrata's documentation, and we also used it while tuning DesireeIA.
 
 **Mixture-of-Experts models that do not fit on the GPU** — OLMoE 1B-7B Q4_K_M with only 1.8 GB of VRAM for its experts, the rest in RAM
 (`DESIREEIA_EXPERT_VRAM_MB=1800`), writing new text, 160 tokens, greedy, median of five starts on the same laptop:
@@ -1002,6 +1039,7 @@ inside your program:
 |---|---|---|
 | Windows x64 | [`desireeia-native-win-x64`](https://crates.io/crates/desireeia-native-win-x64) | CUDA |
 | Linux x64 | [`desireeia-native-linux-x64`](https://crates.io/crates/desireeia-native-linux-x64) | CUDA |
+| Linux x64, AMD GPUs | [`desireeia-native-linux-x64-hip`](https://crates.io/crates/desireeia-native-linux-x64-hip) | ROCm |
 | Linux ARM64 | [`desireeia-native-linux-arm64`](https://crates.io/crates/desireeia-native-linux-arm64) | CPU only |
 
 To use an engine you built yourself (or on macOS), leave the bundled one out and say where the library is:

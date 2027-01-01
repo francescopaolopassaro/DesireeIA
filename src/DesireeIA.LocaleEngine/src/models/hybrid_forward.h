@@ -55,6 +55,10 @@ public:
     size_t max_guess() const;
     bool guess(ModelReader& rd, const int32_t* tokens, size_t n, uint32_t wanted, std::vector<HyBest>& best, std::vector<float>& all_logits);
     bool keep(size_t n);
+    // Some models carry a block that guesses the tokens after the next. draft() asks it for up to `most` tokens after `last`,
+    // which is not in the cache yet, and stops where the block is not sure. Only worth something when guess() then checks them.
+    bool can_draft() const { return dev_ && drafter_; }
+    size_t draft(int32_t last, size_t most, std::vector<int32_t>& out);
 
 private:
     bool guessing_ = false;
@@ -98,6 +102,14 @@ private:
         std::vector<float> q_norm, k_norm;
         std::vector<float> key_cache, value_cache; // [positions, kv_heads * head_dim]
     };
+
+    struct Drafter {
+        Layer layer;
+        MatVec join;                                    // [n_embd, 2 * n_embd]: the token that follows, then a stream
+        std::vector<float> token_norm, stream_norm;
+        Mix head;
+    };
+    std::unique_ptr<Drafter> drafter_;
 
     static constexpr size_t kCheckpoints = 4;
     struct Checkpoint {

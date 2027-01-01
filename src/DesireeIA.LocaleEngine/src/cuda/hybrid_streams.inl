@@ -18,6 +18,30 @@ __global__ void hs_norm_kernel(const float* __restrict__ x, const float* __restr
     const float m = rsqrtf(g4_block_sum(ss, sh) / (float) e + eps);
     for (uint32_t i = threadIdx.x; i < e; i += blockDim.x) out[at + i] = x[at + i] * m * w[wat + i];
 }
+// Which finished blocks of positions each token reads: the `keep` with the best scores, lower numbers first on ties; the others stay
+// as they are, to be read. Grid: blocks / 256, tokens.
+__global__ void hs_keep_kernel(const float* __restrict__ scores, uint32_t total, uint32_t past, uint32_t pool, uint32_t keep,
+                               uint8_t* __restrict__ mask, uint32_t stride) {
+    const uint32_t t = blockIdx.y, b = blockIdx.x * 256 + threadIdx.x, blocks = (past + t + 1) / pool;
+    if (b >= stride) return;
+    bool read = true;
+    if (b < blocks && blocks > keep) {
+        const float* row = scores + (size_t) t * total;
+        const float mine = row[b];
+        uint32_t before = 0;
+        for (uint32_t a = 0; a < blocks; ++a) before += row[a] > mine || (row[a] == mine && a < b);
+        read = before < keep;
+    }
+    mask[(size_t) t * stride + b] = read;
+}
+// What the drafting block reads, a row per token and stream: the token that follows, then the stream.
+__global__ void hs_pair_kernel(const float* __restrict__ token, const float* __restrict__ stream, float* __restrict__ out, uint32_t e,
+                               uint32_t streams, size_t cells) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cells) return;
+    const size_t row = i / (2 * (size_t) e), at = i % (2 * (size_t) e);
+    out[i] = at < e ? token[row / streams * e + at] : stream[row * e + at - e];
+}
 // both: [token][rank + streams] or [token][rank] with the stream weights apart in `inject`.
 __global__ void hs_low_kernel(const float* __restrict__ both, const float* __restrict__ inject, uint32_t rank, uint32_t streams,
                               uint32_t n, float* __restrict__ low, float* __restrict__ share) {
@@ -121,41 +145,57 @@ __global__ void hs_pool_kernel(const float* __restrict__ raw, const float* __res
         pooled[b * d + i] = r;
     }
 }
-// score[token][block] = sum over the index heads of max(0, query . key). grid = (tokens, blocks / 64).
-__global__ void hs_score_kernel(const float* __restrict__ q, const float* __restrict__ norm, const float* __restrict__ freq,
+// score[token][block] = sum over the index heads of max(0, query . key). A warp per cached block; grid = (tokens, blocks / 8).
+__global__ void __launch_bounds__(256) hs_score_kernel(const float* __restrict__ q, const float* __restrict__ norm, const float* __restrict__ freq,
                                 const float* __restrict__ pooled, uint32_t pos0, uint32_t heads, uint32_t blocks, int d, int half,
                                 float eps, float* __restrict__ scores) {
-    __shared__ float Q[16 * 256];
-    const uint32_t t = blockIdx.x;
-    for (uint32_t h = threadIdx.x; h < heads; h += blockDim.x) {
-        const float* x = q + ((size_t) t * heads + h) * d;
+    __shared__ float Q[16 * 256], scale[16];
+    const uint32_t t = blockIdx.x, lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const float* const x = q + (size_t) t * heads * d;
+    auto over_lanes = [](float v) {
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        return v;
+    };
+    for (uint32_t h = warp; h < heads; h += 8) {
         float ss = 0.0f;
-        for (int i = 0; i < d; ++i) ss += x[i] * x[i];
-        const float m = rsqrtf(ss / (float) d + eps);
-        for (int i = 0; i < d; ++i) {
-            float r = x[i] * m * norm[i];
-            if (i < 2 * half) {
-                const int o = i < half ? i + half : i - half;
-                float sn, cs;
-                sincosf((float) (pos0 + t) * freq[i % half], &sn, &cs);
-                const float other = x[o] * m * norm[o];
-                r = i < half ? r * cs - other * sn : r * cs + other * sn;
-            }
-            Q[h * d + i] = r;
-        }
+        for (int i = (int) lane; i < d; i += 32) ss += x[h * d + i] * x[h * d + i];
+        ss = over_lanes(ss);
+        if (lane == 0) scale[h] = rsqrtf(ss / (float) d + eps);
     }
     __syncthreads();
-    for (uint32_t b = blockIdx.y * blockDim.x + threadIdx.x; b < blocks; b += gridDim.y * blockDim.x) {
+    for (uint32_t at = threadIdx.x; at < heads * d; at += 256) {
+        const uint32_t h = at / d;
+        const int i = (int) (at % d);
+        float r = x[at] * scale[h] * norm[i];
+        if (i < 2 * half) {
+            const int o = i < half ? i + half : i - half;
+            float sn, cs;
+            sincosf((float) (pos0 + t) * freq[i % half], &sn, &cs);
+            const float other = x[h * d + o] * scale[h] * norm[o];
+            r = i < half ? r * cs - other * sn : r * cs + other * sn;
+        }
+        Q[at] = r;
+    }
+    __syncthreads();
+    for (uint32_t b = blockIdx.y * 8 + warp; b < blocks; b += gridDim.y * 8) {
         float total = 0.0f;
         for (uint32_t h = 0; h < heads; ++h) {
             float dot = 0.0f;
-            for (int i = 0; i < d; ++i) dot += Q[h * d + i] * pooled[(size_t) b * d + i];
+            for (int i = (int) lane; i < d; i += 32) dot += Q[h * d + i] * pooled[(size_t) b * d + i];
+            dot = over_lanes(dot);
             if (dot > 0.0f) total += dot;
         }
-        scores[(size_t) t * blocks + b] = total;
+        if (lane == 0) scores[(size_t) t * blocks + b] = total;
     }
 }
 
+// Holds the stream until the host has written `turn` into said[0]. A host that never does is given up after about a second, well
+// before the system resets a device that looks stuck, and said[1] tells.
+__global__ void hs_wait_kernel(volatile uint32_t* said, uint32_t turn) {
+    for (uint32_t i = 0; i < 700000u; ++i) if (said[0] == turn) return;
+    said[1] = 1;
+}
 __global__ void hs_open_kernel(float* __restrict__ y, const float* __restrict__ gate, uint32_t e, size_t cells) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < cells) y[i] *= hy_sigmoid(gate[i / e]);
@@ -434,6 +474,125 @@ __global__ void __launch_bounds__(256) hs_tile_kernel(HsTiles g, uint32_t mats, 
 
 struct HyMulti : HyDev {
     HyDevMix head_mix;
+    uint32_t stack = 0;                               // layers of the model proper: a drafting block may follow them
+    // The drafting block has a cache of its own, whose first position is `base` of the text: it only needs the latest part of it.
+    // `rows` are the streams the model left at the latest positions, [from, from + count); those before `done` have been read.
+    struct Drafter {
+        float* rows = nullptr;
+        size_t from = 0, count = 0, base = 0, done = 0, last = 0;
+        HyMat join;
+        float *token_norm = nullptr, *stream_norm = nullptr;
+        HyDevMix head;
+    } drafter;
+    bool drafting = false;
+    static constexpr size_t kDraftTail = 1024, kDraftRows = kDraftTail + 256;   // of a long block the positions kept, and the room for them
+    // The text goes on differently from position p. What was read at p - 1 included the token at p.
+    void draft_cut(size_t p) {
+        Drafter& d = drafter;
+        d.count = p > d.from ? std::min(d.count, p - d.from) : 0;
+        d.done = std::min(d.done, p ? p - 1 : 0);
+        if (d.done < d.base) d.base = d.done;
+    }
+    void draft_keep(size_t n, size_t past, cudaStream_t s) {
+        Drafter& d = drafter;
+        if (!d.rows) return;
+        if (past < d.from + d.count || past < d.done) draft_cut(past);
+        const size_t skip = n > kDraftRows ? n - kDraftRows : 0;
+        if (skip || past != d.from + d.count) d.count = 0;
+        n -= skip;
+        if (!d.count) d.from = past + skip;
+        if (d.count + n > kDraftRows) {               // the oldest go
+            const size_t stay = std::min(d.count / 2, kDraftRows - n);
+            cudaMemcpyAsync(d.rows, d.rows + (d.count - stay) * flat(), stay * flat() * sizeof(float), cudaMemcpyDeviceToDevice, s);
+            d.from += d.count - stay;
+            d.count = stay;
+        }
+        cudaMemcpyAsync(d.rows + d.count * flat(), streams + skip * flat(), n * flat() * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        d.count += n;
+    }
+    size_t draft_from(size_t past) {
+        Drafter& d = drafter;
+        if (!d.rows || !past) return past;
+        draft_cut(past);
+        if (!d.count || d.from + d.count != past) return past;
+        if (d.done < d.from || d.done <= d.base) d.base = d.done = d.from;
+        return d.done;
+    }
+    // The guess is looked for among the first `words` tokens of the vocabulary; 0: among all.
+    bool draft(const float* x_in, size_t n, size_t at, bool chained, uint32_t words, int32_t& token, float& sure) {
+        Drafter& d = drafter;
+        slot_use(0);
+        cudaStream_t s = scratch_stream();
+        const size_t e = c.n_embd;
+        if (!d.rows || !n || at < d.base || !reserve(n) || !reserve_kv(at + n + 1, at + n, s)) return false;
+        if (!few_ready() || (!best && !claim_memory(&best, (kBestTops + kBestCells) * 4)) ||
+            (!best_host && cudaHostAlloc((void**) &best_host, kBestCells * 4, cudaHostAllocDefault) != cudaSuccess)) return false;
+        constexpr uint32_t kWanted = 8;
+        const uint32_t vars[2] = {(uint32_t) (at - d.base), kWanted};
+        cudaMemcpyAsync(at_pos, vars, sizeof(vars), cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(x, x_in, n * e * sizeof(float), cudaMemcpyHostToDevice, s);
+        const float* const from = chained ? streams + d.last * flat() : d.rows + (at - d.from) * flat();
+        // The pairs take twice the room of the streams: in slices, or they would run over the experts that w1 holds past kLendFrom.
+        constexpr size_t kSlice = 128;
+        static_assert(2 * kSlice <= kLendFrom, "the pairs of a slice must stay clear of the experts");
+        for (size_t t = 0; t < n; t += kSlice) {
+            const size_t now = std::min(kSlice, n - t), rows_n = now * c.streams;
+            hs_norm_kernel<<<(unsigned) rows_n, 256, 0, s>>>(from + t * flat(), d.stream_norm, normed, (uint32_t) e, c.streams, c.eps);
+            rms_norm_kernel<<<(unsigned) now, 256, 256 * sizeof(float), s>>>(x + t * e, d.token_norm, h, (uint32_t) e, c.eps);
+            hs_pair_kernel<<<hy_grid(rows_n * 2 * e), 256, 0, s>>>(h, normed, w1, (uint32_t) e, c.streams, rows_n * 2 * e);
+            input();
+            if (!mm(d.join, w1, rows_n, streams + t * flat(), s)) return false;
+        }
+        drafting = true;
+        bool ok = layers_and_head(n, at - d.base, false, nullptr, s);
+        drafting = false;
+        d.last = n - 1;
+        ok = ok && mix(d.head, streams + d.last * flat(), 1, false, s);
+        if (!ok) return false;
+        const uint32_t* got_ids = nullptr;
+        const float* got = nullptr;
+        uint32_t found = 0;
+        quantize_q8_0_kernel<<<head.cols / 32, 32, 0, s>>>(h, head.cols, xq, xs, xsum);
+        quantized = true;
+        HyMat part = head;
+        if (words && words < head.rows) part.rows = words;
+        if (head_bits) {
+            short_head(s, part.rows);
+            cudaMemcpyAsync(&found, work, sizeof(found), cudaMemcpyDeviceToHost, s);
+            if (cudaStreamSynchronize(s) != cudaSuccess) return false;
+            if (found >= kWanted && found <= kHyCandidates) {
+                cudaMemcpyAsync(host_ids.data(), ids, found * 4, cudaMemcpyDeviceToHost, s);
+                cudaMemcpyAsync(host_values.data(), values, found * 4, cudaMemcpyDeviceToHost, s);
+                if (cudaStreamSynchronize(s) != cudaSuccess) return false;
+            }
+            got_ids = host_ids.data();
+            got = host_values.data();
+        }
+        if (!head_bits || found < kWanted || found > kHyCandidates) {   // no useful bound this time: the whole product, on the same input
+            if (!mm(part, h, 1, logits_few, s)) return false;
+            best_wanted = kWanted;
+            best_few(1, s, part.rows);
+            best_wanted = 0;
+            if (cudaStreamSynchronize(s) != cudaSuccess) return false;
+            found = best_host[0];
+            got_ids = best_host + kHyGuess * (kHyBins + 1);
+            got = reinterpret_cast<const float*>(got_ids + kHyGuess * kHyBest);
+            if (found > kHyBest) found = 0;
+        }
+        input();
+        if (cudaGetLastError() != cudaSuccess) return false;
+        if (!chained) d.done = at + n;
+        token = -1;
+        sure = 0.0f;
+        if (!found) return true;                      // nothing stands out
+        uint32_t top = 0;
+        for (uint32_t i = 1; i < found; ++i) if (got[i] > got[top] || (got[i] == got[top] && got_ids[i] < got_ids[top])) top = i;
+        float all = 0.0f;
+        for (uint32_t i = 0; i < found; ++i) all += std::exp(got[i] - got[top]);
+        token = (int32_t) got_ids[top];
+        sure = 1.0f / all;
+        return true;
+    }
     HyExpertHost* host = nullptr;
     const float* embedded_in = nullptr;               // n-gram rows of the block, host memory
     std::function<void()> embedded_later;             // waits for them, when they are still being read
@@ -508,6 +667,7 @@ struct HyMulti : HyDev {
         cudaDeviceSynchronize();
         close_lander();
         if (here_at) cudaFreeHost(here_at);
+        if (said) cudaFreeHost((void*) said);
         drop_graph();
         free_wide();
         for (Pool& p : pools) if (p.base) cudaFree(p.base);
@@ -676,8 +836,14 @@ struct HyMulti : HyDev {
             return true;
         };
         if (!grow(&score_dev, score_cap, cells * 4) || !grow(&mask_dev, mask_cap, n * stride)) return false;
-        hs_score_kernel<<<dim3((unsigned) n, (total + 255) / 256), 256, 0, s>>>(w1, l.index_q_norm, freq, l.index_pooled, (uint32_t) past,
+        hs_score_kernel<<<dim3((unsigned) n, std::min<unsigned>((total + 7) / 8, 128)), 256, 0, s>>>(w1, l.index_q_norm, freq, l.index_pooled, (uint32_t) past,
                                                                                c.idx_heads, total, (int) id, (int) half, c.eps, score_dev);
+        if (few(n) && total <= 16384) {                // no reason to wait for the host
+            hs_keep_kernel<<<dim3((unsigned) ((stride + 255) / 256), (unsigned) n), 256, 0, s>>>(score_dev, total, (uint32_t) past, pool, keep, mask_dev, (uint32_t) stride);
+            mask = mask_dev;
+            mask_stride = (uint32_t) stride;
+            return true;
+        }
         scores.resize(cells);
         cudaMemcpyAsync(scores.data(), score_dev, cells * sizeof(float), cudaMemcpyDeviceToHost, s);
         if (cudaStreamSynchronize(s) != cudaSuccess) return false;
@@ -857,7 +1023,7 @@ struct HyMulti : HyDev {
     size_t guess_n = 0;
     std::vector<uint32_t> met;                         // per layer: tokens behind its drift
     bool foresees(uint32_t il, size_t n) const {
-        return host_next && n > 1 && few(n) && il + 1 < layers.size() && layers[il + 1].m.router.w && !layers[il + 1].m.router_bias;
+        return host_next && !chooses_here(n) && n > 1 && few(n) && il + 1 < stack && layers[il + 1].m.router.w && !layers[il + 1].m.router_bias;
     }
     std::vector<float> trips;
     static double weight_bytes(const HyMat& m) {
@@ -1176,9 +1342,9 @@ struct HyMulti : HyDev {
         owned.push_back(chosen_weight);
         return cudaMemcpy(where, at.data(), at.size() * sizeof(at[0]), cudaMemcpyHostToDevice) == cudaSuccess;
     }
-    // One token through the experts of chosen_tiles, added to y.
-    void chosen_experts(uint32_t il, const int8_t* iq, const float* is, const int32_t* isum, cudaStream_t s) {
-        const uint32_t e = c.n_embd, f = c.n_ff_expert, k = c.n_used;
+    // n tokens through the experts of chosen_tiles, added to y.
+    void chosen_experts(uint32_t il, const int8_t* iq, const float* is, const int32_t* isum, cudaStream_t s, uint32_t n = 1) {
+        const uint32_t e = c.n_embd, f = c.n_ff_expert, k = n * c.n_used;
         static const HsTiles none{};
         const Pool& p = pools[il];
         auto run = [&](int code, uint32_t mats, size_t a0, size_t a1, const int8_t* q, const float* qs, const int32_t* qsum, uint32_t cols, uint32_t rows,
@@ -1197,35 +1363,38 @@ struct HyMulti : HyDev {
         const size_t cells = (size_t) k * f;
         hy_silu_mul_quant_kernel<<<hy_grid(cells), 256, 0, s>>>(w2, w1, cells, xq, xs, xsum);
         run(p.code[2], 1, p.at[2], 0, xq, xs, xsum, f, e, w3, w3, true);
-        hs_sum_kernel<<<hy_grid(e), 256, 0, s>>>(w3, HsPairs{}, e, e, y, chosen_weight, k);
+        hs_sum_kernel<<<hy_grid(n * e), 256, 0, s>>>(w3, HsPairs{}, e, n * e, y, chosen_weight, c.n_used);
     }
-    void choose(uint32_t il, const uint8_t* const* at, cudaStream_t s) {
-        hs_route_kernel<<<1, 256, 0, s>>>(routes, layers[il].router_bias, at,
+    void choose(uint32_t il, const uint8_t* const* at, cudaStream_t s, uint32_t n = 1) {
+        hs_route_kernel<<<n, 256, 0, s>>>(routes, layers[il].router_bias, at,
                                           HsRule{c.n_expert, c.n_used, c.weight_scale != 0.0f ? c.weight_scale : 1.0f, c.raw_weights, c.sigmoid_router},
                                           chosen_tiles, chosen_weight);
     }
     // While some experts are elsewhere the device still chooses by itself among those it has, and starts on them without a word from
     // the host, which meanwhile sees to the others. `here` tells it where they are: pinned memory, brought up to date before each layer.
     const uint8_t** here_at = nullptr;                 // [layer][expert]
-    bool chooses_here(size_t n) const { return here_at && n == 1 && !all_here; }
+    static constexpr size_t kChooses = 8;              // tokens at the most: beyond, those that share an expert are better read together
+    bool chooses_here(size_t n) const { return here_at && n <= kChooses && !all_here; }
     void tell_where(uint32_t il) { for (uint32_t x = 0; x < c.n_expert; ++x) here_at[(size_t) il * c.n_expert + x] = resident(il, x); }
     bool open_choice() {
         if (all_here || layers.size() < 2 || c.n_expert > kHsRouted || c.n_used > 16 || c.n_ff_expert % 256 || c.n_embd % 256) return true;
         for (const Pool& p : pools)
             if (p.blob) for (int code : p.code) if (!ex_with_format(code, [](auto) {})) return true;
         if (!chosen_tiles) {
-            if (cudaMalloc((void**) &chosen_tiles, c.n_used * sizeof(HsTile)) != cudaSuccess) return false;
+            if (cudaMalloc((void**) &chosen_tiles, kChooses * c.n_used * sizeof(HsTile)) != cudaSuccess) return false;
             owned.push_back(chosen_tiles);
-            if (cudaMalloc((void**) &chosen_weight, c.n_used * sizeof(float)) != cudaSuccess) return false;
+            if (cudaMalloc((void**) &chosen_weight, kChooses * c.n_used * sizeof(float)) != cudaSuccess) return false;
             owned.push_back(chosen_weight);
         }
+        if (cudaHostAlloc((void**) &said, 2 * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess) return false;
+        said[0] = said[1] = 0;
         return cudaHostAlloc((void**) &here_at, layers.size() * c.n_expert * sizeof(uint8_t*), cudaHostAllocDefault) == cudaSuccess;
     }
     // One token through every layer, nothing asked of the host.
     bool whole_pass(cudaStream_t s, bool brief) {
         const uint32_t e = c.n_embd, k = c.n_used;
         cudaMemcpyAsync(streams, x, e * sizeof(float), cudaMemcpyDeviceToDevice, s);
-        for (uint32_t il = 0; il < layers.size(); ++il) {
+        for (uint32_t il = 0; il < stack; ++il) {
             HyDevLayer& l = layers[il];
             if (!mix(l.attn_mix, streams, 1, true, s, il > 0) || !attention(l, 1, 0, s) || !mix(l.ffn_mix, streams, 1, true, s, true)) return false;
             if (l.m.router.w) {
@@ -1255,7 +1424,11 @@ struct HyMulti : HyDev {
     }
     // Up to kHyGuess tokens an expert gets two or three of them, and the tiles of experts_many, made for 64, run almost empty.
     bool few(size_t n) const { return n <= kHyGuess && n * c.n_used <= (size_t) kHsPairs; }
-    bool experts_few(uint32_t il, size_t n, cudaStream_t s) {
+    // The host adds its experts to a pass the device already has in full: `next`, when given, launches the layer after this one
+    // while the CPU is still computing, behind a kernel that waits for the word.
+    volatile uint32_t* said = nullptr;
+    uint32_t turn = 0;
+    bool experts_few(uint32_t il, size_t n, cudaStream_t s, const std::function<bool()>& next = {}) {
         const uint32_t e = c.n_embd;
         if (cudaEventSynchronize(ready) != cudaSuccess) return false;
         const Pool& p = pools[il];
@@ -1340,7 +1513,7 @@ struct HyMulti : HyDev {
         std::stable_sort(miss, miss + stay, [](const Missing& a, const Missing& b) { return a.n < b.n; });
         float busy = 0.0f;
         for (int k = 0; k < stay; ++k) busy += (float) miss[k].n * host_token;
-        while (stay > 0 && passing < most && busy > (float) (passing + 1) * (n == 1 ? passage_one : passage_few)) {
+        while (stay > 0 && passing < most && busy > (float) (passing + 1) * (chooses_here(n) ? passage_one : passage_few)) {
             busy -= (float) miss[--stay].n * host_token;
             ++passing;
         }
@@ -1393,6 +1566,19 @@ struct HyMulti : HyDev {
             }, work.size());
             cudaEventRecord(ck.used, s);
             if (sent != groups) return false;
+        } else if (stay && next) {
+            bool launched = false;
+            const uint32_t mine = ++turn;
+            host->host_sum(il, host_x, jobs, (size_t) stay, host_y, [&](size_t) {
+                slot_use(0);
+                hs_wait_kernel<<<1, 1, 0, s>>>(said, mine);
+                hy_add_kernel<<<hy_grid(n * e), 256, 0, s>>>(y, host_y, n * e);
+                launched = next();
+                cudaStreamQuery(s);                    // some systems hold launches back until asked
+            }, 1);
+            std::atomic_thread_fence(std::memory_order_release);
+            said[0] = mine;
+            return launched && !said[1] && cudaGetLastError() == cudaSuccess;
         } else host->host_sum(il, host_x, jobs, (size_t) stay, host_y);
         if (stay) hy_add_kernel<<<hy_grid(n * e), 256, 0, s>>>(y, host_y, n * e);
         return cudaGetLastError() == cudaSuccess;
@@ -1404,7 +1590,7 @@ struct HyMulti : HyDev {
     // Measured on a Core Ultra 7 155H and PCIe 4.0 x8; measure_pace() scales them to the machine it finds.
     float host_token = 0.07f, passage = 0.22f;
     // The same for a few guessed tokens: few experts pass, so each waits for the bus, and they go in small groups.
-    // For a single one it nearly always costs more than it saves.
+    // For one to kChooses of them, the residents being computed already, it nearly always costs more than it saves.
     float passage_few = 0.22f, passage_one = 1.0f;
     size_t ahead_bytes = (size_t) 32 << 20;            // half of what the bus carries while the device gets to the next router: the guesses further down are mostly wrong
     static constexpr int kGroupFew = 4;
@@ -1715,7 +1901,14 @@ struct HyMulti : HyDev {
             cudaGraph_t graph = nullptr;
             if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
             const bool ok = fn(), ended = cudaStreamEndCapture(s, &graph) == cudaSuccess;
-            const bool made = ok && ended && cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess;
+            bool made = ok && ended;
+            while (made) {                             // it takes memory of its own: some experts make room for it
+                const auto rc = cudaGraphInstantiate(&exec, graph, 0);
+                if (rc == cudaSuccess) break;
+                exec = nullptr;
+                cudaGetLastError();
+                made = rc == cudaErrorMemoryAllocation && give_memory();
+            }
             if (graph) cudaGraphDestroy(graph);
             if (!made) { exec = nullptr; return false; }
         }
@@ -1723,33 +1916,48 @@ struct HyMulti : HyDev {
         return cudaGraphLaunch(exec, s) == cudaSuccess;
     }
 
+    // The kernel of the experts reads any of its formats for four inputs at a time.
+    bool mm_few(const HyMat& m, size_t n, float* out, cudaStream_t s) override {
+        if (m.format == 0 || m.rows % 32 || m.cols % 256) return false;
+        HsTiles g{};
+        const unsigned tiles_n = (unsigned) ((n + 3) / 4);
+        for (unsigned i = 0; i < tiles_n; ++i) {
+            g.at[i].w = static_cast<const uint8_t*>(m.w);
+            for (unsigned j = 0; j < 4; ++j) g.at[i].in[j] = g.at[i].out[j] = (uint8_t) (4 * i + j < n ? 4 * i + j : 255);
+        }
+        return ex_with_format(m.format, [&](auto fmt) {
+            hs_tile_kernel<decltype(fmt)::value><<<dim3(m.rows / 32, tiles_n), 256, 0, s>>>(g, 1, 0, 0, xq, xs, xsum, m.cols, m.rows, out, out, nullptr, false);
+        });
+    }
     bool few_ready() override { return logits_few || claim_memory(&logits_few, (size_t) kHyGuess * c.n_vocab * sizeof(float)); }
     bool layers_and_head(size_t n, size_t past, bool all, float* logits_out, cudaStream_t s, bool brief = false) override {
         const size_t e = c.n_embd;
-        if (all_here && n == 1 && !all && !logits_out) return whole_pass(s, brief);
+        if (all_here && n == 1 && !all && !logits_out && !drafting) return whole_pass(s, brief);
         const QuietCore quiet(n > kHyGuess);
         // With every expert in place nothing else is going to need the memory that is left.
         struct KeepMore { size_t was = g_tc_keep_free; explicit KeepMore(bool on) { if (on) g_tc_keep_free = (size_t) 256 << 20; } ~KeepMore() { g_tc_keep_free = was; } } keep_more(c.plain && all_here);
         feed_next = feed_only = false;
         if (!few(n) && !all_landed(s)) return false;
         lend(n <= kLendFrom);
-        block_past = past;
+        block_past = drafting ? drafter.base + past : past;
         soon.count = 0;
         auto take_embedded = [&] { cudaMemcpyAsync(embedded, embedded_in, n * c.ngram_cols * sizeof(float), cudaMemcpyHostToDevice, s); };
-        if (c.ngram && !embedded_later) take_embedded();
-        hs_spread_kernel<<<hy_grid(n * flat()), 256, 0, s>>>(x, streams, (uint32_t) e, c.streams, n * flat());
+        if (c.ngram && !embedded_later && !drafting) take_embedded();
+        if (!drafting) hs_spread_kernel<<<hy_grid(n * flat()), 256, 0, s>>>(x, streams, (uint32_t) e, c.streams, n * flat());
         const bool recorded = n == 1 || (n <= kHyGuess && !copy);
         std::vector<Pieces>& mine = pieces[recorded ? 2 * (n - 1) + (noting ? 1 : 0) : 0];
         if (mine.size() < layers.size()) mine.resize(layers.size());
-        // Past the cache of the last layer only the row the logits come from is worth computing: the block becomes that row.
+        // Past the cache of the last layer only the row the logits come from is worth computing: the block becomes that row,
+        // or the few that the drafting block is going to read.
         struct Narrow {
             HyMulti& d; float *streams, *y, *share;
             explicit Narrow(HyMulti& m) : d(m), streams(m.streams), y(m.y), share(m.share) {}
             ~Narrow() { d.streams = streams; d.y = y; d.share = share; }
         } narrow(*this);
         static const bool tail_on = std::getenv("DESIREEIA_CUDA_NO_TAIL") == nullptr;
-        const bool narrows = tail_on && !all && (all_here || here_at) && n > kHyGuess && !noting && few(1);
-        for (uint32_t il = 0; il < layers.size(); ++il) {
+        const bool narrows = tail_on && !drafting && !all && (all_here || here_at) && n > kHyGuess && !noting && few(1);
+        const uint32_t begin = drafting ? stack : 0, end = drafting ? (uint32_t) layers.size() : stack;
+        auto head_of = [&](uint32_t il) {
             HyDevLayer& l = layers[il];
             if (chooses_here(n) && l.m.router.w) {
                 // With experts in one layer alone, its own may still be waiting to go.
@@ -1768,16 +1976,17 @@ struct HyMulti : HyDev {
             const bool feeds = feed_on && c.plain && n >= kFew;
             auto first = [&] {
                 feed_next = feeds && !l.m.recurrent && !l.index_k_norm && tc_stored(l.m.q.format, l.m.q.cols) && tc_stored(l.m.k.format, l.m.k.cols) && tc_stored(l.m.v.format, l.m.v.cols);
-                if (!l.ngram_conv) return mix(l.attn_mix, streams, n, true, s, il > 0);
+                if (!l.ngram_conv) return mix(l.attn_mix, streams, n, true, s, il > begin);
                 if (il) give_back(n, s);
                 return ngram_layer(l, n, s) && mix(l.attn_mix, streams, n, true, s);
             };
             auto rest = [&] {
                 if (l.m.recurrent ? !recurrent(l, n, s) : !attention(l, n, past, s)) return false;
-                if (narrows && il + 1 == layers.size()) {
-                    streams += (n - 1) * flat(); y += (n - 1) * e; share += (n - 1) * c.streams;
-                    block_past += n - 1;
-                    n = 1;
+                if (narrows && il + 1 == stack) {
+                    const size_t gone = n - (drafter.rows ? std::min(n, kDraftTail) : 1);
+                    streams += gone * flat(); y += gone * e; share += gone * c.streams;
+                    block_past += gone;
+                    n -= gone;
                     if (chooses_here(n)) tell_where(il);
                 }
                 feed_next = feeds && l.m.router.w && !l.m.up.w && l.m.router.format == DESIREEIA_CUDA_FMT_F32 && tc_supported(l.m.router.format, l.m.router.cols, l.m.router.rows) && alone(il, n);
@@ -1788,8 +1997,8 @@ struct HyMulti : HyDev {
                 if (foresees(il, n)) {
                     if (!mm(layers[il + 1].m.router, h, n, host_next, s)) return false;   // straight to the host: a copy costs more than the product
                 }
-                if (n == 1) {
-                    hs_to_host_kernel<<<hy_grid(std::max<size_t>(e, c.n_expert)), 256, 0, s>>>(routes, c.n_expert, h, (uint32_t) e, host_routes, host_x);
+                if (n == 1 || (chooses_here(n) && !alone(il, n))) {
+                    hs_to_host_kernel<<<hy_grid(n * std::max<size_t>(e, c.n_expert)), 256, 0, s>>>(routes, (uint32_t) (n * c.n_expert), h, (uint32_t) (n * e), host_routes, host_x);
                 } else if (!alone(il, n)) {
                     cudaMemcpyAsync(host_routes, routes, n * c.n_expert * sizeof(float), cudaMemcpyDeviceToHost, s);
                     if (n <= kHyGuess) cudaMemcpyAsync(host_x, h, n * e * sizeof(float), cudaMemcpyDeviceToHost, s);
@@ -1805,14 +2014,8 @@ struct HyMulti : HyDev {
                 if (!c.plain || n < kFew) input();     // else the norm has just made what the products read
                 if (!piece(g.rest, n == 1 && !mask, s, rest)) return false;
             }
-            if (!l.m.router.w) {
-                if (!piece(g.shared, recorded, s, [&] { return shared_expert(l, n, s); })) return false;
-                continue;
-            }
-            if (alone(il, n)) {
-                if (!shared_expert(l, n, s) || !experts_alone(il, n, s)) return false;
-                continue;
-            }
+            if (!l.m.router.w) return piece(g.shared, recorded, s, [&] { return shared_expert(l, n, s); });
+            if (alone(il, n)) return shared_expert(l, n, s) && experts_alone(il, n, s);
             cudaEventRecord(ready, s);
             if (n > kHyGuess && !all_here) {           // nothing writes to h before the CPU is done with its copy
                 cudaStreamWaitEvent(back, ready, 0);
@@ -1821,19 +2024,45 @@ struct HyMulti : HyDev {
             }
             if (!piece(g.shared, recorded, s, [&] {
                 if (!chooses_here(n)) return shared_expert(l, n, s);
-                choose(il, here_at + (size_t) il * c.n_expert, s);
+                choose(il, here_at + (size_t) il * c.n_expert, s, (uint32_t) n);
                 if (!shared_expert(l, n, s)) return false;
-                chosen_experts(il, exq, exs, exsum, s);
+                chosen_experts(il, exq, exs, exsum, s, (uint32_t) n);
                 return true;
             })) return false;
-            if (few(n) ? !send_soon(il) || !land(s) : !send_ahead(il, n)) return false;
-            if (!(few(n) ? experts_few(il, n, s) : experts_many(il, n, s))) return false;
+            return true;
+        };
+        // A layer can be launched behind a device that waits for the host only if nothing in it waits for the device in turn:
+        // no recording, no memory to ask for, no expert still to be sent there.
+        static const bool ahead_on = std::getenv("DESIREEIA_CUDA_NO_AHEAD") == nullptr && std::getenv("DESIREEIA_CUDA_NO_GRAPH") == nullptr;
+        auto can_wait = [&](uint32_t il) {
+            if (!ahead_on || !said || il >= end || !chooses_here(n) || !recorded) return false;
+            const HyDevLayer& l = layers[il];
+            if (!l.m.router.w || alone(il, n) || (l.ngram_conv && embedded_later) || !mine[il].first || !mine[il].shared) return false;
+            if (std::any_of(lander.queue.begin(), lander.queue.end(), [&](const Landing& v) { return v.layer == il; })) return false;
+            if (l.m.recurrent || !l.index_raw) return l.m.recurrent || (n == 1 && mine[il].rest);
+            const size_t total = (past + n) / c.pool, stride = (past + n + c.pool - 1) / c.pool;
+            if (total <= c.top_k / c.pool) return n == 1 && mine[il].rest != nullptr;
+            return total <= 16384 && score_cap >= n * total * 4 && mask_cap >= n * stride && (n == 1 || few_at);
+        };
+        uint32_t launched = ~0u;                       // the layer whose first part is already on the device
+        for (uint32_t il = begin; il < end; ++il) {
+            const HyDevLayer& l = layers[il];
+            if (launched != il && !head_of(il)) return false;
+            if (!l.m.router.w || alone(il, n)) continue;
+            if (few(n) ? (!chooses_here(n) && !send_soon(il)) || !land(s) : !send_ahead(il, n)) return false;
+            std::function<bool()> next;
+            if (few(n) && can_wait(il + 1)) next = [&, il] { launched = il + 1; return head_of(il + 1); };
+            if (!(few(n) ? experts_few(il, n, s, next) : experts_many(il, n, s))) return false;
         }
         give_back(n, s);
+        if (drafting) return cudaGetLastError() == cudaSuccess;
+        draft_keep(n, block_past, s);
         if (few(n)) for (size_t t = 0; t < n; ++t) host->fade();
         // A few tokens all wanted: the head, by far the largest matrix, is read once for all of them.
         if (all && n > 1 && n <= kHyGuess && few_ready()) {
-            if (!mix(head_mix, streams, n, false, s) || !mm(head, h, n, logits_few, s)) return false;
+            if (!mix(head_mix, streams, n, false, s)) return false;
+            if (best_wanted && !logits_out && short_few(n, s)) return cudaGetLastError() == cudaSuccess;
+            if (!mm(head, h, n, logits_few, s)) return false;
             if (best_wanted) best_few(n, s);
             if (logits_out) cudaMemcpyAsync(logits_out, logits_few, n * c.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, s);
             return cudaGetLastError() == cudaSuccess;
@@ -1862,7 +2091,11 @@ struct HyMulti : HyDev {
     }
 
     bool launch_one(size_t past, uint32_t wanted, cudaStream_t s) override {
-        if (all_here) return HyDev::launch_one(past, wanted, s);
+        if (all_here) {
+            if (!HyDev::launch_one(past, wanted, s)) return false;
+            draft_keep(1, past, s);
+            return true;
+        }
         const uint32_t vars[2] = {(uint32_t) past, wanted};
         cudaMemcpyAsync(at_pos, vars, sizeof(vars), cudaMemcpyHostToDevice, s);
         return layers_and_head(1, past, false, nullptr, s, wanted > 0);

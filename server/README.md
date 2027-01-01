@@ -24,7 +24,7 @@ cargo install desireeia-server --locked
 | System | npm | cargo | Engine included |
 |---|---|---|---|
 | Windows x64 | yes | yes | CPU, NVIDIA CUDA |
-| Linux x64 (glibc 2.35 or later: Ubuntu 22.04, Debian 12) | yes | yes | CPU, NVIDIA CUDA |
+| Linux x64 (glibc 2.35 or later: Ubuntu 22.04, Debian 12) | yes | yes | CPU, NVIDIA CUDA, AMD ROCm 7 |
 | Linux arm64 | no | yes | CPU |
 | macOS | not yet | server only | no: build the engine from the repository and set `DESIREEIA_NATIVE_LIB` |
 

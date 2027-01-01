@@ -3,9 +3,12 @@
 // Licensed under the MIT License - see LICENSE.
 
 #include "../core/engine.h"
+#include "../core/file_map.h"
 #include "../quant/quant.h"
 #include <fstream>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 
 namespace desireeia {
@@ -126,6 +129,7 @@ public:
         meta.format = DESIREEIA_FORMAT_GGUF;
         meta.path = path;
         paths_.assign(1, path);
+        files_.clear();
 
         uint32_t version = 0;
         if (!read_at(f, version)) return false;
@@ -343,12 +347,8 @@ public:
         ne0 = t.dims[0];
         quant_type = (int) t.type;
 
-        std::ifstream f(paths_[t.file], std::ios::binary);
-        if (!f) return false;
-        f.seekg(static_cast<std::streamoff>(t.offset), std::ios::beg);
-
         raw.resize(row_bytes * rows);
-        return (bool) f.read(reinterpret_cast<char*>(raw.data()), (std::streamsize) raw.size());
+        return read_file(t.file, t.offset, raw.data(), raw.size());
     }
 
     bool locate_tensor(const std::string& name, TensorLocation& out) override {
@@ -377,15 +377,9 @@ public:
         size_t row = desireeia_row_size((int)t.type, (int64_t)t.dims[0]);
         if (row == 0) return false;
 
-        std::ifstream f(paths_[t.file], std::ios::binary);
-        if (!f) return false;
-        f.seekg(static_cast<std::streamoff>(t.offset), std::ios::beg);
-
         uint64_t rows = t.dims.size() > 1 ? tensor_count(std::vector<uint64_t>(t.dims.begin() + 1, t.dims.end())) : 1;
         std::vector<unsigned char> raw(row * rows);
-        if (!f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()))) {
-            return false;
-        }
+        if (!read_file(t.file, t.offset, raw.data(), raw.size())) return false;
 
         int64_t ne0 = (int64_t)t.dims[0];
         int64_t per_row = (int64_t)desireeia_row_size((int)t.type, ne0);
@@ -428,15 +422,10 @@ public:
         const size_t row = desireeia_row_size((int) t.type, (int64_t) t.dims[0]);
         if (row == 0) return false;
 
-        std::ifstream f(paths_[t.file], std::ios::binary);
-        if (!f) return false;
         const uint64_t row_start = idx * rows_per_expert;
-        f.seekg(static_cast<std::streamoff>(t.offset + row_start * row), std::ios::beg);
 
         std::vector<unsigned char> raw(row * rows_per_expert);
-        if (!f.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()))) {
-            return false;
-        }
+        if (!read_file(t.file, t.offset + row_start * row, raw.data(), raw.size())) return false;
 
         const int64_t ne0 = (int64_t) t.dims[0];
         out.resize((size_t)(ne0 * (int64_t) rows_per_expert));
@@ -493,6 +482,18 @@ public:
     }
 
 private:
+    // Weights: from a handle kept open, opened at the first use.
+    bool read_file(uint32_t file, uint64_t offset, void* to, size_t bytes) {
+        std::shared_ptr<FileReader> r;
+        {
+            std::lock_guard<std::mutex> lock(files_mtx_);
+            if (files_.size() < paths_.size()) files_.resize(paths_.size());
+            if (!files_[file]) files_[file] = FileReader::open(paths_[file]);
+            r = files_[file];
+        }
+        return r && r->read(offset, to, bytes);
+    }
+
     // The tensors of a further file of a split model.
     bool open_part(const std::string& path, uint64_t alignment) {
         std::ifstream f(path, std::ios::binary);
@@ -521,6 +522,8 @@ private:
     }
 
     std::vector<std::string> paths_;
+    std::vector<std::shared_ptr<FileReader>> files_;
+    std::mutex files_mtx_;
     uint32_t version_ = 1;
     std::vector<TensorInfo> tensors_;
     std::unordered_map<std::string, size_t> name_to_idx_;

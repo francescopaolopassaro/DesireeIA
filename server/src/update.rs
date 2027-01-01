@@ -25,7 +25,7 @@ use crate::state::{lock, unix_now, App, VERSION};
 use crate::{agent, log};
 
 /// The engine built into this program: the version of the `desireeia` crate it depends on.
-pub const ENGINE: &str = "0.5.1";
+pub const ENGINE: &str = "0.5.3";
 /// Older ones cannot keep the memory of each person apart.
 const FIRST_AGENT: [u64; 3] = [0, 1, 5];
 const EVERY_SECONDS: u64 = 24 * 3600;

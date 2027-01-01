@@ -71,6 +71,34 @@ def _candidate_rids() -> list[str]:
     return [f"{base}-{arch}"]
 
 
+# AMD GPU families the ROCm engine is built for, as the kernel driver writes them (110502 is gfx1152).
+_AMD_GPUS = ((100300, 100306), (110000, 110003), (110500, 110503), (120000, 120001))
+
+
+def _amd_gpu(root: str = "/") -> bool:
+    """True on Linux x64 with an AMD GPU the ROCm engine supports and no NVIDIA one, which comes first.
+
+    ``DESIREEIA_AMD=0`` turns the ROCm engine off.
+    """
+    if os.environ.get("DESIREEIA_AMD") == "0" or os.path.exists(os.path.join(root, "proc/driver/nvidia/version")):
+        return False
+    nodes = os.path.join(root, "sys/class/kfd/kfd/topology/nodes")
+    try:
+        names = os.listdir(nodes)
+    except OSError:
+        return False
+    for node in names:
+        try:
+            with open(os.path.join(nodes, node, "properties"), encoding="ascii", errors="replace") as f:
+                fields = dict(line.split(None, 1) for line in f if len(line.split(None, 1)) == 2)
+            version = int(fields.get("gfx_target_version", "0"))
+        except (OSError, ValueError):
+            continue
+        if any(low <= version <= high for low, high in _AMD_GPUS):
+            return True
+    return False
+
+
 def _find_lib() -> ctypes.CDLL:
     env = os.environ.get("DESIREEIA_NATIVE_LIB")
     if env:
@@ -97,6 +125,16 @@ def _find_lib() -> ctypes.CDLL:
 
     # 3. Alongside the Python package root
     search_dirs.append(os.path.dirname(pkg_dir))
+
+    # An AMD GPU has an engine of its own; without the ROCm runtime it does not load and the usual one is used.
+    if sys.platform == "linux" and _candidate_rids() == ["linux-x64"] and _amd_gpu():
+        for d in search_dirs:
+            candidate = os.path.join(d, "DesireeIALocaleEngineHip.so")
+            if os.path.isfile(candidate):
+                try:
+                    return _load_with_deps(candidate)
+                except OSError:
+                    break
 
     # 4. Plain ctypes search (system paths, LD_LIBRARY_PATH, PATH, ...)
     for n in names:

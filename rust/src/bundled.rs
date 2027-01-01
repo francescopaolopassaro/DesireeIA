@@ -25,6 +25,13 @@ use desireeia_native_linux_arm64::FILES;
 )))]
 const FILES: &[(&str, &[u8])] = &[];
 
+/// The engine for AMD GPUs (ROCm), where there is one.
+#[cfg(all(feature = "bundled", target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+use desireeia_native_linux_x64_hip::FILES as AMD_FILES;
+
+#[cfg(not(all(feature = "bundled", target_os = "linux", target_env = "gnu", target_arch = "x86_64")))]
+const AMD_FILES: &[(&str, &[u8])] = &[];
+
 /// The user's own cache folder: never a shared temporary one, where another user could plant a library.
 fn cache_dir() -> Option<PathBuf> {
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
@@ -38,9 +45,18 @@ fn cache_dir() -> Option<PathBuf> {
 
 /// Path of the extracted engine, or `None` when this build carries none.
 pub(crate) fn extract() -> std::io::Result<Option<PathBuf>> {
-    let (Some(&(engine, _)), Some(dir)) = (FILES.first(), cache_dir()) else { return Ok(None) };
+    write_out(FILES)
+}
+
+/// The same for the engine for AMD GPUs.
+pub(crate) fn extract_amd() -> std::io::Result<Option<PathBuf>> {
+    write_out(AMD_FILES)
+}
+
+fn write_out(files: &[(&str, &[u8])]) -> std::io::Result<Option<PathBuf>> {
+    let (Some(&(engine, _)), Some(dir)) = (files.first(), cache_dir()) else { return Ok(None) };
     fs::create_dir_all(&dir)?;
-    for &(name, content) in FILES {
+    for &(name, content) in files {
         let path = dir.join(name);
         // Compared byte by byte: a damaged or replaced file is written again.
         if fs::read(&path).is_ok_and(|found| found == content) {
